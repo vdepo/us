@@ -30,6 +30,13 @@ if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
 
+BRIDGE_JS="$ROOT_DIR/../shared/direct_site_bridge.js"
+if [ ! -f "$BRIDGE_JS" ]; then
+    echo "Missing shared bridge script: $BRIDGE_JS" >&2
+    exit 1
+fi
+cp "$BRIDGE_JS" "$APP_DIR/Contents/Resources/direct_site_bridge.js"
+
 cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

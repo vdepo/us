@@ -116,8 +116,14 @@
 
       function postNative(payload) {
         try {
-          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.usPlayer) {
+          if (typeof window.__usPostNative === "function") {
+            window.__usPostNative(payload);
+          } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.usPlayer) {
             window.webkit.messageHandlers.usPlayer.postMessage(payload);
+          } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+            window.chrome.webview.postMessage(payload);
+          } else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {
+            window.__TAURI_INTERNALS__.invoke("player_event", { payload: payload }).catch(function () {});
           }
         } catch (err) {
           console.error("usPlayer postMessage error:", err);

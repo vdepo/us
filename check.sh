@@ -26,6 +26,12 @@ for req in ".env" "PROJECT_CONTEXT.md" "PROJECT_HISTORY.md"; do
     grep -qxF "$req" .gitignore || { echo "Missing $req in .gitignore" >&2; exit 1; }
 done
 
+LAST_STEP="shared-bridge-check"
+test -s shared/direct_site_bridge.js || { echo "Missing shared/direct_site_bridge.js" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    node --check shared/direct_site_bridge.js
+fi
+
 LAST_STEP="go-test"
 (cd server && go test -race ./...)
 
