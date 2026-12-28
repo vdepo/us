@@ -6,8 +6,7 @@ Lightweight self-hosted watch-together app for two — native macOS client (`Swi
 
 ## Screenshots / Скриншоты
 
-<!-- Add screenshots to docs/screenshots/ and link them here -->
-_Screenshots coming soon._
+![us macOS client](docs/screenshots/app.png)
 
 <a id="ru"></a>
 <details>
