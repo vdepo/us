@@ -60,6 +60,18 @@ final class RoomStore {
         static let themeMode = "us.themeMode"
         static let fullscreenChatSide = "us.fullscreenChatSide"
         static let watchHistory = "us.watchHistory"
+        static let customVideoReactions = "us.customVideoReactions"
+        static let showVideoReactionsBar = "us.showVideoReactionsBar"
+        static let reactionBarPosition = "us.reactionBarPosition"
+        static let reactionBarVertical = "us.reactionBarVertical"
+        static let fullscreenControlsPosition = "us.fullscreenControlsPosition"
+        static let toastPosition = "us.toastPosition"
+        static let shortcuts = "us.shortcuts"
+    }
+
+    struct NormalizedPosition: Codable, Equatable {
+        var x: Double
+        var y: Double
     }
 
     var serverAddress: String
@@ -109,10 +121,66 @@ final class RoomStore {
     var videoReactions: [FloatingVideoReaction] = []
     var isMiniMode: Bool = false
     var isPlayerMuted: Bool = false
+    var customVideoReactions: [String] = RoomStore.quickVideoReactions {
+        didSet {
+            UserDefaults.standard.set(customVideoReactions, forKey: Keys.customVideoReactions)
+        }
+    }
+    var showVideoReactionsBar: Bool = true {
+        didSet {
+            UserDefaults.standard.set(showVideoReactionsBar, forKey: Keys.showVideoReactionsBar)
+        }
+    }
+    var reactionBarPosition: NormalizedPosition? = nil {
+        didSet {
+            if let pos = reactionBarPosition, let data = try? JSONEncoder().encode(pos) {
+                UserDefaults.standard.set(data, forKey: Keys.reactionBarPosition)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.reactionBarPosition)
+            }
+        }
+    }
+    var reactionBarVertical: Bool = true {
+        didSet {
+            UserDefaults.standard.set(reactionBarVertical, forKey: Keys.reactionBarVertical)
+        }
+    }
+    var fullscreenControlsPosition: NormalizedPosition? = nil {
+        didSet {
+            if let pos = fullscreenControlsPosition, let data = try? JSONEncoder().encode(pos) {
+                UserDefaults.standard.set(data, forKey: Keys.fullscreenControlsPosition)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.fullscreenControlsPosition)
+            }
+        }
+    }
+    var toastPosition: NormalizedPosition? = nil {
+        didSet {
+            if let pos = toastPosition, let data = try? JSONEncoder().encode(pos) {
+                UserDefaults.standard.set(data, forKey: Keys.toastPosition)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.toastPosition)
+            }
+        }
+    }
+    var isLayoutEditMode: Bool = false
+    var shortcuts: [AppShortcutAction: KeyCombo] = AppShortcutAction.defaultMap {
+        didSet {
+            saveShortcuts()
+        }
+    }
 
     static let maxReactionsPerUser = 3
     static let maxQueueItems = 50
     static let quickVideoReactions: [String] = ["❤️", "😂", "🔥", "😮", "👏", "💀"]
+    static let videoReactionPalette: [String] = [
+        "❤️", "😂", "🔥", "😮", "👏", "💀", "😭", "😍",
+        "🤣", "🤯", "😱", "🥹", "😎", "🥳", "🤩", "😈",
+        "👀", "🤔", "🫠", "🤡", "💩", "👻", "🫡", "🙏",
+        "👍", "👎", "🫶", "💔", "✨", "⚡", "🍿", "🎬",
+        "💯", "🎉", "🥶", "🥵", "😴", "🤮", "🤬", "🥺",
+        "🐱", "🦊", "🐸", "🗿", "🚩", "👑", "🍷", "🫶🏻",
+    ]
     private static let maxWatchHistoryItems = 50
     private static let incomingSoundCooldown: TimeInterval = 1.5
 
@@ -165,6 +233,66 @@ final class RoomStore {
 
     func toggleChatVisible() {
         setChatVisible(!isChatVisible)
+    }
+
+    func toggleVideoReactionsBar() {
+        showVideoReactionsBar.toggle()
+    }
+
+    func setCustomVideoReaction(_ rawEmoji: String, at index: Int) {
+        let trimmed = rawEmoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 32, trimmed.unicodeScalars.count <= 8 else { return }
+        guard customVideoReactions.indices.contains(index) else { return }
+        var updated = customVideoReactions
+        updated[index] = trimmed
+        customVideoReactions = updated
+    }
+
+    func resetCustomVideoReactions() {
+        customVideoReactions = Self.quickVideoReactions
+    }
+
+    func resetReactionBarPosition() {
+        reactionBarPosition = nil
+    }
+
+    func resetAllOverlayPositions() {
+        reactionBarPosition = nil
+        reactionBarVertical = true
+        fullscreenControlsPosition = nil
+        toastPosition = nil
+    }
+
+    func shortcut(for action: AppShortcutAction) -> KeyCombo? {
+        shortcuts[action]
+    }
+
+    func setShortcut(_ combo: KeyCombo?, for action: AppShortcutAction) {
+        var updated = shortcuts
+        if let combo {
+            // Avoid duplicate bindings across actions
+            for (existingAction, existingCombo) in updated where existingAction != action && existingCombo == combo {
+                updated.removeValue(forKey: existingAction)
+            }
+            updated[action] = combo
+        } else {
+            updated.removeValue(forKey: action)
+        }
+        shortcuts = updated
+    }
+
+    func resetShortcuts() {
+        shortcuts = AppShortcutAction.defaultMap
+    }
+
+    private func saveShortcuts() {
+        var dict: [String: KeyCombo?] = [:]
+        for action in AppShortcutAction.allCases {
+            dict[action.rawValue] = shortcuts[action]
+        }
+        if let data = try? JSONEncoder().encode(dict) {
+            UserDefaults.standard.set(data, forKey: Keys.shortcuts)
+        }
     }
     var unreadCount: Int = 0
     var showSettings: Bool = false
@@ -293,6 +421,42 @@ final class RoomStore {
         if let rawHistory = d.data(forKey: Keys.watchHistory),
            let decoded = try? JSONDecoder().decode([WatchHistoryItem].self, from: rawHistory) {
             self.watchHistory = decoded.sorted { $0.updatedAt > $1.updatedAt }
+        }
+        if let savedReactions = d.stringArray(forKey: Keys.customVideoReactions),
+           savedReactions.count == 6 {
+            self.customVideoReactions = savedReactions
+        }
+        if d.object(forKey: Keys.showVideoReactionsBar) != nil {
+            self.showVideoReactionsBar = d.bool(forKey: Keys.showVideoReactionsBar)
+        }
+        if let rawPos = d.data(forKey: Keys.reactionBarPosition),
+           let decodedPos = try? JSONDecoder().decode(NormalizedPosition.self, from: rawPos) {
+            self.reactionBarPosition = decodedPos
+        }
+        if d.object(forKey: Keys.reactionBarVertical) != nil {
+            self.reactionBarVertical = d.bool(forKey: Keys.reactionBarVertical)
+        }
+        if let rawPos = d.data(forKey: Keys.fullscreenControlsPosition),
+           let decodedPos = try? JSONDecoder().decode(NormalizedPosition.self, from: rawPos) {
+            self.fullscreenControlsPosition = decodedPos
+        }
+        if let rawPos = d.data(forKey: Keys.toastPosition),
+           let decodedPos = try? JSONDecoder().decode(NormalizedPosition.self, from: rawPos) {
+            self.toastPosition = decodedPos
+        }
+        if let rawShortcuts = d.data(forKey: Keys.shortcuts),
+           let decodedMap = try? JSONDecoder().decode([String: KeyCombo?].self, from: rawShortcuts) {
+            var merged = AppShortcutAction.defaultMap
+            for action in AppShortcutAction.allCases {
+                if let entry = decodedMap[action.rawValue] {
+                    if let combo = entry {
+                        merged[action] = combo
+                    } else {
+                        merged.removeValue(forKey: action)
+                    }
+                }
+            }
+            self.shortcuts = merged
         }
 
         playerBridge.onLocalPlayback = { [weak self] action, time in

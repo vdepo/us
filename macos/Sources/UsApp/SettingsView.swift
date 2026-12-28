@@ -5,10 +5,25 @@ import UniformTypeIdentifiers
 private let avatarPresets = ["🍿", "🦊", "🐱", "🌙", "🎧", "🎮", "🌿", "⚡️"]
 
 struct SettingsView: View {
+    private enum SettingsTab: String, CaseIterable, Identifiable {
+        case general
+        case shortcuts
+
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .general: return "основные"
+            case .shortcuts: return "клавиши"
+            }
+        }
+    }
+
     @Bindable var store: RoomStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var activeTab: SettingsTab = .general
+    @State private var recordingAction: AppShortcutAction? = nil
     @State private var address: String = ""
     @State private var secret: String = ""
     @State private var nickname: String = ""
@@ -41,7 +56,40 @@ struct SettingsView: View {
                             .font(AppTypography.sheetTitle)
                             .foregroundStyle(palette.foreground)
                         Spacer()
+
+                        HStack(spacing: 3) {
+                            ForEach(SettingsTab.allCases) { tab in
+                                let isSelected = activeTab == tab
+                                Button {
+                                    recordingAction = nil
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        activeTab = tab
+                                    }
+                                } label: {
+                                    Text(tab.label)
+                                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? Color.white : palette.foreground.opacity(0.8))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            Capsule()
+                                                .fill(isSelected ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(Color.clear))
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(3)
+                        .background(
+                            Capsule()
+                                .fill(palette.surfaceMuted)
+                                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+                        )
                     }
+
+                    if activeTab == .shortcuts {
+                        shortcutsSettingsSection
+                    } else {
 
                     // Theme selector
                     VStack(alignment: .leading, spacing: 8) {
@@ -196,6 +244,87 @@ struct SettingsView: View {
                         accountRow(provider: .youtube, isSignedIn: youtubeSignedIn)
                     }
 
+                    // Overlay & HUD layout controls
+                    VStack(alignment: .leading, spacing: 8) {
+                        sectionLabel("оверлей и панели")
+
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(AppPalette.accent)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("расположение таблеток")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(palette.foreground)
+                                Text("перетащи реакции, кнопки и уведомления поверх окна")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.secondary)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                if store.isMiniMode {
+                                    store.toggleMiniMode()
+                                }
+                                store.isLayoutEditMode = true
+                                dismiss()
+                            } label: {
+                                Text("настроить")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(AppPalette.accentGradient))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+
+                        HStack(spacing: 10) {
+                            Image(systemName: "face.smiling")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.secondary)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("панель реакций")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(palette.foreground)
+                                let hint = store.shortcut(for: .toggleReactions)?.displayString ?? "не задано"
+                                Text("также в меню Вид и по клавише \(hint)")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.secondary)
+                            }
+
+                            Spacer()
+
+                            Toggle("", isOn: $store.showVideoReactionsBar)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+                    }
+
                     // Player actions (moved out of topBar to keep it uncluttered)
                     VStack(alignment: .leading, spacing: 8) {
                         sectionLabel("плеер")
@@ -242,6 +371,7 @@ struct SettingsView: View {
                                         .strokeBorder(palette.border, lineWidth: 0.85)
                                 )
                         )
+                    }
                     }
                 }
                 .padding(22)
@@ -297,6 +427,20 @@ struct SettingsView: View {
             .padding(.vertical, 14)
             .background(palette.background)
         }
+        .background(
+            ShortcutCaptureOverlay(
+                isRecording: recordingAction != nil,
+                onCapture: { combo in
+                    if let action = recordingAction {
+                        store.setShortcut(combo, for: action)
+                    }
+                    recordingAction = nil
+                },
+                onCancel: {
+                    recordingAction = nil
+                }
+            )
+        )
         .frame(width: 460, height: 610)
         .background(palette.background)
         .foregroundStyle(palette.foreground)
@@ -412,6 +556,93 @@ struct SettingsView: View {
     private func refreshAccountStatuses() async {
         vkSignedIn = await AccountCookieHelper.isSignedIn(.vk)
         youtubeSignedIn = await AccountCookieHelper.isSignedIn(.youtube)
+    }
+
+    private var shortcutsSettingsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionLabel("сочетания клавиш")
+                Spacer()
+                Button {
+                    recordingAction = nil
+                    store.resetShortcuts()
+                } label: {
+                    Text("сбросить по умолчанию")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("нажми на клавишу справа и введи новое сочетание · Esc — отмена")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.secondary)
+
+            VStack(spacing: 6) {
+                ForEach(AppShortcutAction.allCases) { action in
+                    let isRecording = recordingAction == action
+                    let currentCombo = store.shortcut(for: action)
+
+                    HStack(spacing: 10) {
+                        Text(action.title)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(palette.foreground)
+
+                        Spacer()
+
+                        Button {
+                            recordingAction = isRecording ? nil : action
+                        } label: {
+                            Text(isRecording ? "нажми клавишу…" : (currentCombo?.displayString ?? "не задано"))
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(
+                                    isRecording
+                                        ? Color.white
+                                        : (currentCombo != nil ? palette.foreground : palette.secondary.opacity(0.7))
+                                )
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .frame(minWidth: 76)
+                                .background(
+                                    Capsule()
+                                        .fill(isRecording ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(palette.surfaceMuted))
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(isRecording ? AppPalette.accent : palette.border, lineWidth: isRecording ? 1.2 : 0.8)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            if isRecording {
+                                recordingAction = nil
+                            }
+                            store.setShortcut(nil, for: action)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(currentCombo != nil ? palette.secondary : palette.secondary.opacity(0.25))
+                                .frame(width: 22, height: 22)
+                                .background(Circle().fill(palette.surfaceMuted.opacity(currentCombo != nil ? 1 : 0.35)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(currentCombo == nil)
+                        .help("убрать сочетание")
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(palette.inputBackground)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(isRecording ? AppPalette.accent.opacity(0.7) : palette.border, lineWidth: 0.85)
+                            )
+                    )
+                }
+            }
+        }
     }
 
     private func sectionLabel(_ title: String) -> some View {

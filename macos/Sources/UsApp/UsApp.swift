@@ -29,5 +29,37 @@ struct UsApp: App {
         }
         .defaultSize(width: 1120, height: 760)
         .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Настройки…") {
+                    store.showSettings = true
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandGroup(after: .toolbar) {
+                Divider()
+                Toggle("Панель реакций", isOn: $store.showVideoReactionsBar)
+                    .modifier(OptionalKeyboardShortcut(combo: store.shortcut(for: .toggleReactions)))
+                Button(store.isLayoutEditMode ? "Завершить настройку панелей" : "Настроить расположение панелей…") {
+                    if store.isMiniMode {
+                        store.toggleMiniMode()
+                    }
+                    store.isLayoutEditMode.toggle()
+                }
+            }
+        }
+    }
+}
+
+private struct OptionalKeyboardShortcut: ViewModifier {
+    let combo: KeyCombo?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let combo, combo.bypassesTextFocus, let shortcut = combo.swiftUIKeyboardShortcut {
+            content.keyboardShortcut(shortcut)
+        } else {
+            content
+        }
     }
 }

@@ -6,6 +6,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var showHistoryPopover: Bool = false
     @State private var showQueuePopover: Bool = false
+    @State private var showReactionsEditorPopover: Bool = false
     @State private var isHUDVisible: Bool = true
     @State private var hudHideTask: Task<Void, Never>?
     @State private var isTopBarHovered: Bool = false
@@ -28,8 +29,10 @@ struct ContentView: View {
             || isMiniControlsHovered
             || showHistoryPopover
             || showQueuePopover
+            || showReactionsEditorPopover
             || isURLFieldFocused
             || store.showSettings
+            || store.isLayoutEditMode
     }
 
     private var effectiveHUDVisible: Bool {
@@ -102,10 +105,32 @@ struct ContentView: View {
                     .animation(.easeInOut(duration: 0.26), value: effectiveHUDVisible)
                 }
 
-                // Floating auto-hiding corner controls in fullscreen mode
-                if store.isWindowFullscreen && !store.isMiniMode {
-                    if !store.showFullscreenChatOverlay {
-                        fullscreenCornerControls
+                // Dim backdrop while editing overlay pill positions
+                if store.isLayoutEditMode && !store.isMiniMode {
+                    Color.black.opacity(0.32)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+
+                // Floating auto-hiding corner controls in fullscreen mode (or layout edit preview)
+                if !store.isMiniMode && (store.isWindowFullscreen || store.isLayoutEditMode) {
+                    if !store.showFullscreenChatOverlay || store.isLayoutEditMode {
+                        let isLeading = store.fullscreenChatSide == .leading
+                        DraggableOverlayAnchor(
+                            normalizedPosition: $store.fullscreenControlsPosition,
+                            isEditing: store.isLayoutEditMode,
+                            label: "управление",
+                            defaultAlignment: isLeading ? .topLeading : .topTrailing,
+                            defaultPadding: EdgeInsets(
+                                top: 38,
+                                leading: isLeading ? 16 : 0,
+                                bottom: 0,
+                                trailing: isLeading ? 0 : 16
+                            ),
+                            edgeMargin: CGSize(width: 110, height: 28)
+                        ) {
+                            fullscreenCornerControls
+                        }
                     } else {
                         fullscreenExitOnlyControl
                     }
@@ -116,20 +141,58 @@ struct ContentView: View {
                     miniModeOverlay
                 }
 
-                // Quick video reaction bar in bottom-trailing HUD (non-mini mode)
-                if store.hasActiveMedia && !store.isMiniMode {
-                    videoReactionBar
-                        .padding(.trailing, 18)
-                        .padding(.bottom, 20)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                // Quick video reaction bar (vertical by default, near top-leading HUD; movable in layout edit mode)
+                if !store.isMiniMode && ((store.hasActiveMedia && store.showVideoReactionsBar) || store.isLayoutEditMode) {
+                    let isLeading = !store.isWindowFullscreen || store.fullscreenChatSide == .leading
+                    let defaultTop: CGFloat = store.isWindowFullscreen ? 82 : 58
+                    DraggableOverlayAnchor(
+                        normalizedPosition: $store.reactionBarPosition,
+                        isEditing: store.isLayoutEditMode,
+                        label: "реакции",
+                        defaultAlignment: isLeading ? .topLeading : .topTrailing,
+                        defaultPadding: EdgeInsets(
+                            top: defaultTop,
+                            leading: isLeading ? 16 : 0,
+                            bottom: 0,
+                            trailing: isLeading ? 0 : 16
+                        ),
+                        edgeMargin: CGSize(
+                            width: store.reactionBarVertical ? 28 : 115,
+                            height: store.reactionBarVertical ? 120 : 28
+                        )
+                    ) {
+                        videoReactionBar
+                    }
                 }
 
                 // Non-intrusive cinema toast stack (sync events & quick confirmations)
-                if !store.toasts.isEmpty {
-                    CinemaToastOverlay(toasts: store.toasts)
-                        .padding(.leading, store.isMiniMode ? 10 : 18)
-                        .padding(.bottom, store.isMiniMode ? 10 : 20)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                if !store.toasts.isEmpty || (store.isLayoutEditMode && !store.isMiniMode) {
+                    let displayToasts = store.toasts.isEmpty
+                        ? [CinemaToast(title: "синхронизировано", detail: "уведомления плеера", icon: "sparkles", tone: .success)]
+                        : store.toasts
+                    DraggableOverlayAnchor(
+                        normalizedPosition: $store.toastPosition,
+                        isEditing: store.isLayoutEditMode && !store.isMiniMode,
+                        label: "уведомления",
+                        defaultAlignment: .bottomLeading,
+                        defaultPadding: EdgeInsets(
+                            top: 0,
+                            leading: store.isMiniMode ? 10 : 18,
+                            bottom: store.isMiniMode ? 10 : 20,
+                            trailing: 0
+                        ),
+                        edgeMargin: CGSize(width: 110, height: 34)
+                    ) {
+                        CinemaToastOverlay(toasts: displayToasts)
+                    }
+                }
+
+                // Top banner while positioning HUD pills
+                if store.isLayoutEditMode && !store.isMiniMode {
+                    LayoutEditBanner(store: store)
+                        .padding(.top, store.isWindowFullscreen ? 18 : 60)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -196,6 +259,17 @@ struct ContentView: View {
         .onChange(of: showQueuePopover) { _, _ in
             scheduleHUDHideIfNeeded()
         }
+        .onChange(of: showReactionsEditorPopover) { _, _ in
+            scheduleHUDHideIfNeeded()
+        }
+        .onChange(of: store.isLayoutEditMode) { _, editing in
+            if editing {
+                showReactionsEditorPopover = false
+                registerHUDActivity()
+            } else {
+                scheduleHUDHideIfNeeded()
+            }
+        }
         .onChange(of: isURLFieldFocused) { _, focused in
             if focused {
                 registerHUDActivity()
@@ -212,90 +286,125 @@ struct ContentView: View {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        // Never intercept while Settings sheet (including shortcut recorder) is open
+        guard !store.showSettings else { return false }
 
-        // ⌘L -> focus URL field
-        if flags == .command && event.keyCode == 37 {
+        if store.isLayoutEditMode {
+            if event.keyCode == 53 {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    store.isLayoutEditMode = false
+                }
+                return true
+            }
+            return false
+        }
+
+        let isTextFocused: Bool = {
+            if showHistoryPopover || showQueuePopover || showReactionsEditorPopover || isURLFieldFocused {
+                return true
+            }
+            if let responder = NSApp.keyWindow?.firstResponder,
+               (responder is NSText || responder is NSTextField) {
+                return true
+            }
+            return store.playerBridge.isWebInputFocused
+        }()
+
+        for action in AppShortcutAction.allCases {
+            guard let combo = store.shortcut(for: action), combo.matches(event) else { continue }
+            if !combo.bypassesTextFocus && isTextFocused {
+                return false
+            }
+            return performShortcut(action)
+        }
+
+        return false
+    }
+
+    private func performShortcut(_ action: AppShortcutAction) -> Bool {
+        switch action {
+        case .focusURL:
             if store.isMiniMode {
                 store.toggleMiniMode()
             }
             registerHUDActivity()
             isURLFieldFocused = true
             return true
-        }
-
-        // ⌘K -> toggle chat (in non-mini mode)
-        if flags == .command && event.keyCode == 40 {
+        case .toggleChat:
             if !store.isMiniMode {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     store.toggleChatVisible()
                 }
             }
             return true
-        }
-
-        // Ignore plain hotkeys when modifiers are held, modals/popovers are open, or focus is in text input
-        guard flags.intersection([.command, .control, .option]).isEmpty else { return false }
-        guard !store.showSettings && !showHistoryPopover && !showQueuePopover else { return false }
-        guard !isURLFieldFocused else { return false }
-        if let responder = NSApp.keyWindow?.firstResponder,
-           (responder is NSText || responder is NSTextField) {
-            return false
-        }
-        guard !store.playerBridge.isWebInputFocused else { return false }
-
-        switch event.keyCode {
-        case 49: // Space -> play/pause
+        case .toggleReactions:
+            withAnimation(.easeInOut(duration: 0.18)) {
+                store.toggleVideoReactionsBar()
+            }
+            if store.showVideoReactionsBar {
+                registerHUDActivity()
+            }
+            return true
+        case .toggleMiniMode:
+            store.toggleMiniMode()
+            return true
+        case .playPause:
             guard store.hasActiveMedia else { return false }
             store.togglePlayPauseFromHotkey()
             registerHUDActivity()
             return true
-        case 123: // Left arrow -> -5s
+        case .seekBack:
             guard store.hasActiveMedia else { return false }
             store.seekByFromHotkey(delta: -5)
             return true
-        case 124: // Right arrow -> +5s
+        case .seekForward:
             guard store.hasActiveMedia else { return false }
             store.seekByFromHotkey(delta: 5)
             return true
-        case 46: // M -> mute
+        case .toggleMute:
             guard store.hasActiveMedia else { return false }
             store.toggleMuteFromHotkey()
             return true
-        case 3: // F -> fullscreen (or exit mini-mode)
+        case .toggleFullscreen:
             if store.isMiniMode {
                 store.toggleMiniMode()
             } else {
                 NSApp.keyWindow?.toggleFullScreen(nil)
             }
             return true
-        default:
-            return false
         }
     }
 
     private var videoReactionBar: some View {
-        HStack(spacing: 4) {
-            ForEach(RoomStore.quickVideoReactions, id: \.self) { emoji in
-                Button {
-                    store.sendVideoReaction(emoji)
-                    registerHUDActivity()
-                } label: {
-                    Text(emoji)
-                        .font(.system(size: 16))
-                        .frame(width: 28, height: 28)
-                        .subtleHoverBackground(cornerRadius: 14)
+        Group {
+            if store.reactionBarVertical {
+                VStack(spacing: 3) {
+                    videoReactionButtons
+                    Divider()
+                        .frame(width: 18)
+                        .overlay(Color.white.opacity(0.16))
+                        .padding(.vertical, 1)
+                    reactionEditorButton
                 }
-                .buttonStyle(.plain)
-                .help("реакция \(emoji)")
+                .padding(.horizontal, 4)
+                .padding(.vertical, 6)
+            } else {
+                HStack(spacing: 4) {
+                    videoReactionButtons
+                    Divider()
+                        .frame(height: 18)
+                        .overlay(Color.white.opacity(0.16))
+                        .padding(.horizontal, 1)
+                    reactionEditorButton
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
         .adaptiveGlassCapsule(prominent: true)
         .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
         .opacity(effectiveHUDVisible ? 1 : 0)
-        .offset(y: effectiveHUDVisible ? 0 : 8)
+        .offset(y: effectiveHUDVisible ? 0 : -6)
         .allowsHitTesting(effectiveHUDVisible)
         .animation(.easeInOut(duration: 0.24), value: effectiveHUDVisible)
         .onHover { hovering in
@@ -306,6 +415,43 @@ struct ContentView: View {
                 scheduleHUDHideIfNeeded()
             }
         }
+        .popover(isPresented: $showReactionsEditorPopover, arrowEdge: store.reactionBarVertical ? .trailing : .bottom) {
+            ReactionBarEditorPopover(store: store)
+                .preferredColorScheme(store.themeMode.colorScheme)
+                .tint(AppPalette.accent)
+        }
+    }
+
+    @ViewBuilder
+    private var videoReactionButtons: some View {
+        ForEach(Array(store.customVideoReactions.enumerated()), id: \.offset) { _, emoji in
+            Button {
+                store.sendVideoReaction(emoji)
+                registerHUDActivity()
+            } label: {
+                Text(emoji)
+                    .font(.system(size: 16))
+                    .frame(width: 28, height: 28)
+                    .subtleHoverBackground(cornerRadius: 14)
+            }
+            .buttonStyle(.plain)
+            .help("реакция \(emoji)")
+        }
+    }
+
+    private var reactionEditorButton: some View {
+        Button {
+            showReactionsEditorPopover.toggle()
+            registerHUDActivity()
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.8))
+                .frame(width: 26, height: 24)
+                .subtleHoverBackground(cornerRadius: 12)
+        }
+        .buttonStyle(.plain)
+        .help("настроить 6 реакций")
     }
 
     private var miniModeOverlay: some View {
@@ -379,9 +525,9 @@ struct ContentView: View {
 
             Spacer(minLength: 0)
 
-            if store.hasActiveMedia {
+            if store.hasActiveMedia && store.showVideoReactionsBar {
                 HStack(spacing: 3) {
-                    ForEach(RoomStore.quickVideoReactions.prefix(5), id: \.self) { emoji in
+                    ForEach(Array(store.customVideoReactions.prefix(5).enumerated()), id: \.offset) { _, emoji in
                         Button {
                             store.sendVideoReaction(emoji)
                             registerHUDActivity()
@@ -439,7 +585,6 @@ struct ContentView: View {
 
     private var fullscreenCornerControls: some View {
         let isLeading = store.fullscreenChatSide == .leading
-        let cornerAlignment: Alignment = isLeading ? .topLeading : .topTrailing
         let visible = effectiveHUDVisible || store.unreadCount > 0
 
         return HStack(spacing: 8) {
@@ -457,8 +602,6 @@ struct ContentView: View {
                 fullscreenExitButton
             }
         }
-        .padding(.top, 38)
-        .padding(isLeading ? .leading : .trailing, 16)
         .opacity(visible ? 1.0 : 0.0)
         .offset(y: visible ? 0 : -6)
         .allowsHitTesting(visible)
@@ -471,7 +614,6 @@ struct ContentView: View {
                 scheduleHUDHideIfNeeded()
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: cornerAlignment)
     }
 
     private var fullscreenExitOnlyControl: some View {
