@@ -18,6 +18,7 @@ struct SettingsView: View {
     @State private var vkSignedIn: Bool = false
     @State private var youtubeSignedIn: Bool = false
     @State private var activeLoginProvider: AccountProvider?
+    @State private var showClearConfirm: Bool = false
 
     private var palette: AppPalette {
         AppPalette(colorScheme: colorScheme)
@@ -37,7 +38,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack {
                         Text("настройки")
-                            .font(.system(size: 18, weight: .semibold))
+                            .font(AppTypography.sheetTitle)
                             .foregroundStyle(palette.foreground)
                         Spacer()
                     }
@@ -194,6 +195,54 @@ struct SettingsView: View {
                         accountRow(provider: .vk, isSignedIn: vkSignedIn)
                         accountRow(provider: .youtube, isSignedIn: youtubeSignedIn)
                     }
+
+                    // Player actions (moved out of topBar to keep it uncluttered)
+                    VStack(alignment: .leading, spacing: 8) {
+                        sectionLabel("плеер")
+                        HStack(spacing: 10) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(store.hasActiveMedia ? AppPalette.danger : palette.secondary.opacity(0.5))
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("очистить плеер")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(palette.foreground)
+                                Text(store.hasActiveMedia ? "убрать текущее видео у всех в комнате" : "сейчас ничего не воспроизводится")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.secondary)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                showClearConfirm = true
+                            } label: {
+                                Text("очистить")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(store.hasActiveMedia ? AppPalette.danger : palette.secondary.opacity(0.5))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule()
+                                            .fill(palette.surfaceMuted)
+                                            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!store.hasActiveMedia)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+                    }
                 }
                 .padding(22)
             }
@@ -248,9 +297,22 @@ struct SettingsView: View {
             .padding(.vertical, 14)
             .background(palette.background)
         }
-        .frame(width: 460, height: 560)
+        .frame(width: 460, height: 610)
         .background(palette.background)
         .foregroundStyle(palette.foreground)
+        .confirmationDialog(
+            "очистить плеер?",
+            isPresented: $showClearConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("очистить для всех", role: .destructive) {
+                store.clearVideo()
+                dismiss()
+            }
+            Button("отмена", role: .cancel) {}
+        } message: {
+            Text("текущее видео будет убрано у всех участников комнаты")
+        }
         .sheet(item: $activeLoginProvider) { provider in
             AccountLoginSheet(provider: provider) {
                 Task {
@@ -280,7 +342,7 @@ struct SettingsView: View {
     private func accountRow(provider: AccountProvider, isSignedIn: Bool) -> some View {
         HStack(spacing: 10) {
             Circle()
-                .fill(isSignedIn ? Color.green : palette.secondary.opacity(0.4))
+                .fill(isSignedIn ? AppPalette.success : palette.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
 
             VStack(alignment: .leading, spacing: 1) {
@@ -354,7 +416,7 @@ struct SettingsView: View {
 
     private func sectionLabel(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 11.5, weight: .medium))
+            .font(AppTypography.sectionTitle)
             .foregroundStyle(palette.secondary)
     }
 

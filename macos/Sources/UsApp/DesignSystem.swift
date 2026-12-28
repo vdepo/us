@@ -25,65 +25,114 @@ enum ThemeMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum AppTypography {
+    static let lobbyTitle = Font.system(size: 32, weight: .semibold, design: .rounded)
+    static let sheetTitle = Font.system(size: 18, weight: .semibold, design: .rounded)
+    static let sectionTitle = Font.system(size: 11.5, weight: .semibold)
+    static let body = Font.system(size: 13, weight: .regular)
+    static let bodyMedium = Font.system(size: 13, weight: .medium)
+    static let control = Font.system(size: 12, weight: .medium)
+    static let controlSemibold = Font.system(size: 12, weight: .semibold)
+    static let caption = Font.system(size: 11.5, weight: .medium)
+    static let micro = Font.system(size: 10.5, weight: .medium)
+    static let monoMicro = Font.system(size: 10.5, weight: .medium, design: .monospaced)
+}
+
 struct AppPalette {
     let colorScheme: ColorScheme
 
-    static let accent = Color(hex: 0x5C6BC0)
-    static let accentTop = Color(hex: 0x5665B8)
-    static let accentBottom = Color(hex: 0x4553A3)
+    static let accent = Color(hex: 0x6373D6)
+    static let accentTop = Color(hex: 0x6B7CE0)
+    static let accentBottom = Color(hex: 0x4E5DB8)
+
+    static let success = Color(hex: 0x30D158)
+    static let warning = Color(hex: 0xFF9F0A)
+    static let danger = Color(hex: 0xFF453A)
 
     var isDark: Bool { colorScheme == .dark }
 
     var background: Color {
-        isDark ? Color(hex: 0x141413) : Color(hex: 0xF3F4F6)
+        isDark ? Color(hex: 0x0B0B0E) : Color(hex: 0xF3F4F6)
+    }
+
+    var cinemaStage: Color {
+        isDark ? Color(hex: 0x050507) : Color(hex: 0x101114)
     }
 
     var foreground: Color {
-        isDark ? Color(hex: 0xDADADA) : Color(hex: 0x1F2328)
+        isDark ? Color(hex: 0xECECEF) : Color(hex: 0x1C1F24)
     }
 
     var secondary: Color {
         foreground.opacity(isDark ? 0.56 : 0.58)
     }
 
+    var tertiary: Color {
+        foreground.opacity(isDark ? 0.36 : 0.42)
+    }
+
     var surface: Color {
-        isDark ? Color(hex: 0x1E1E1C) : Color(hex: 0xFFFFFF)
+        isDark ? Color(hex: 0x151519) : Color(hex: 0xFFFFFF)
     }
 
     var surfaceMuted: Color {
-        isDark ? Color(hex: 0x1A1A18) : Color(hex: 0xECEEF2)
+        isDark ? Color(hex: 0x121216) : Color(hex: 0xECEEF2)
+    }
+
+    var panelBackground: Color {
+        isDark ? Color(hex: 0x101014) : Color(hex: 0xECEEF2)
+    }
+
+    var cardSurface: Color {
+        isDark ? Color(hex: 0x16161B) : Color(hex: 0xFFFFFF)
+    }
+
+    var hoverSurface: Color {
+        isDark ? Color.white.opacity(0.075) : Color(hex: 0x1C1F24).opacity(0.06)
+    }
+
+    var accentSoft: Color {
+        AppPalette.accent.opacity(isDark ? 0.22 : 0.13)
+    }
+
+    var ambientGlow: Color {
+        AppPalette.accent.opacity(isDark ? 0.16 : 0.10)
     }
 
     var inputBackground: Color {
-        isDark ? Color(hex: 0x1E1E1C).opacity(0.92) : Color.white.opacity(0.88)
+        isDark ? Color(hex: 0x16161B).opacity(0.92) : Color.white.opacity(0.90)
     }
 
     var otherBubble: Color {
-        isDark ? Color(hex: 0x19191B) : Color(hex: 0xE2E5EC)
+        isDark ? Color(hex: 0x19191F) : Color(hex: 0xE2E5EC)
     }
 
     var border: Color {
-        isDark ? Color.white.opacity(0.11) : Color(hex: 0x1F2328).opacity(0.09)
+        isDark ? Color.white.opacity(0.095) : Color(hex: 0x1C1F24).opacity(0.09)
     }
 
     var divider: Color {
-        isDark ? Color.white.opacity(0.08) : Color(hex: 0x1F2328).opacity(0.08)
+        isDark ? Color.white.opacity(0.065) : Color(hex: 0x1C1F24).opacity(0.08)
     }
 
     var shadow: Color {
-        isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.07)
+        isDark ? Color.black.opacity(0.45) : Color.black.opacity(0.08)
     }
 
     var glassTint: Color {
-        isDark ? Color(hex: 0x222220).opacity(0.35) : Color(hex: 0xF3F4F6).opacity(0.45)
+        isDark ? Color(hex: 0x16161B).opacity(0.42) : Color(hex: 0xF3F4F6).opacity(0.48)
     }
 
-    var thoughtBubbleTint: Color {
-        isDark ? Color(hex: 0x0C0C0E).opacity(0.80) : Color(hex: 0xD8DCE6).opacity(0.86)
+    var hudPillBackground: Color {
+        isDark ? Color(hex: 0x121216).opacity(0.76) : Color.white.opacity(0.82)
     }
 
-    var thoughtBubbleBorder: Color {
-        isDark ? Color.white.opacity(0.18) : Color(hex: 0x1F2328).opacity(0.14)
+    var toastTint: Color {
+        isDark ? Color(hex: 0x111115).opacity(0.84) : Color(hex: 0xF8F9FB).opacity(0.90)
+    }
+
+    var toastBorder: Color {
+        isDark ? Color.white.opacity(0.14) : Color(hex: 0x1C1F24).opacity(0.12)
     }
 
     static var accentGradient: LinearGradient {
@@ -126,7 +175,7 @@ struct AdaptiveGlassSurface<S: InsettableShape>: ViewModifier {
     }
 }
 
-struct ThoughtBubbleGlass<S: InsettableShape>: ViewModifier {
+struct CinemaToastGlass<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let shape: S
 
@@ -134,16 +183,16 @@ struct ThoughtBubbleGlass<S: InsettableShape>: ViewModifier {
         let palette = AppPalette(colorScheme: colorScheme)
         if #available(macOS 26.0, *) {
             content
-                .glassEffect(.regular.tint(palette.thoughtBubbleTint), in: shape)
-                .shadow(color: Color.black.opacity(palette.isDark ? 0.42 : 0.18), radius: 14, x: 0, y: 6)
+                .glassEffect(.regular.tint(palette.toastTint), in: shape)
+                .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
         } else {
             content
                 .background(.ultraThinMaterial, in: shape)
-                .background(palette.thoughtBubbleTint, in: shape)
+                .background(palette.toastTint, in: shape)
                 .overlay(
-                    shape.strokeBorder(palette.thoughtBubbleBorder, lineWidth: 0.9)
+                    shape.strokeBorder(palette.toastBorder, lineWidth: 0.85)
                 )
-                .shadow(color: Color.black.opacity(palette.isDark ? 0.42 : 0.18), radius: 14, x: 0, y: 6)
+                .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
         }
     }
 }
@@ -160,8 +209,32 @@ extension View {
         modifier(AdaptiveGlassSurface(shape: Capsule(), prominent: prominent))
     }
 
-    func thoughtBubbleGlass<S: InsettableShape>(in shape: S) -> some View {
-        modifier(ThoughtBubbleGlass(shape: shape))
+    func cinemaToastGlass<S: InsettableShape>(in shape: S) -> some View {
+        modifier(CinemaToastGlass(shape: shape))
+    }
+
+    func subtleHoverBackground(cornerRadius: CGFloat = 8) -> some View {
+        modifier(SubtleHoverBackground(cornerRadius: cornerRadius))
+    }
+}
+
+struct SubtleHoverBackground: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        let palette = AppPalette(colorScheme: colorScheme)
+        content
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(isHovered ? palette.hoverSurface : Color.clear)
+            )
+            .onHover { hovering in
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    isHovered = hovering
+                }
+            }
     }
 }
 
@@ -216,6 +289,7 @@ struct WindowFullscreenObserver: NSViewRepresentable {
             observedWindow = window
             guard let window else { return }
 
+            configureCinemaWindow(window)
             onChange(window.styleMask.contains(.fullScreen))
 
             tokens.append(nc.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
@@ -231,9 +305,95 @@ struct WindowFullscreenObserver: NSViewRepresentable {
                 Task { @MainActor in self?.onChange(false) }
             })
         }
+
+        private func configureCinemaWindow(_ window: NSWindow) {
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.styleMask.insert(.fullSizeContentView)
+            window.isOpaque = true
+            window.backgroundColor = NSColor(srgbRed: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0E / 255.0, alpha: 1.0)
+        }
     }
 
     private final class ObserverView: NSView {
+        var onAttach: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onAttach?(window)
+        }
+    }
+}
+
+struct WindowPointerActivityMonitor: NSViewRepresentable {
+    let onActivity: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onActivity: onActivity)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = TrackerView()
+        view.onAttach = { [weak coordinator = context.coordinator] window in
+            coordinator?.attach(to: window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onActivity = onActivity
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var onActivity: () -> Void
+        private weak var observedWindow: NSWindow?
+        private nonisolated(unsafe) var monitor: Any?
+        private var lastFireTime: TimeInterval = 0
+
+        init(onActivity: @escaping () -> Void) {
+            self.onActivity = onActivity
+        }
+
+        func attach(to window: NSWindow?) {
+            guard observedWindow !== window else { return }
+            detach()
+            observedWindow = window
+            guard window != nil else { return }
+
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+                guard let self, let targetWindow = self.observedWindow else { return event }
+                if event.window === targetWindow || event.window == nil {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - self.lastFireTime >= 0.12 {
+                        self.lastFireTime = now
+                        self.onActivity()
+                    }
+                }
+                return event
+            }
+        }
+
+        func detach() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            observedWindow = nil
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+    }
+
+    private final class TrackerView: NSView {
         var onAttach: ((NSWindow?) -> Void)?
 
         override func viewDidMoveToWindow() {

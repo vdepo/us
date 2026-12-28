@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
@@ -20,10 +21,13 @@ const (
 	maxMessageRunes     = 1000
 	maxReactionsPerUser = 3
 	maxAvatarBytes      = 256 * 1024
-	maxReadBytes    = 512 * 1024
-	writeWait       = 10 * time.Second
-	pongWait        = 60 * time.Second
-	pingPeriod      = 25 * time.Second
+	maxReadBytes        = 512 * 1024
+	writeWait           = 10 * time.Second
+	pongWait            = 60 * time.Second
+	pingPeriod          = 25 * time.Second
+	defaultMaxClients   = 32
+	defaultWSRateBurst  = 25.0
+	defaultWSRatePerSec = 12.0
 )
 
 var ytIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
@@ -43,76 +47,154 @@ type ChatMessage struct {
 }
 
 type RoomSnapshot struct {
-	Provider  string        `json:"provider,omitempty"`
-	VideoID   string        `json:"videoId"`
-	EmbedURL  string        `json:"embedUrl,omitempty"`
-	SourceURL string        `json:"sourceUrl,omitempty"`
-	Playing   bool          `json:"playing"`
-	Time      float64       `json:"time"`
-	UpdatedAt int64         `json:"updatedAt"`
-	Seq       uint64        `json:"seq"`
-	Users     []UserProfile `json:"users"`
-	Messages  []ChatMessage `json:"messages"`
+	Provider   string        `json:"provider,omitempty"`
+	VideoID    string        `json:"videoId"`
+	EmbedURL   string        `json:"embedUrl,omitempty"`
+	SourceURL  string        `json:"sourceUrl,omitempty"`
+	Playing    bool          `json:"playing"`
+	Time       float64       `json:"time"`
+	UpdatedAt  int64         `json:"updatedAt"`
+	ServerTime int64         `json:"serverTime,omitempty"`
+	Seq        uint64        `json:"seq"`
+	Users      []UserProfile `json:"users"`
+	Messages   []ChatMessage `json:"messages"`
 }
 
 type IncomingMessage struct {
-	Type      string       `json:"type"`
-	User      *UserProfile `json:"user,omitempty"`
-	Provider  string       `json:"provider,omitempty"`
-	VideoID   string       `json:"videoId,omitempty"`
-	EmbedURL  string       `json:"embedUrl,omitempty"`
-	SourceURL string       `json:"sourceUrl,omitempty"`
-	URL       string       `json:"url,omitempty"`
-	Action    string       `json:"action,omitempty"`
-	Time      float64      `json:"time,omitempty"`
-	Text      string       `json:"text,omitempty"`
-	MessageID string       `json:"messageId,omitempty"`
-	Emoji     string       `json:"emoji,omitempty"`
+	Type       string       `json:"type"`
+	User       *UserProfile `json:"user,omitempty"`
+	Provider   string       `json:"provider,omitempty"`
+	VideoID    string       `json:"videoId,omitempty"`
+	EmbedURL   string       `json:"embedUrl,omitempty"`
+	SourceURL  string       `json:"sourceUrl,omitempty"`
+	URL        string       `json:"url,omitempty"`
+	Action     string       `json:"action,omitempty"`
+	Time       float64      `json:"time,omitempty"`
+	StartTime  float64      `json:"startTime,omitempty"`
+	Seq        uint64       `json:"seq,omitempty"`
+	UpdatedAt  int64        `json:"updatedAt,omitempty"`
+	ClientTime int64        `json:"clientTime,omitempty"`
+	Text       string       `json:"text,omitempty"`
+	MessageID  string       `json:"messageId,omitempty"`
+	Emoji      string       `json:"emoji,omitempty"`
 }
 
 type OutgoingMessage struct {
-	Type      string              `json:"type"`
-	Room      *RoomSnapshot       `json:"room,omitempty"`
-	Users     []UserProfile       `json:"users,omitempty"`
-	SenderID  string              `json:"senderId,omitempty"`
-	Provider  string              `json:"provider,omitempty"`
-	VideoID   string              `json:"videoId,omitempty"`
-	EmbedURL  string              `json:"embedUrl,omitempty"`
-	SourceURL string              `json:"sourceUrl,omitempty"`
-	Action    string              `json:"action,omitempty"`
-	Time      float64             `json:"time,omitempty"`
-	UpdatedAt int64               `json:"updatedAt,omitempty"`
-	Seq       uint64              `json:"seq,omitempty"`
-	Message   *ChatMessage        `json:"message,omitempty"`
-	MessageID string              `json:"messageId,omitempty"`
-	Reactions map[string][]string `json:"reactions,omitempty"`
+	Type       string              `json:"type"`
+	Room       *RoomSnapshot       `json:"room,omitempty"`
+	Users      []UserProfile       `json:"users,omitempty"`
+	SenderID   string              `json:"senderId,omitempty"`
+	Provider   string              `json:"provider,omitempty"`
+	VideoID    string              `json:"videoId,omitempty"`
+	EmbedURL   string              `json:"embedUrl,omitempty"`
+	SourceURL  string              `json:"sourceUrl,omitempty"`
+	Action     string              `json:"action,omitempty"`
+	Time       float64             `json:"time,omitempty"`
+	StartTime  float64             `json:"startTime,omitempty"`
+	UpdatedAt  int64               `json:"updatedAt,omitempty"`
+	ServerTime int64               `json:"serverTime,omitempty"`
+	ClientTime int64               `json:"clientTime,omitempty"`
+	Seq        uint64              `json:"seq,omitempty"`
+	Message    *ChatMessage        `json:"message,omitempty"`
+	MessageID  string              `json:"messageId,omitempty"`
+	Reactions  map[string][]string `json:"reactions,omitempty"`
+}
+
+type tokenBucket struct {
+	mu     sync.Mutex
+	tokens float64
+	burst  float64
+	rate   float64
+	last   time.Time
+}
+
+func newTokenBucket(burst, ratePerSec float64) *tokenBucket {
+	return &tokenBucket{
+		tokens: burst,
+		burst:  burst,
+		rate:   ratePerSec,
+		last:   time.Now(),
+	}
+}
+
+func (tb *tokenBucket) allow(now time.Time) bool {
+	if tb == nil {
+		return true
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	elapsed := now.Sub(tb.last).Seconds()
+	if elapsed > 0 {
+		tb.tokens += elapsed * tb.rate
+		if tb.tokens > tb.burst {
+			tb.tokens = tb.burst
+		}
+		tb.last = now
+	}
+	if tb.tokens < 1.0 {
+		return false
+	}
+	tb.tokens -= 1.0
+	return true
 }
 
 type Client struct {
-	hub  *Hub
-	conn *websocket.Conn
-	send chan []byte
-	user UserProfile
+	hub     *Hub
+	conn    *websocket.Conn
+	send    chan []byte
+	user    UserProfile
+	limiter *tokenBucket
+}
+
+type HubConfig struct {
+	MaxClients      int
+	RateLimitBurst  float64
+	RateLimitPerSec float64
 }
 
 type Hub struct {
-	mu        sync.RWMutex
-	clients   map[*Client]struct{}
-	provider  string
-	videoID   string
-	embedURL  string
-	sourceURL string
-	playing   bool
-	timeSec   float64
-	updatedAt int64
-	seq       uint64
-	messages  []ChatMessage
+	mu                 sync.RWMutex
+	clients            map[*Client]struct{}
+	maxClients         int
+	rateBurst          float64
+	ratePerSec         float64
+	provider           string
+	videoID            string
+	embedURL           string
+	sourceURL          string
+	playing            bool
+	timeSec            float64
+	updatedAt          int64
+	seq                uint64
+	mediaSeq           uint64
+	lastMutator        *Client
+	lastMutatorBaseSeq uint64
+	messages           []ChatMessage
 }
 
 func NewHub() *Hub {
+	return NewHubWithConfig(HubConfig{})
+}
+
+func NewHubWithConfig(cfg HubConfig) *Hub {
+	maxClients := cfg.MaxClients
+	if maxClients <= 0 {
+		maxClients = defaultMaxClients
+	}
+	burst := cfg.RateLimitBurst
+	if burst <= 0 {
+		burst = defaultWSRateBurst
+	}
+	rate := cfg.RateLimitPerSec
+	if rate <= 0 {
+		rate = defaultWSRatePerSec
+	}
 	return &Hub{
-		clients:  make(map[*Client]struct{}),
-		messages: make([]ChatMessage, 0, 32),
+		clients:    make(map[*Client]struct{}),
+		maxClients: maxClients,
+		rateBurst:  burst,
+		ratePerSec: rate,
+		messages:   make([]ChatMessage, 0, 32),
 	}
 }
 
@@ -122,10 +204,24 @@ func (h *Hub) ClientCount() int {
 	return len(h.clients)
 }
 
-func (h *Hub) Register(c *Client) {
+func (h *Hub) HasCapacity() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.maxClients <= 0 || len(h.clients) < h.maxClients
+}
+
+func (h *Hub) Register(c *Client) bool {
 	h.mu.Lock()
+	if h.maxClients > 0 && len(h.clients) >= h.maxClients {
+		h.mu.Unlock()
+		return false
+	}
+	if c.limiter == nil && h.rateBurst > 0 && h.ratePerSec > 0 {
+		c.limiter = newTokenBucket(h.rateBurst, h.ratePerSec)
+	}
 	h.clients[c] = struct{}{}
 	h.mu.Unlock()
+	return true
 }
 
 func (h *Hub) Unregister(c *Client) {
@@ -134,6 +230,9 @@ func (h *Hub) Unregister(c *Client) {
 	if ok {
 		delete(h.clients, c)
 		close(c.send)
+		if h.lastMutator == c {
+			h.lastMutator = nil
+		}
 	}
 	users := h.collectUsersLocked()
 	h.mu.Unlock()
@@ -143,13 +242,54 @@ func (h *Hub) Unregister(c *Client) {
 	}
 }
 
+func (h *Hub) CloseAll() {
+	h.mu.Lock()
+	clients := make([]*Client, 0, len(h.clients))
+	for c := range h.clients {
+		clients = append(clients, c)
+		delete(h.clients, c)
+		close(c.send)
+	}
+	h.lastMutator = nil
+	h.mu.Unlock()
+
+	for _, c := range clients {
+		if c.conn != nil {
+			_ = c.conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"),
+				time.Now().Add(time.Second),
+			)
+			_ = c.conn.Close()
+		}
+	}
+}
+
+func (h *Hub) evictSlowClient(c *Client) {
+	h.Unregister(c)
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
 func (h *Hub) HandleMessage(c *Client, raw []byte) {
+	if c.limiter != nil && !c.limiter.allow(time.Now()) {
+		return
+	}
+
 	var msg IncomingMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
 	}
 
 	switch msg.Type {
+	case "ping":
+		now := time.Now().UnixMilli()
+		h.sendTo(c, OutgoingMessage{
+			Type:       "pong",
+			ServerTime: now,
+			ClientTime: msg.ClientTime,
+		})
 	case "hello", "profile_update":
 		h.handleProfile(c, msg.User, msg.Type == "hello")
 	case "video_load":
@@ -157,7 +297,7 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 	case "video_clear":
 		h.handleVideoClear(c)
 	case "playback":
-		h.handlePlayback(c, msg.Action, msg.Time)
+		h.handlePlayback(c, msg.Action, msg.Time, msg.Seq)
 	case "chat_send":
 		h.handleChatSend(c, msg.Text)
 	case "chat_react":
@@ -258,36 +398,46 @@ func (h *Hub) handleVideoLoad(c *Client, msg IncomingMessage) {
 		sourceURL = "https://youtu.be/" + id
 	}
 
-	now := time.Now().UnixMilli()
+	startTime := sanitizeMediaTime(msg.StartTime)
+	if startTime == 0 && msg.Time > 0 {
+		startTime = sanitizeMediaTime(msg.Time)
+	}
+
 	h.mu.Lock()
+	now := h.nextTimestampLocked()
 	h.provider = provider
 	h.videoID = videoID
 	h.embedURL = embedURL
 	h.sourceURL = sourceURL
 	h.playing = false
-	h.timeSec = 0
+	h.timeSec = startTime
 	h.updatedAt = now
+	h.lastMutator = c
+	h.lastMutatorBaseSeq = h.seq
 	h.seq++
+	h.mediaSeq = h.seq
 	seq := h.seq
 	senderID := c.user.ID
 	h.mu.Unlock()
 
 	h.broadcast(OutgoingMessage{
-		Type:      "video_load",
-		SenderID:  senderID,
-		Provider:  provider,
-		VideoID:   videoID,
-		EmbedURL:  embedURL,
-		SourceURL: sourceURL,
-		Time:      0,
-		UpdatedAt: now,
-		Seq:       seq,
+		Type:       "video_load",
+		SenderID:   senderID,
+		Provider:   provider,
+		VideoID:    videoID,
+		EmbedURL:   embedURL,
+		SourceURL:  sourceURL,
+		Time:       startTime,
+		StartTime:  startTime,
+		UpdatedAt:  now,
+		ServerTime: now,
+		Seq:        seq,
 	}, c)
 }
 
 func (h *Hub) handleVideoClear(c *Client) {
-	now := time.Now().UnixMilli()
 	h.mu.Lock()
+	now := h.nextTimestampLocked()
 	h.provider = ""
 	h.videoID = ""
 	h.embedURL = ""
@@ -295,29 +445,41 @@ func (h *Hub) handleVideoClear(c *Client) {
 	h.playing = false
 	h.timeSec = 0
 	h.updatedAt = now
+	h.lastMutator = c
+	h.lastMutatorBaseSeq = h.seq
 	h.seq++
+	h.mediaSeq = h.seq
 	seq := h.seq
 	senderID := c.user.ID
 	h.mu.Unlock()
 
 	h.broadcast(OutgoingMessage{
-		Type:      "video_clear",
-		SenderID:  senderID,
-		UpdatedAt: now,
-		Seq:       seq,
+		Type:       "video_clear",
+		SenderID:   senderID,
+		UpdatedAt:  now,
+		ServerTime: now,
+		Seq:        seq,
 	}, c)
 }
 
-func (h *Hub) handlePlayback(c *Client, action string, timeSec float64) {
+func (h *Hub) handlePlayback(c *Client, action string, timeSec float64, clientSeq uint64) {
 	if action != "play" && action != "pause" && action != "seek" {
 		return
 	}
-	if timeSec < 0 {
-		timeSec = 0
-	}
+	timeSec = sanitizeMediaTime(timeSec)
 
-	now := time.Now().UnixMilli()
 	h.mu.Lock()
+	if clientSeq > 0 {
+		if c != h.lastMutator && clientSeq < h.seq {
+			h.mu.Unlock()
+			return
+		}
+		if c == h.lastMutator && clientSeq < h.lastMutatorBaseSeq {
+			h.mu.Unlock()
+			return
+		}
+	}
+	now := h.nextTimestampLocked()
 	switch action {
 	case "play":
 		h.playing = true
@@ -326,19 +488,39 @@ func (h *Hub) handlePlayback(c *Client, action string, timeSec float64) {
 	}
 	h.timeSec = timeSec
 	h.updatedAt = now
+	if c != h.lastMutator {
+		h.lastMutator = c
+		h.lastMutatorBaseSeq = h.seq
+	}
 	h.seq++
 	seq := h.seq
 	senderID := c.user.ID
 	h.mu.Unlock()
 
 	h.broadcast(OutgoingMessage{
-		Type:      "playback",
-		SenderID:  senderID,
-		Action:    action,
-		Time:      timeSec,
-		UpdatedAt: now,
-		Seq:       seq,
+		Type:       "playback",
+		SenderID:   senderID,
+		Action:     action,
+		Time:       timeSec,
+		UpdatedAt:  now,
+		ServerTime: now,
+		Seq:        seq,
 	}, c)
+}
+
+func (h *Hub) nextTimestampLocked() int64 {
+	now := time.Now().UnixMilli()
+	if now < h.updatedAt {
+		return h.updatedAt
+	}
+	return now
+}
+
+func sanitizeMediaTime(t float64) float64 {
+	if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 {
+		return 0
+	}
+	return t
 }
 
 func (h *Hub) handleChatSend(c *Client, text string) {
@@ -433,16 +615,17 @@ func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
 	}
 
 	return RoomSnapshot{
-		Provider:  h.provider,
-		VideoID:   h.videoID,
-		EmbedURL:  h.embedURL,
-		SourceURL: h.sourceURL,
-		Playing:   h.playing,
-		Time:      curTime,
-		UpdatedAt: now,
-		Seq:       h.seq,
-		Users:     users,
-		Messages:  msgs,
+		Provider:   h.provider,
+		VideoID:    h.videoID,
+		EmbedURL:   h.embedURL,
+		SourceURL:  h.sourceURL,
+		Playing:    h.playing,
+		Time:       curTime,
+		UpdatedAt:  now,
+		ServerTime: now,
+		Seq:        h.seq,
+		Users:      users,
+		Messages:   msgs,
 	}
 }
 
@@ -467,9 +650,18 @@ func (h *Hub) sendTo(c *Client, out OutgoingMessage) {
 	if err != nil {
 		return
 	}
-	select {
-	case c.send <- data:
-	default:
+	evict := false
+	h.mu.RLock()
+	if _, ok := h.clients[c]; ok {
+		select {
+		case c.send <- data:
+		default:
+			evict = true
+		}
+	}
+	h.mu.RUnlock()
+	if evict {
+		h.evictSlowClient(c)
 	}
 }
 
@@ -478,8 +670,8 @@ func (h *Hub) broadcast(out OutgoingMessage, exclude *Client) {
 	if err != nil {
 		return
 	}
+	var slow []*Client
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	for c := range h.clients {
 		if c == exclude {
 			continue
@@ -487,7 +679,13 @@ func (h *Hub) broadcast(out OutgoingMessage, exclude *Client) {
 		select {
 		case c.send <- data:
 		default:
+			slow = append(slow, c)
 		}
+	}
+	h.mu.RUnlock()
+
+	for _, c := range slow {
+		h.evictSlowClient(c)
 	}
 }
 

@@ -342,3 +342,228 @@ func TestParseVKAndDirectURL(t *testing.T) {
 		t.Fatal("expected html page not to be direct media url")
 	}
 }
+
+func TestSeqMonotonicStartTimeAndStaleDrop(t *testing.T) {
+	hub := NewHub()
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	c2 := dialTestWS(t, ts.URL, "")
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	readUntilType(t, c1, "state")
+	readUntilType(t, c1, "users")
+
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "kate"}})
+	readUntilType(t, c2, "state")
+	readUntilType(t, c1, "users")
+	readUntilType(t, c2, "users")
+
+	// video_load with startTime -> seq=1, carries startTime and serverTime
+	if err := c1.WriteJSON(IncomingMessage{
+		Type:      "video_load",
+		URL:       "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		StartTime: 42.5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	vEvt := readUntilType(t, c2, "video_load")
+	if vEvt.Seq != 1 || vEvt.Time != 42.5 || vEvt.StartTime != 42.5 || vEvt.ServerTime <= 0 {
+		t.Fatalf("unexpected video_load seq/startTime/serverTime: %+v", vEvt)
+	}
+
+	// c1 sends play -> seq=2
+	if err := c1.WriteJSON(IncomingMessage{Type: "playback", Action: "play", Time: 42.5}); err != nil {
+		t.Fatal(err)
+	}
+	pbPlay := readNextMessage(t, c2)
+	if pbPlay.Type != "playback" || pbPlay.Seq != 2 || pbPlay.ServerTime <= 0 {
+		t.Fatalf("expected playback seq=2, got %+v", pbPlay)
+	}
+
+	// c2 sends stale playback with seq=1 (< hub seq=2) -> must be dropped
+	if err := c2.WriteJSON(IncomingMessage{Type: "playback", Action: "pause", Time: 10.0, Seq: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// c2 sends fresh playback with seq=2 -> must be accepted as seq=3 (and is the very next message c1 receives)
+	if err := c2.WriteJSON(IncomingMessage{Type: "playback", Action: "pause", Time: 50.0, Seq: 2}); err != nil {
+		t.Fatal(err)
+	}
+	pbPause := readNextMessage(t, c1)
+	if pbPause.Type != "playback" || pbPause.Action != "pause" || pbPause.Time != 50.0 || pbPause.Seq != 3 {
+		t.Fatalf("expected stale pause dropped and fresh pause seq=3 delivered, got %+v", pbPause)
+	}
+
+	// JSON ping -> pong with echoed clientTime and serverTime
+	if err := c1.WriteJSON(IncomingMessage{Type: "ping", ClientTime: 123456}); err != nil {
+		t.Fatal(err)
+	}
+	pong := readUntilType(t, c1, "pong")
+	if pong.ClientTime != 123456 || pong.ServerTime <= 0 {
+		t.Fatalf("unexpected pong payload: %+v", pong)
+	}
+}
+
+func TestWSRateLimitAndResolveRateLimitCache(t *testing.T) {
+	hub := NewHubWithConfig(HubConfig{
+		MaxClients:      8,
+		RateLimitBurst:  3,
+		RateLimitPerSec: 0.1,
+	})
+	ts := httptest.NewServer(newServerHandlerWithOptions(hub, ServerOptions{
+		ResolveRateBurst: 2,
+		ResolveRateSec:   0.1,
+		ResolveCacheTTL:  time.Minute,
+	}))
+	defer ts.Close()
+
+	// 1. Per-client WS rate limit: burst=3 (1 hello + 2 chat_send allowed; 3rd chat_send dropped)
+	c1 := dialTestWS(t, ts.URL, "")
+	if err := c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}}); err != nil {
+		t.Fatal(err)
+	}
+	readUntilType(t, c1, "state")
+	readUntilType(t, c1, "users")
+
+	for _, txt := range []string{"m1", "m2", "m3-dropped"} {
+		if err := c1.WriteJSON(IncomingMessage{Type: "chat_send", Text: txt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m1 := readUntilType(t, c1, "chat_message")
+	m2 := readUntilType(t, c1, "chat_message")
+	if m1.Message == nil || m1.Message.Text != "m1" || m2.Message == nil || m2.Message.Text != "m2" {
+		t.Fatalf("unexpected chat messages: m1=%+v m2=%+v", m1, m2)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(180 * time.Millisecond))
+	if _, raw, err := c1.ReadMessage(); err == nil {
+		t.Fatalf("expected 3rd message to be rate-limited, but got: %s", string(raw))
+	}
+
+	// 2. /resolve IP rate limit + cache
+	resolveURL := ts.URL + "/resolve?url=https://youtu.be/dQw4w9WgXcQ"
+	for i := 0; i < 2; i++ {
+		resp, err := http.Get(resolveURL)
+		if err != nil {
+			t.Fatalf("resolve #%d failed: %v", i, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("resolve #%d expected 200, got %d", i, resp.StatusCode)
+		}
+	}
+	resp, err := http.Get(resolveURL)
+	if err != nil {
+		t.Fatalf("resolve #3 failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("resolve #3 expected 429, got %d", resp.StatusCode)
+	}
+}
+
+func TestMaxClientsLimitAndOriginCheck(t *testing.T) {
+	hub := NewHubWithConfig(HubConfig{MaxClients: 2})
+	ts := httptest.NewServer(newServerHandlerWithOptions(hub, ServerOptions{
+		AllowedOrigins: []string{"https://watch.example.com"},
+	}))
+	defer ts.Close()
+
+	// Foreign browser Origin is rejected (403)
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	_, resp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{"https://evil.example.com"}})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed origin, got err=%v resp=%v", err, resp)
+	}
+
+	// Native client (no Origin) and allowed Origin connect up to MaxClients=2
+	c1 := dialTestWS(t, ts.URL, "")
+	c2, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{"https://watch.example.com"}})
+	if err != nil {
+		t.Fatalf("allowed origin dial failed: %v", err)
+	}
+	defer c2.Close()
+
+	// 3rd client hits MaxClients -> 503
+	_, resp3, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err == nil || resp3 == nil || resp3.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when room is full, got err=%v resp=%v", err, resp3)
+	}
+
+	// Closing c1 frees a slot so a new client can connect
+	_ = c1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.ClientCount() >= 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	c3 := dialTestWS(t, ts.URL, "")
+	_ = c3.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u3", Name: "sam"}})
+	st := readUntilType(t, c3, "state")
+	if st.Room == nil {
+		t.Fatal("expected state snapshot after slot freed")
+	}
+}
+
+func TestReconnectSnapshotAndSlowClientEviction(t *testing.T) {
+	hub := NewHub()
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	readUntilType(t, c1, "state")
+	readUntilType(t, c1, "users")
+
+	_ = c1.WriteJSON(IncomingMessage{
+		Type:      "video_load",
+		URL:       "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		StartTime: 100.0,
+	})
+	_ = c1.WriteJSON(IncomingMessage{
+		Type:   "playback",
+		Action: "play",
+		Time:   100.0,
+	})
+	_ = c1.WriteJSON(IncomingMessage{
+		Type: "chat_send",
+		Text: "reconnecting soon",
+	})
+	readUntilType(t, c1, "chat_message")
+
+	time.Sleep(120 * time.Millisecond)
+
+	// Simulate reconnect: new WS connection sends hello
+	c2 := dialTestWS(t, ts.URL, "")
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "kate"}})
+	st := readUntilType(t, c2, "state")
+	if st.Room == nil {
+		t.Fatal("expected reconnect state snapshot")
+	}
+	if st.Room.VideoID != "dQw4w9WgXcQ" || !st.Room.Playing || st.Room.Seq < 2 {
+		t.Fatalf("unexpected reconnect room state: %+v", st.Room)
+	}
+	if st.Room.Time < 100.05 || st.Room.ServerTime <= 0 {
+		t.Fatalf("expected projected time > 100.05 and serverTime > 0, got time=%v serverTime=%d", st.Room.Time, st.Room.ServerTime)
+	}
+	if len(st.Room.Messages) != 1 || st.Room.Messages[0].Text != "reconnecting soon" {
+		t.Fatalf("expected chat history preserved on reconnect, got %+v", st.Room.Messages)
+	}
+
+	// Slow client with full send buffer is evicted cleanly without panic/race
+	stuck := &Client{
+		hub:  hub,
+		send: make(chan []byte, 1),
+		user: UserProfile{ID: "stuck", Name: "stuck"},
+	}
+	if !hub.Register(stuck) {
+		t.Fatal("expected stuck client register to succeed")
+	}
+	stuck.send <- []byte("prefilled")
+	before := hub.ClientCount()
+	hub.broadcast(OutgoingMessage{Type: "users", Users: nil}, nil)
+	if hub.ClientCount() != before-1 {
+		t.Fatalf("expected stuck client evicted (before=%d after=%d)", before, hub.ClientCount())
+	}
+}

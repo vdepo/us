@@ -3,8 +3,8 @@ import SwiftUI
 private let quickReactions = ["❤️", "😂", "🔥", "👍", "😮", "😢"]
 private let quickEmojis = ["🍿", "❤️", "😂", "🔥", "👍", "😮", "😢", "🎉", "👀", "🥰", "😭", "✨"]
 
-struct FloatingBubblesOverlay: View {
-    let bubbles: [FloatingBubble]
+struct CinemaToastOverlay: View {
+    let toasts: [CinemaToast]
     @Environment(\.colorScheme) private var colorScheme
 
     private var palette: AppPalette {
@@ -12,259 +12,113 @@ struct FloatingBubblesOverlay: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(bubbles) { bubble in
-                ThoughtBubbleView(bubble: bubble, palette: palette)
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(toasts) { toast in
+                CinemaToastRow(toast: toast, palette: palette)
                     .transition(.asymmetric(
-                        insertion: .scale(scale: 0.88, anchor: .bottomLeading)
+                        insertion: .scale(scale: 0.92, anchor: .bottomLeading)
                             .combined(with: .move(edge: .bottom))
                             .combined(with: .opacity),
-                        removal: .scale(scale: 0.94, anchor: .bottomLeading)
+                        removal: .scale(scale: 0.96, anchor: .bottomLeading)
                             .combined(with: .opacity)
                     ))
             }
         }
-        .animation(.spring(response: 0.36, dampingFraction: 0.78), value: bubbles.map(\.id))
-        .padding(.leading, 18)
-        .padding(.bottom, 18)
+        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: toasts.map(\.id))
         .allowsHitTesting(false)
     }
 }
 
-private struct ThoughtBubbleView: View {
-    let bubble: FloatingBubble
+private struct CinemaToastRow: View {
+    let toast: CinemaToast
     let palette: AppPalette
 
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            AvatarView(avatar: bubble.message.user.avatar, name: bubble.message.user.name, size: 28)
-                .shadow(color: Color.black.opacity(0.32), radius: 6, x: 0, y: 2)
-
-            // Thought-bubble trailing dots
-            HStack(alignment: .bottom, spacing: 3) {
-                Circle()
-                    .fill(Color.clear)
-                    .frame(width: 6, height: 6)
-                    .thoughtBubbleGlass(in: Circle())
-                    .offset(y: -3)
-
-                Circle()
-                    .fill(Color.clear)
-                    .frame(width: 9, height: 9)
-                    .thoughtBubbleGlass(in: Circle())
-                    .offset(y: -9)
-            }
-
-            // Rounded frosted thought bubble
-            VStack(alignment: .leading, spacing: 2) {
-                Text(bubble.message.user.name)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(palette.secondary)
-
-                Text(bubble.message.text)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.foreground)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 15)
-            .padding(.vertical, 9)
-            .thoughtBubbleGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .frame(maxWidth: 330, alignment: .leading)
+    private var toneColor: Color {
+        switch toast.tone {
+        case .neutral: return palette.secondary
+        case .accent: return AppPalette.accent
+        case .success: return AppPalette.success
+        case .warning: return AppPalette.warning
         }
     }
-}
-
-struct ChatDrawerView: View {
-    @Bindable var store: RoomStore
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var draftText: String = ""
-    @State private var showEmojiPicker: Bool = false
-
-    private var palette: AppPalette {
-        AppPalette(colorScheme: colorScheme)
-    }
-
-    private var canSend: Bool {
-        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Collapse / expand bar
-            Button {
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                    store.isChatExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: store.isChatExpanded ? "chevron.down" : "chevron.up")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(palette.secondary)
-
-                    Text("чат")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.foreground)
-
-                    if !store.isChatExpanded && store.unreadCount > 0 {
-                        Text("\(store.unreadCount)")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(AppPalette.accentGradient))
-                    }
-
-                    Spacer()
-
-                    if !store.isChatExpanded, let last = store.messages.last {
-                        Text("\(last.user.name): \(last.text)")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(palette.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 360, alignment: .trailing)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 36)
-                .contentShape(Rectangle())
+        HStack(spacing: 8) {
+            if let avatar = toast.avatar, let actorName = toast.actorName {
+                AvatarView(avatar: avatar, name: actorName, size: 22)
+            } else if let icon = toast.icon {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(toneColor)
+                    .frame(width: 20, height: 20)
+                    .background(Circle().fill(toneColor.opacity(0.16)))
             }
-            .buttonStyle(.plain)
 
-            if store.isChatExpanded {
-                Rectangle()
-                    .fill(palette.divider)
-                    .frame(height: 1)
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            if store.messages.isEmpty {
-                                Text("пока тихо — напиши что-нибудь")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(palette.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .padding(.vertical, 32)
-                            } else {
-                                ForEach(store.messages) { msg in
-                                    ChatMessageBubbleRow(
-                                        message: msg,
-                                        isOwn: msg.user.id == store.userId,
-                                        currentUserId: store.userId,
-                                        palette: palette,
-                                        onToggleReaction: { emoji in
-                                            store.toggleReaction(messageId: msg.id, emoji: emoji)
-                                        }
-                                    )
-                                    .id(msg.id)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                    }
-                    .frame(height: 192)
-                    .onChange(of: store.messages.count) { _, _ in
-                        if let lastId = store.messages.last?.id {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(lastId, anchor: .bottom)
-                            }
-                        }
-                    }
-                }
-
-                // Input capsule bar
-                HStack(spacing: 8) {
-                    Button {
-                        showEmojiPicker.toggle()
-                    } label: {
-                        Image(systemName: "face.smiling")
-                            .font(.system(size: 15))
-                            .foregroundStyle(palette.secondary)
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(.plain)
-                    .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
-                        LazyVGrid(columns: Array(repeating: GridItem(.fixed(32)), count: 6), spacing: 6) {
-                            ForEach(quickEmojis, id: \.self) { emoji in
-                                Button {
-                                    draftText += emoji
-                                    showEmojiPicker = false
-                                } label: {
-                                    Text(emoji)
-                                        .font(.system(size: 18))
-                                        .frame(width: 28, height: 28)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(10)
-                        .background(palette.background)
-                    }
-
-                    TextField("написать сообщение...", text: $draftText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.foreground)
-                        .onSubmit {
-                            sendDraft()
-                        }
-
-                    Button {
-                        sendDraft()
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 26, height: 26)
-                            .background(
-                                Circle()
-                                    .fill(canSend ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(palette.secondary.opacity(0.28)))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                }
-                .padding(.leading, 8)
-                .padding(.trailing, 5)
-                .padding(.vertical, 5)
-                .adaptiveGlassCapsule()
-                .padding(.horizontal, 14)
-                .padding(.top, 4)
-                .padding(.bottom, 10)
-            }
-        }
-        .background(palette.background)
-    }
-
-    private func sendDraft() {
-        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        store.sendChatMessage(text)
-        draftText = ""
-    }
-}
-
-struct FullscreenChatOverlayView: View {
-    @Bindable var store: RoomStore
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var draftText: String = ""
-    @State private var showEmojiPicker: Bool = false
-
-    private var palette: AppPalette {
-        AppPalette(colorScheme: colorScheme)
-    }
-
-    private var canSend: Bool {
-        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
             HStack(spacing: 6) {
+                if toast.avatar != nil, let icon = toast.icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(toneColor)
+                }
+
+                Text(toast.title)
+                    .font(AppTypography.controlSemibold)
+                    .foregroundStyle(palette.foreground)
+                    .lineLimit(1)
+
+                if let detail = toast.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(AppTypography.monoMicro)
+                        .foregroundStyle(palette.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(palette.hoverSurface))
+                }
+            }
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 12)
+        .padding(.vertical, 7)
+        .cinemaToastGlass(in: Capsule())
+    }
+}
+
+struct SideChatPanelView: View {
+    private static let bottomAnchorID = "chat-bottom-anchor"
+
+    @Bindable var store: RoomStore
+    let isFullscreen: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var draftText: String = ""
+    @State private var showEmojiPicker: Bool = false
+
+    private var palette: AppPalette {
+        AppPalette(colorScheme: colorScheme)
+    }
+
+    private var canSend: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(AppPalette.accent)
+
                 Text("чат")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.foreground)
+
+                if !store.users.isEmpty {
+                    Text("\(store.users.count)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(palette.hoverSurface))
+                }
 
                 Spacer()
 
@@ -276,38 +130,30 @@ struct FullscreenChatOverlayView: View {
                     Image(systemName: store.fullscreenChatSide == .leading ? "rectangle.righthalf.inset.filled" : "rectangle.lefthalf.inset.filled")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.secondary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
+                        .subtleHoverBackground(cornerRadius: 7)
                 }
                 .buttonStyle(.plain)
                 .help(store.fullscreenChatSide == .leading ? "перенести чат вправо" : "перенести чат влево")
 
                 Button {
-                    NSApp.keyWindow?.toggleFullScreen(nil)
-                } label: {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.secondary)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.plain)
-                .help("развернуть обратно")
-
-                Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        store.showFullscreenChatOverlay = false
+                        store.setChatVisible(false)
                     }
                 } label: {
                     Image(systemName: store.fullscreenChatSide == .leading ? "sidebar.left" : "sidebar.right")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(palette.secondary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
+                        .subtleHoverBackground(cornerRadius: 7)
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut("k", modifiers: .command)
-                .help("задвинуть чат (⌘K)")
+                .help("скрыть чат (⌘K)")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.top, (isFullscreen || store.fullscreenChatSide == .leading) ? 38 : 12)
+            .padding(.bottom, 10)
 
             Rectangle()
                 .fill(palette.divider)
@@ -317,11 +163,16 @@ struct FullscreenChatOverlayView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         if store.messages.isEmpty {
-                            Text("пока тихо — напиши что-нибудь")
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 32)
+                            VStack(spacing: 8) {
+                                Image(systemName: "bubble.left.and.bubble.right")
+                                    .font(.system(size: 22, weight: .light))
+                                    .foregroundStyle(palette.secondary.opacity(0.55))
+                                Text("пока тихо — напиши что-нибудь")
+                                    .font(AppTypography.control)
+                                    .foregroundStyle(palette.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 48)
                         } else {
                             ForEach(store.messages) { msg in
                                 ChatMessageBubbleRow(
@@ -336,15 +187,28 @@ struct FullscreenChatOverlayView: View {
                                 .id(msg.id)
                             }
                         }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id(Self.bottomAnchorID)
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.top, 16)
+                    .padding(.bottom, 8)
+                }
+                .defaultScrollAnchor(.bottom)
+                .onAppear {
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
+                .onChange(of: store.messages.last?.id) { _, _ in
+                    scrollToBottom(proxy: proxy, animated: true)
                 }
                 .onChange(of: store.messages.count) { _, _ in
-                    if let lastId = store.messages.last?.id {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(lastId, anchor: .bottom)
-                        }
+                    scrollToBottom(proxy: proxy, animated: true)
+                }
+                .onChange(of: store.isChatVisible) { _, visible in
+                    if visible {
+                        scrollToBottom(proxy: proxy, animated: false)
                     }
                 }
             }
@@ -404,11 +268,29 @@ struct FullscreenChatOverlayView: View {
             .padding(.trailing, 5)
             .padding(.vertical, 5)
             .adaptiveGlassCapsule()
-            .padding(10)
+            .padding(12)
         }
-        .frame(width: 340)
+        .frame(width: isFullscreen ? 340 : 320)
         .frame(maxHeight: .infinity)
-        .background(palette.background)
+        .background(.ultraThinMaterial)
+        .background(palette.panelBackground.opacity(palette.isDark ? 0.86 : 0.78))
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        let perform = {
+            if animated {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
+        }
+        perform()
+        Task { @MainActor in
+            await Task.yield()
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+        }
     }
 
     private func sendDraft() {
@@ -426,7 +308,12 @@ private struct ChatMessageBubbleRow: View {
     let palette: AppPalette
     let onToggleReaction: (String) -> Void
 
-    @State private var isHovered = false
+    @State private var isRowHovered = false
+    @State private var isBarHovered = false
+
+    private var showReactions: Bool {
+        isRowHovered || isBarHovered
+    }
 
     private var sortedReactions: [(emoji: String, users: [String])] {
         message.reactions
@@ -458,22 +345,19 @@ private struct ChatMessageBubbleRow: View {
         HStack(alignment: .bottom, spacing: 8) {
             if isOwn {
                 Spacer(minLength: 48)
-                if isHovered {
-                    quickReactionBar
-                }
                 bubbleColumn
             } else {
                 AvatarView(avatar: message.user.avatar, name: message.user.name, size: 26)
                 bubbleColumn
-                if isHovered {
-                    quickReactionBar
-                }
                 Spacer(minLength: 48)
             }
         }
+        .frame(maxWidth: .infinity, alignment: isOwn ? .trailing : .leading)
+        .contentShape(Rectangle())
+        .zIndex(showReactions ? 10 : 0)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.14)) {
-                isHovered = hovering
+                isRowHovered = hovering
             }
         }
     }
@@ -553,6 +437,18 @@ private struct ChatMessageBubbleRow: View {
                     }
                 }
                 .padding(.top, 1)
+            }
+        }
+        .overlay(alignment: isOwn ? .topTrailing : .topLeading) {
+            if showReactions {
+                quickReactionBar
+                    .fixedSize()
+                    .offset(y: isOwn ? -22 : -14)
+                    .onHover { hovering in
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            isBarHovered = hovering
+                        }
+                    }
             }
         }
     }

@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
+import Network
 import Observation
 import SwiftUI
-import UserNotifications
 
 enum FullscreenChatSide: String, CaseIterable {
     case leading
@@ -13,8 +13,39 @@ enum FullscreenChatSide: String, CaseIterable {
     }
 }
 
-extension Notification.Name {
-    static let usOpenChatFromNotification = Notification.Name("us.openChatFromNotification")
+enum CinemaToastTone: Equatable, Sendable {
+    case neutral
+    case accent
+    case success
+    case warning
+}
+
+struct CinemaToast: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let title: String
+    let detail: String?
+    let icon: String?
+    let avatar: String?
+    let actorName: String?
+    let tone: CinemaToastTone
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        detail: String? = nil,
+        icon: String? = nil,
+        avatar: String? = nil,
+        actorName: String? = nil,
+        tone: CinemaToastTone = .neutral
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.icon = icon
+        self.avatar = avatar
+        self.actorName = actorName
+        self.tone = tone
+    }
 }
 
 @MainActor
@@ -28,6 +59,7 @@ final class RoomStore {
         static let avatar = "us.avatar"
         static let themeMode = "us.themeMode"
         static let fullscreenChatSide = "us.fullscreenChatSide"
+        static let watchHistory = "us.watchHistory"
     }
 
     var serverAddress: String
@@ -49,7 +81,7 @@ final class RoomStore {
     var connectionState: ConnectionState = .disconnected
     var users: [UserProfile] = []
     var messages: [ChatMessage] = []
-    var floatingBubbles: [FloatingBubble] = []
+    var toasts: [CinemaToast] = []
     var currentProvider: MediaProvider = .youtube
     var currentVideoID: String = ""
     var currentEmbedURL: String = ""
@@ -62,20 +94,36 @@ final class RoomStore {
         !currentVideoID.isEmpty || !currentEmbedURL.isEmpty
     }
 
+    var currentMedia: MediaSource? {
+        guard hasActiveMedia else { return nil }
+        return MediaSource(
+            provider: currentProvider,
+            videoId: currentVideoID,
+            embedUrl: currentEmbedURL,
+            sourceUrl: currentSourceURL
+        )
+    }
+
+    var watchHistory: [WatchHistoryItem] = []
+
     static let maxReactionsPerUser = 3
+    private static let maxWatchHistoryItems = 50
+    private static let incomingSoundCooldown: TimeInterval = 1.5
+
+    @ObservationIgnored private var lastIncomingSoundAt: Date = .distantPast
+    @ObservationIgnored private var activeNotificationSound: NSSound?
+    @ObservationIgnored private var lastHistorySaveAt: Date = .distantPast
 
     var isChatExpanded: Bool = true {
         didSet {
             if isChatExpanded {
                 unreadCount = 0
-                floatingBubbles.removeAll()
             }
         }
     }
     var isWindowFullscreen: Bool = false {
         didSet {
             if isWindowFullscreen {
-                isChatExpanded = false
                 showFullscreenChatOverlay = false
             } else {
                 showFullscreenChatOverlay = false
@@ -86,13 +134,82 @@ final class RoomStore {
         didSet {
             if showFullscreenChatOverlay {
                 unreadCount = 0
-                floatingBubbles.removeAll()
             }
         }
+    }
+
+    var isChatVisible: Bool {
+        isWindowFullscreen ? showFullscreenChatOverlay : isChatExpanded
+    }
+
+    func setChatVisible(_ visible: Bool) {
+        if isWindowFullscreen {
+            showFullscreenChatOverlay = visible
+        } else {
+            isChatExpanded = visible
+        }
+    }
+
+    func toggleChatVisible() {
+        setChatVisible(!isChatVisible)
     }
     var unreadCount: Int = 0
     var showSettings: Bool = false
     var isVideoHooked: Bool = false
+
+    // Slice 2 UI hooks: live sync status & latest room sync event
+    var syncStatus: SyncStatus = .idle
+    var lastSyncEvent: SyncEvent?
+    var lastDriftSeconds: Double = 0
+    var reconnectAttemptCount: Int = 0
+
+    var syncIndicator: (text: String, tone: CinemaToastTone, isActive: Bool)? {
+        if case .connecting = connectionState, reconnectAttemptCount > 0 {
+            let suffix = reconnectAttemptCount > 1 ? " #\(reconnectAttemptCount)" : ""
+            return ("переподключение\(suffix)…", .warning, true)
+        }
+        guard hasActiveMedia else { return nil }
+        switch syncStatus {
+        case .synced:
+            return ("синхронизировано", .success, false)
+        case .catchingUp(let drift, _):
+            let effective = abs(drift) > 0.05 ? drift : lastDriftSeconds
+            return ("догоняем \(Self.formatSignedDrift(effective))", .warning, true)
+        case .seeking(let drift):
+            let effective = abs(drift) > 0.05 ? drift : lastDriftSeconds
+            return ("выравниваем \(Self.formatSignedDrift(effective))", .warning, true)
+        case .buffering:
+            return ("буферизация…", .warning, true)
+        case .idle:
+            if !isVideoHooked {
+                return ("подключаем плеер…", .neutral, true)
+            }
+            return nil
+        }
+    }
+
+    var roomInviteText: String {
+        let addr = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = roomSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if secret.isEmpty {
+            return addr
+        }
+        return "\(addr) (секрет: \(secret))"
+    }
+
+    func copyRoomInvite() {
+        let invite = roomInviteText
+        guard !invite.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(invite, forType: .string)
+        pushToast(
+            title: "инвайт скопирован",
+            detail: serverAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+            icon: "checkmark.circle.fill",
+            tone: .success,
+            duration: 2.4
+        )
+    }
 
     let playerBridge = PlayerBridge()
 
@@ -104,9 +221,30 @@ final class RoomStore {
 
     private var wsTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
+    private var pingLoopTask: Task<Void, Never>?
+    private var driftLoopTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var wakeVerifyTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var shouldAutoReconnect = true
+
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private let pathMonitorQueue = DispatchQueue(label: "us.network.monitor")
+    @ObservationIgnored private var lastNetworkSatisfied: Bool?
+    @ObservationIgnored private var lastInterfaceSignature: String = ""
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+
+    @ObservationIgnored private var lastAppliedSeq: UInt64 = 0
+    @ObservationIgnored private var lastAppliedUpdatedAt: Int64 = 0
+    @ObservationIgnored private var serverClockOffsetMs: Double = 0
+    @ObservationIgnored private var hasServerClockOffset: Bool = false
+    @ObservationIgnored private var roomIsPlaying: Bool = false
+    @ObservationIgnored private var roomAnchorTime: Double = 0
+    @ObservationIgnored private var roomAnchorDate: Date = Date()
+
+    private static let pingIntervalSeconds: Double = 15.0
+    private static let pingTimeoutSeconds: Double = 8.0
+    private static let driftCheckIntervalSeconds: Double = 6.0
 
     var endpoint: ServerEndpoint? {
         ServerEndpoint.parse(address: serverAddress, secret: roomSecret)
@@ -139,6 +277,10 @@ final class RoomStore {
         self.avatar = d.string(forKey: Keys.avatar) ?? "🍿"
         self.themeMode = d.string(forKey: Keys.themeMode).flatMap(ThemeMode.init(rawValue:)) ?? .dark
         self.fullscreenChatSide = d.string(forKey: Keys.fullscreenChatSide).flatMap(FullscreenChatSide.init(rawValue:)) ?? .trailing
+        if let rawHistory = d.data(forKey: Keys.watchHistory),
+           let decoded = try? JSONDecoder().decode([WatchHistoryItem].self, from: rawHistory) {
+            self.watchHistory = decoded.sorted { $0.updatedAt > $1.updatedAt }
+        }
 
         playerBridge.onLocalPlayback = { [weak self] action, time in
             self?.sendPlayback(action: action, time: time)
@@ -146,15 +288,30 @@ final class RoomStore {
         playerBridge.onVideoHookedChange = { [weak self] hooked in
             self?.isVideoHooked = hooked
         }
+        playerBridge.onProgress = { [weak self] time, duration, ended, title in
+            self?.updateCurrentMediaProgress(time: time, duration: duration, ended: ended, title: title)
+        }
+        playerBridge.onSyncStatus = { [weak self] status, drift in
+            self?.syncStatus = status
+            self?.lastDriftSeconds = drift
+        }
     }
 
     func start() {
         shouldAutoReconnect = true
+        startSystemMonitors()
+        startDriftLoop()
         connect()
     }
 
     func stop() {
+        persistWatchHistory(force: true)
         shouldAutoReconnect = false
+        stopSystemMonitors()
+        driftLoopTask?.cancel()
+        driftLoopTask = nil
+        wakeVerifyTask?.cancel()
+        wakeVerifyTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         disconnectCurrent()
@@ -180,6 +337,10 @@ final class RoomStore {
 
         if serverChanged {
             reconnectAttempt = 0
+            reconnectAttemptCount = 0
+            lastAppliedSeq = 0
+            lastAppliedUpdatedAt = 0
+            hasServerClockOffset = false
             connect()
             if let url = playerURL {
                 playerBridge.configureServerPlayerURL(url)
@@ -205,15 +366,21 @@ final class RoomStore {
         task.resume()
 
         send(OutgoingWSMessage(type: "hello", user: currentUser))
+        send(OutgoingWSMessage(type: "ping", clientTime: Self.nowMillis()))
 
         receiveLoopTask = Task { [weak self] in
             await self?.runReceiveLoop(task: task)
+        }
+        pingLoopTask = Task { [weak self] in
+            await self?.runPingLoop(task: task)
         }
     }
 
     private func disconnectCurrent() {
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
+        pingLoopTask?.cancel()
+        pingLoopTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
     }
@@ -225,6 +392,7 @@ final class RoomStore {
                 if connectionState != .connected {
                     connectionState = .connected
                     reconnectAttempt = 0
+                    reconnectAttemptCount = 0
                 }
                 switch message {
                 case .string(let text):
@@ -240,6 +408,7 @@ final class RoomStore {
                 if Task.isCancelled || self.wsTask !== task {
                     return
                 }
+                disconnectCurrent()
                 connectionState = .error("нет связи")
                 scheduleReconnect()
                 return
@@ -247,16 +416,260 @@ final class RoomStore {
         }
     }
 
+    private func runPingLoop(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(Self.pingIntervalSeconds))
+            guard !Task.isCancelled, self.wsTask === task else { return }
+
+            let alive = await sendNativePing(task: task, timeout: Self.pingTimeoutSeconds)
+            guard !Task.isCancelled, self.wsTask === task else { return }
+            if !alive {
+                disconnectCurrent()
+                connectionState = .error("нет связи")
+                scheduleReconnect()
+                return
+            }
+
+            send(OutgoingWSMessage(type: "ping", clientTime: Self.nowMillis()))
+        }
+    }
+
+    private func sendNativePing(task: URLSessionWebSocketTask, timeout: TimeInterval) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await withCheckedContinuation { cont in
+                    task.sendPing { error in
+                        cont.resume(returning: error == nil)
+                    }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeout))
+                if !Task.isCancelled {
+                    task.cancel(with: .goingAway, reason: nil)
+                }
+                return false
+            }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
+        }
+    }
+
+    private func startDriftLoop() {
+        driftLoopTask?.cancel()
+        driftLoopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.driftCheckIntervalSeconds))
+                guard !Task.isCancelled, let self else { return }
+                self.performDriftCheckIfNeeded()
+            }
+        }
+    }
+
+    private func performDriftCheckIfNeeded() {
+        guard connectionState == .connected, hasActiveMedia, isVideoHooked else {
+            return
+        }
+        let expected = expectedRoomTime()
+        playerBridge.syncDrift(expectedTime: expected, shouldPlay: roomIsPlaying, forceStateSync: false)
+    }
+
+    private func startSystemMonitors() {
+        stopSystemMonitors()
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = (path.status == .satisfied)
+            let sig = path.availableInterfaces
+                .map { "\($0.name):\($0.type)" }
+                .sorted()
+                .joined(separator: ",")
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathChange(satisfied: satisfied, interfaceSignature: sig)
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWake()
+            }
+        }
+    }
+
+    private func stopSystemMonitors() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+    }
+
+    private func handleNetworkPathChange(satisfied: Bool, interfaceSignature: String) {
+        let prevSatisfied = lastNetworkSatisfied
+        let prevSig = lastInterfaceSignature
+        lastNetworkSatisfied = satisfied
+        lastInterfaceSignature = interfaceSignature
+
+        guard shouldAutoReconnect else { return }
+
+        if !satisfied {
+            if connectionState != .disconnected {
+                connectionState = .error("нет сети")
+            }
+            return
+        }
+
+        let becameOnline = (prevSatisfied == false)
+        let interfaceChanged = (!prevSig.isEmpty && prevSig != interfaceSignature)
+        if becameOnline || (connectionState != .connected && connectionState != .connecting) {
+            reconnectAttempt = 0
+            reconnectAttemptCount = 0
+            connect()
+        } else if interfaceChanged, let task = wsTask {
+            verifyConnectionOrReconnect(task: task)
+        }
+    }
+
+    private func handleSystemWake() {
+        guard shouldAutoReconnect else { return }
+        wakeVerifyTask?.cancel()
+        wakeVerifyTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled, let self, self.shouldAutoReconnect else { return }
+            if self.connectionState != .connected {
+                self.reconnectAttempt = 0
+                self.reconnectAttemptCount = 0
+                self.connect()
+            } else if let task = self.wsTask {
+                self.verifyConnectionOrReconnect(task: task)
+            }
+        }
+    }
+
+    private func verifyConnectionOrReconnect(task: URLSessionWebSocketTask) {
+        Task { [weak self] in
+            guard let self else { return }
+            let alive = await self.sendNativePing(task: task, timeout: 4.0)
+            guard self.shouldAutoReconnect, self.wsTask === task else { return }
+            if !alive {
+                self.reconnectAttempt = 0
+                self.reconnectAttemptCount = 0
+                self.connect()
+            } else {
+                self.send(OutgoingWSMessage(type: "ping", clientTime: Self.nowMillis()))
+                self.performDriftCheckIfNeeded()
+            }
+        }
+    }
+
     private func scheduleReconnect() {
         guard shouldAutoReconnect else { return }
         reconnectTask?.cancel()
-        reconnectAttempt = min(reconnectAttempt + 1, 5)
-        let delay = Double(min(2 * reconnectAttempt, 6))
+        reconnectAttempt = min(reconnectAttempt + 1, 8)
+        reconnectAttemptCount = reconnectAttempt
+
+        let base = min(pow(2.0, Double(reconnectAttempt - 1)), 20.0)
+        let jitter = Double.random(in: 0.75...1.25)
+        let delay = max(0.5, base * jitter)
+
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled else { return }
             self?.connect()
         }
+    }
+
+    private static func nowMillis() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000.0)
+    }
+
+    private func updateClockOffset(serverTimeMs: Int64?, rttMs: Double = 0) {
+        guard let serverTimeMs, serverTimeMs > 0 else { return }
+        let localNow = Double(Self.nowMillis())
+        let sample = Double(serverTimeMs) - (localNow - max(0, rttMs) * 0.5)
+        if !hasServerClockOffset || abs(sample - serverClockOffsetMs) > 10_000 {
+            serverClockOffsetMs = sample
+            hasServerClockOffset = true
+        } else {
+            serverClockOffsetMs = serverClockOffsetMs * 0.75 + sample * 0.25
+        }
+    }
+
+    private func compensatedTime(baseTime: Double, playing: Bool, updatedAtMs: Int64?, serverTimeMs: Int64?) -> Double {
+        let cleanBase = baseTime.isFinite ? max(0, baseTime) : 0
+        guard playing else { return cleanBase }
+        guard let refMs = updatedAtMs ?? serverTimeMs, refMs > 0 else { return cleanBase }
+        let estServerNow = Double(Self.nowMillis()) + (hasServerClockOffset ? serverClockOffsetMs : 0)
+        let elapsed = min(max((estServerNow - Double(refMs)) / 1000.0, 0), 5.0)
+        return max(0, cleanBase + elapsed)
+    }
+
+    private func shouldAcceptRoomEvent(seq: UInt64?, updatedAt: Int64?) -> Bool {
+        if let seq, seq > 0 {
+            if seq <= lastAppliedSeq {
+                return false
+            }
+            lastAppliedSeq = seq
+            if let updatedAt, updatedAt > lastAppliedUpdatedAt {
+                lastAppliedUpdatedAt = updatedAt
+            }
+            return true
+        }
+        if let updatedAt, updatedAt > 0 {
+            if updatedAt < lastAppliedUpdatedAt {
+                return false
+            }
+            lastAppliedUpdatedAt = updatedAt
+        }
+        return true
+    }
+
+    private func setRoomAnchor(time: Double, playing: Bool, at date: Date = Date()) {
+        roomAnchorTime = time.isFinite ? max(0, time) : 0
+        roomIsPlaying = playing
+        roomAnchorDate = date
+    }
+
+    private func expectedRoomTime(at now: Date = Date()) -> Double {
+        if roomIsPlaying {
+            let elapsed = max(0, now.timeIntervalSince(roomAnchorDate))
+            return max(0, roomAnchorTime + elapsed)
+        }
+        return max(0, roomAnchorTime)
+    }
+
+    private func recordSyncEvent(senderId: String?, kind: SyncEventKind, mediaTime: Double?, isLocal: Bool) {
+        let actor: UserProfile
+        if isLocal {
+            actor = currentUser
+        } else if let senderId, let found = users.first(where: { $0.id == senderId }) {
+            actor = found
+        } else if let senderId, !senderId.isEmpty {
+            actor = UserProfile(id: senderId, name: "участник", avatar: "🍿")
+        } else {
+            actor = UserProfile(id: "room", name: "комната", avatar: "🔄")
+        }
+
+        let event = SyncEvent(
+            id: UUID(),
+            actorId: actor.id,
+            actorName: actor.name,
+            actorAvatar: actor.avatar,
+            kind: kind,
+            mediaTime: mediaTime,
+            timestamp: Date(),
+            isLocal: isLocal
+        )
+        lastSyncEvent = event
+        enqueueToast(for: event)
     }
 
     private func handleIncoming(data: Data) {
@@ -265,10 +678,24 @@ final class RoomStore {
         }
 
         switch msg.type {
+        case "pong":
+            let rtt: Double
+            if let clientMs = msg.clientTime, clientMs > 0 {
+                rtt = max(0, Double(Self.nowMillis() - clientMs))
+            } else {
+                rtt = 0
+            }
+            updateClockOffset(serverTimeMs: msg.serverTime, rttMs: rtt)
+
         case "state":
             guard let room = msg.room else { return }
+            let previousMedia = currentMedia
             self.users = room.users
             self.messages = room.messages
+            lastAppliedSeq = room.seq
+            lastAppliedUpdatedAt = room.updatedAt
+            updateClockOffset(serverTimeMs: room.serverTime ?? room.updatedAt)
+
             let provider = MediaProvider(rawOrDefault: room.provider)
             let media = MediaSource(
                 provider: provider,
@@ -276,10 +703,28 @@ final class RoomStore {
                 embedUrl: room.embedUrl ?? "",
                 sourceUrl: room.sourceUrl ?? (provider == .youtube && !room.videoId.isEmpty ? "https://youtu.be/\(room.videoId)" : (room.embedUrl ?? ""))
             )
+            let targetTime = compensatedTime(
+                baseTime: room.time,
+                playing: room.playing,
+                updatedAtMs: room.updatedAt,
+                serverTimeMs: room.serverTime
+            )
+            let isSameDisplayedMedia = !media.isEmpty
+                && previousMedia?.historyKey == media.historyKey
+                && playerBridge.isDisplaying(media)
+
             applyMediaState(media)
-            if !media.isEmpty {
-                playerBridge.loadMedia(media, startSeconds: room.time, shouldPlay: room.playing)
+            setRoomAnchor(time: targetTime, playing: !media.isEmpty && room.playing)
+
+            if isSameDisplayedMedia {
+                playerBridge.syncDrift(expectedTime: targetTime, shouldPlay: room.playing, forceStateSync: true)
+                recordSyncEvent(senderId: nil, kind: .resync, mediaTime: targetTime, isLocal: false)
+            } else if !media.isEmpty {
+                syncStatus = .idle
+                playerBridge.loadMedia(media, startSeconds: targetTime, shouldPlay: room.playing)
             } else {
+                syncStatus = .idle
+                lastDriftSeconds = 0
                 playerBridge.clearVideo()
             }
 
@@ -289,28 +734,73 @@ final class RoomStore {
             }
 
         case "video_load":
+            guard shouldAcceptRoomEvent(seq: msg.seq, updatedAt: msg.updatedAt) else { return }
+            updateClockOffset(serverTimeMs: msg.serverTime ?? msg.updatedAt)
+
             let provider = MediaProvider(rawOrDefault: msg.provider)
             let videoId = msg.videoId ?? ""
             let embedUrl = msg.embedUrl ?? ""
             let sourceUrl = msg.sourceUrl ?? (provider == .youtube && !videoId.isEmpty ? "https://youtu.be/\(videoId)" : embedUrl)
             let media = MediaSource(provider: provider, videoId: videoId, embedUrl: embedUrl, sourceUrl: sourceUrl)
             if !media.isEmpty {
+                let startAt = max(0, msg.startTime ?? msg.time ?? 0)
+                let isSameDisplayedMedia = currentMedia?.historyKey == media.historyKey
+                    && playerBridge.isDisplaying(media)
                 applyMediaState(media)
-                playerBridge.loadMedia(media, startSeconds: msg.time ?? 0, shouldPlay: false)
+                setRoomAnchor(time: startAt, playing: false)
+                if isSameDisplayedMedia {
+                    playerBridge.syncDrift(expectedTime: startAt, shouldPlay: false, forceStateSync: true)
+                } else {
+                    syncStatus = .idle
+                    playerBridge.loadMedia(media, startSeconds: startAt, shouldPlay: false)
+                }
+                recordSyncEvent(senderId: msg.senderId, kind: .videoLoad, mediaTime: startAt, isLocal: false)
             }
 
         case "video_clear":
+            guard shouldAcceptRoomEvent(seq: msg.seq, updatedAt: msg.updatedAt) else { return }
+            updateClockOffset(serverTimeMs: msg.serverTime ?? msg.updatedAt)
+
             self.currentProvider = .youtube
             self.currentVideoID = ""
             self.currentEmbedURL = ""
             self.currentSourceURL = ""
             self.urlInput = ""
             self.urlError = nil
+            setRoomAnchor(time: 0, playing: false)
+            syncStatus = .idle
+            lastDriftSeconds = 0
             playerBridge.clearVideo()
+            recordSyncEvent(senderId: msg.senderId, kind: .videoClear, mediaTime: nil, isLocal: false)
 
         case "playback":
+            guard shouldAcceptRoomEvent(seq: msg.seq, updatedAt: msg.updatedAt) else { return }
+            updateClockOffset(serverTimeMs: msg.serverTime ?? msg.updatedAt)
+
             if let action = msg.action {
-                playerBridge.applyPlayback(action: action, time: msg.time ?? 0)
+                let nextPlaying: Bool
+                let kind: SyncEventKind
+                switch action {
+                case "play":
+                    nextPlaying = true
+                    kind = .play
+                case "pause":
+                    nextPlaying = false
+                    kind = .pause
+                default:
+                    nextPlaying = roomIsPlaying
+                    kind = .seek
+                }
+                let targetTime = compensatedTime(
+                    baseTime: msg.time ?? 0,
+                    playing: action == "play",
+                    updatedAtMs: msg.updatedAt,
+                    serverTimeMs: msg.serverTime
+                )
+                setRoomAnchor(time: targetTime, playing: nextPlaying)
+                playerBridge.applyPlayback(action: action, time: targetTime)
+                updateCurrentMediaProgress(time: targetTime, duration: 0, ended: false, title: nil)
+                recordSyncEvent(senderId: msg.senderId, kind: kind, mediaTime: targetTime, isLocal: false)
             }
 
         case "chat_message":
@@ -320,13 +810,11 @@ final class RoomStore {
                     self.messages.removeFirst(self.messages.count - 100)
                 }
                 let chatVisible = isWindowFullscreen ? showFullscreenChatOverlay : isChatExpanded
-                let isWindowVisible = NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized })
-                let isChatFocused = chatVisible && NSApp.isActive && isWindowVisible
                 if !chatVisible {
                     unreadCount += 1
-                }
-                if chatMsg.user.id != userId && !isChatFocused {
-                    postSystemNotification(for: chatMsg)
+                    if chatMsg.user.id != userId {
+                        playIncomingMessageSoundIfNeeded()
+                    }
                 }
             }
 
@@ -341,49 +829,132 @@ final class RoomStore {
         }
     }
 
-    private func enqueueFloatingBubble(_ msg: ChatMessage) {
-        let bubble = FloatingBubble(id: msg.id, message: msg)
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-            floatingBubbles.append(bubble)
-            if floatingBubbles.count > 4 {
-                floatingBubbles.removeFirst(floatingBubbles.count - 4)
+    func pushToast(
+        title: String,
+        detail: String? = nil,
+        icon: String? = nil,
+        avatar: String? = nil,
+        actorName: String? = nil,
+        tone: CinemaToastTone = .neutral,
+        duration: TimeInterval = 3.2
+    ) {
+        let toast = CinemaToast(
+            title: title,
+            detail: detail,
+            icon: icon,
+            avatar: avatar,
+            actorName: actorName,
+            tone: tone
+        )
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+            toasts.append(toast)
+            if toasts.count > 3 {
+                toasts.removeFirst(toasts.count - 3)
             }
         }
 
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4.5))
+            try? await Task.sleep(for: .seconds(duration))
             guard let self else { return }
-            withAnimation(.easeOut(duration: 0.35)) {
-                self.floatingBubbles.removeAll { $0.id == bubble.id }
+            withAnimation(.easeOut(duration: 0.28)) {
+                self.toasts.removeAll { $0.id == toast.id }
             }
         }
     }
 
-    private func postSystemNotification(for msg: ChatMessage) {
-        guard Bundle.main.bundleURL.pathExtension == "app",
-              Bundle.main.bundleIdentifier != nil else {
+    private func enqueueToast(for event: SyncEvent) {
+        // Show non-intrusive toasts for remote actions and room resyncs
+        if event.isLocal && event.kind != .resync {
             return
         }
-        let content = UNMutableNotificationContent()
-        content.title = msg.user.name
-        content.body = msg.text
-        content.sound = .default
-        content.threadIdentifier = "us.chat"
-
-        let request = UNNotificationRequest(
-            identifier: "us.chat.\(msg.id)",
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request)
+        let timeText = event.mediaTime.map { Self.formatMediaTimestamp($0) }
+        switch event.kind {
+        case .play:
+            pushToast(
+                title: "\(event.actorName) продолжил",
+                detail: timeText,
+                icon: "play.fill",
+                avatar: event.actorAvatar,
+                actorName: event.actorName,
+                tone: .accent
+            )
+        case .pause:
+            pushToast(
+                title: "\(event.actorName) на паузе",
+                detail: timeText,
+                icon: "pause.fill",
+                avatar: event.actorAvatar,
+                actorName: event.actorName,
+                tone: .neutral
+            )
+        case .seek:
+            pushToast(
+                title: "\(event.actorName) перемотал",
+                detail: timeText,
+                icon: "forward.end.alt.fill",
+                avatar: event.actorAvatar,
+                actorName: event.actorName,
+                tone: .accent
+            )
+        case .videoLoad:
+            pushToast(
+                title: "\(event.actorName) включил видео",
+                detail: timeText.flatMap { $0 == "0:00" ? nil : $0 },
+                icon: "film.fill",
+                avatar: event.actorAvatar,
+                actorName: event.actorName,
+                tone: .accent
+            )
+        case .videoClear:
+            pushToast(
+                title: "\(event.actorName) очистил плеер",
+                icon: "xmark.circle.fill",
+                avatar: event.actorAvatar,
+                actorName: event.actorName,
+                tone: .neutral
+            )
+        case .resync:
+            pushToast(
+                title: "синхронизировано",
+                detail: timeText,
+                icon: "arrow.triangle.2.circlepath",
+                tone: .success,
+                duration: 2.5
+            )
+        }
     }
 
-    func openChatFromNotification() {
-        if isWindowFullscreen {
-            showFullscreenChatOverlay = true
-        } else {
-            isChatExpanded = true
+    private static func formatSignedDrift(_ seconds: Double) -> String {
+        let clamped = max(-99.9, min(99.9, seconds))
+        let sign = clamped >= 0 ? "+" : "−"
+        return String(format: "%@%.1fс", sign, abs(clamped))
+    }
+
+    private static func formatMediaTimestamp(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
         }
+        return String(format: "%d:%02d", m, s)
+    }
+
+    private func playIncomingMessageSoundIfNeeded() {
+        let now = Date()
+        guard now.timeIntervalSince(lastIncomingSoundAt) >= Self.incomingSoundCooldown else {
+            return
+        }
+        lastIncomingSoundAt = now
+
+        guard let baseSound = NSSound(named: NSSound.Name("Glass")) ?? NSSound(named: NSSound.Name("Tink")),
+              let sound = baseSound.copy() as? NSSound else {
+            return
+        }
+        sound.volume = 0.45
+        activeNotificationSound = sound
+        sound.play()
     }
 
     private func applyMediaState(_ media: MediaSource) {
@@ -392,6 +963,9 @@ final class RoomStore {
         self.currentEmbedURL = media.embedUrl
         self.currentSourceURL = media.sourceUrl
         self.urlInput = media.sourceUrl
+        if !media.isEmpty {
+            recordMediaOpened(media)
+        }
     }
 
     func reloadPlayerForAccounts() {
@@ -415,16 +989,130 @@ final class RoomStore {
         loadAndBroadcastMedia(parsed)
     }
 
-    private func loadAndBroadcastMedia(_ media: MediaSource) {
+    private func loadAndBroadcastMedia(_ media: MediaSource, startSeconds: Double = 0) {
+        let cleanStart = startSeconds.isFinite ? max(0, startSeconds) : 0
         applyMediaState(media)
-        playerBridge.loadMedia(media, startSeconds: 0, shouldPlay: false)
+        setRoomAnchor(time: cleanStart, playing: false)
+        syncStatus = .idle
+        playerBridge.loadMedia(media, startSeconds: cleanStart, shouldPlay: false)
         send(OutgoingWSMessage(
             type: "video_load",
             provider: media.provider.rawValue,
             videoId: media.videoId,
             embedUrl: media.embedUrl.isEmpty ? nil : media.embedUrl,
-            sourceUrl: media.sourceUrl.isEmpty ? nil : media.sourceUrl
+            sourceUrl: media.sourceUrl.isEmpty ? nil : media.sourceUrl,
+            startTime: cleanStart > 0 ? cleanStart : nil
         ))
+        recordSyncEvent(senderId: userId, kind: .videoLoad, mediaTime: cleanStart, isLocal: true)
+    }
+
+    func resumeFromHistory(_ item: WatchHistoryItem) {
+        urlError = nil
+        let startAt = item.isWatched ? 0 : item.lastPosition
+        loadAndBroadcastMedia(item.media, startSeconds: startAt)
+    }
+
+    func toggleHistoryWatched(id: String) {
+        guard let idx = watchHistory.firstIndex(where: { $0.id == id }) else { return }
+        watchHistory[idx].isWatched.toggle()
+        watchHistory[idx].updatedAt = Date()
+        persistWatchHistory(force: true)
+    }
+
+    func removeHistoryItem(id: String) {
+        watchHistory.removeAll { $0.id == id }
+        persistWatchHistory(force: true)
+    }
+
+    func clearWatchHistory() {
+        watchHistory.removeAll()
+        persistWatchHistory(force: true)
+    }
+
+    private func recordMediaOpened(_ media: MediaSource) {
+        let key = media.historyKey
+        let now = Date()
+        if let idx = watchHistory.firstIndex(where: { $0.id == key }) {
+            var item = watchHistory.remove(at: idx)
+            item.media = media
+            item.updatedAt = now
+            watchHistory.insert(item, at: 0)
+        } else {
+            let item = WatchHistoryItem(
+                id: key,
+                media: media,
+                title: media.fallbackTitle,
+                lastPosition: 0,
+                duration: 0,
+                isWatched: false,
+                updatedAt: now
+            )
+            watchHistory.insert(item, at: 0)
+            if watchHistory.count > Self.maxWatchHistoryItems {
+                watchHistory.removeLast(watchHistory.count - Self.maxWatchHistoryItems)
+            }
+        }
+        persistWatchHistory(force: true)
+    }
+
+    private func updateCurrentMediaProgress(time: Double, duration: Double, ended: Bool, title: String?) {
+        guard let media = currentMedia else { return }
+        let key = media.historyKey
+        if !watchHistory.contains(where: { $0.id == key }) {
+            recordMediaOpened(media)
+        }
+        guard let idx = watchHistory.firstIndex(where: { $0.id == key }) else { return }
+
+        var item = watchHistory[idx]
+        var shouldForceSave = false
+
+        if let cleaned = cleanPageTitle(title, provider: media.provider), !cleaned.isEmpty {
+            if item.title != cleaned {
+                item.title = cleaned
+                shouldForceSave = true
+            }
+        }
+        if duration > 1 {
+            item.duration = duration
+        }
+        if time > 0 || ended {
+            item.lastPosition = ended && item.duration > 0 ? item.duration : max(0, time)
+        }
+        let autoWatched = ended || (item.duration >= 30 && (item.lastPosition / item.duration) >= 0.90)
+        if autoWatched && !item.isWatched {
+            item.isWatched = true
+            shouldForceSave = true
+        }
+        if ended {
+            setRoomAnchor(time: item.lastPosition, playing: false)
+        }
+        item.updatedAt = Date()
+        watchHistory[idx] = item
+
+        persistWatchHistory(force: shouldForceSave || ended)
+    }
+
+    private func cleanPageTitle(_ raw: String?, provider: MediaProvider) -> String? {
+        guard let raw else { return nil }
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        let suffixes = [" - YouTube", " — Видео | ВКонтакте", " — VK Видео", " | ВКонтакте"]
+        for s in suffixes where t.hasSuffix(s) {
+            t = String(t.dropLast(s.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let generic: Set<String> = ["YouTube", "VK Видео", "ВКонтакте", "us", ""]
+        return generic.contains(t) ? nil : t
+    }
+
+    private func persistWatchHistory(force: Bool) {
+        let now = Date()
+        if !force && now.timeIntervalSince(lastHistorySaveAt) < 4.0 {
+            return
+        }
+        lastHistorySaveAt = now
+        if let data = try? JSONEncoder().encode(watchHistory) {
+            UserDefaults.standard.set(data, forKey: Keys.watchHistory)
+        }
     }
 
     private func fetchResolvedMedia(from url: URL) async -> MediaSource? {
@@ -443,18 +1131,45 @@ final class RoomStore {
     }
 
     func clearVideo() {
+        persistWatchHistory(force: true)
         urlError = nil
         currentProvider = .youtube
         currentVideoID = ""
         currentEmbedURL = ""
         currentSourceURL = ""
         urlInput = ""
+        setRoomAnchor(time: 0, playing: false)
+        syncStatus = .idle
+        lastDriftSeconds = 0
         playerBridge.clearVideo()
         send(OutgoingWSMessage(type: "video_clear"))
+        recordSyncEvent(senderId: userId, kind: .videoClear, mediaTime: nil, isLocal: true)
     }
 
     func sendPlayback(action: String, time: Double) {
-        send(OutgoingWSMessage(type: "playback", action: action, time: time))
+        let cleanTime = time.isFinite ? max(0, time) : 0
+        let nextPlaying: Bool
+        let kind: SyncEventKind
+        switch action {
+        case "play":
+            nextPlaying = true
+            kind = .play
+        case "pause":
+            nextPlaying = false
+            kind = .pause
+        default:
+            nextPlaying = roomIsPlaying
+            kind = .seek
+        }
+        setRoomAnchor(time: cleanTime, playing: nextPlaying)
+        updateCurrentMediaProgress(time: cleanTime, duration: 0, ended: false, title: nil)
+        send(OutgoingWSMessage(
+            type: "playback",
+            action: action,
+            time: cleanTime,
+            seq: lastAppliedSeq > 0 ? lastAppliedSeq : nil
+        ))
+        recordSyncEvent(senderId: userId, kind: kind, mediaTime: cleanTime, isLocal: true)
     }
 
     func sendChatMessage(_ text: String) {

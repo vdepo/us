@@ -41,6 +41,46 @@ struct MediaSource: Codable, Equatable, Sendable {
     var isEmpty: Bool {
         videoId.isEmpty && embedUrl.isEmpty
     }
+
+    var historyKey: String {
+        switch provider {
+        case .youtube:
+            return videoId.isEmpty ? "youtube:\(sourceUrl)" : "youtube:\(videoId)"
+        case .vk:
+            return "vk:\(videoId.isEmpty ? (embedUrl.isEmpty ? sourceUrl : embedUrl) : videoId)"
+        case .direct:
+            return "direct:\(sourceUrl.isEmpty ? embedUrl : sourceUrl)"
+        }
+    }
+
+    var fallbackTitle: String {
+        switch provider {
+        case .youtube:
+            return videoId.isEmpty ? "youtube видео" : "YouTube · \(videoId)"
+        case .vk:
+            return videoId.isEmpty ? "vk видео" : "VK Видео · \(videoId)"
+        case .direct:
+            if let url = URL(string: sourceUrl), !url.lastPathComponent.isEmpty {
+                return url.lastPathComponent
+            }
+            return "видео"
+        }
+    }
+}
+
+struct WatchHistoryItem: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var media: MediaSource
+    var title: String
+    var lastPosition: Double
+    var duration: Double
+    var isWatched: Bool
+    var updatedAt: Date
+
+    var progressFraction: Double {
+        guard duration > 1 else { return isWatched ? 1.0 : 0.0 }
+        return min(max(lastPosition / duration, 0.0), 1.0)
+    }
 }
 
 struct RoomSnapshot: Codable, Sendable {
@@ -51,6 +91,7 @@ struct RoomSnapshot: Codable, Sendable {
     var playing: Bool
     var time: Double
     var updatedAt: Int64
+    var serverTime: Int64?
     var seq: UInt64
     var users: [UserProfile]
     var messages: [ChatMessage]
@@ -66,6 +107,9 @@ struct OutgoingWSMessage: Encodable, Sendable {
     var url: String?
     var action: String?
     var time: Double?
+    var startTime: Double?
+    var seq: UInt64?
+    var clientTime: Int64?
     var text: String?
     var messageId: String?
     var emoji: String?
@@ -82,11 +126,52 @@ struct IncomingWSMessage: Decodable, Sendable {
     var sourceUrl: String?
     var action: String?
     var time: Double?
+    var startTime: Double?
     var updatedAt: Int64?
+    var serverTime: Int64?
+    var clientTime: Int64?
     var seq: UInt64?
     var message: ChatMessage?
     var messageId: String?
     var reactions: [String: [String]]?
+}
+
+enum SyncStatus: Equatable, Sendable {
+    case idle
+    case synced(drift: Double)
+    case catchingUp(drift: Double, rate: Double)
+    case seeking(drift: Double)
+    case buffering
+
+    var label: String {
+        switch self {
+        case .idle: return ""
+        case .synced: return "синхронно"
+        case .catchingUp: return "догоняю"
+        case .seeking: return "выравниваю"
+        case .buffering: return "буферизация"
+        }
+    }
+}
+
+enum SyncEventKind: String, Equatable, Sendable {
+    case play
+    case pause
+    case seek
+    case videoLoad
+    case videoClear
+    case resync
+}
+
+struct SyncEvent: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let actorId: String
+    let actorName: String
+    let actorAvatar: String
+    let kind: SyncEventKind
+    let mediaTime: Double?
+    let timestamp: Date
+    let isLocal: Bool
 }
 
 struct FloatingBubble: Identifiable, Equatable {

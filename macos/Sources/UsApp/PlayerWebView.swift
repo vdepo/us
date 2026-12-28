@@ -22,9 +22,13 @@ private let directSiteUserScriptSource = #"""
   const trackedVideos = new Set();
 
   let currentVideo = null;
-  let isRemoteApplying = false;
-  let lastRemoteAt = 0;
-  let remoteTimer = null;
+  let suppressUntil = 0;
+  let lastRemoteTarget = null;
+  let isBuffering = false;
+  let rateResetTimer = null;
+  let seekDebounceTimer = null;
+  let pauseDebounceTimer = null;
+  let lastLocalEmit = null;
   let pendingInit = null;
   let pendingPlayback = null;
   let initApplied = false;
@@ -84,16 +88,57 @@ private let directSiteUserScriptSource = #"""
   }
 
   function suppress(ms) {
-    isRemoteApplying = true;
-    lastRemoteAt = Date.now();
-    if (remoteTimer) clearTimeout(remoteTimer);
-    remoteTimer = setTimeout(() => {
-      isRemoteApplying = false;
-    }, ms || 450);
+    const until = Date.now() + (ms || 900);
+    if (until > suppressUntil) suppressUntil = until;
   }
 
   function isSuppressed() {
-    return isRemoteApplying || (Date.now() - lastRemoteAt < 450);
+    return Date.now() < suppressUntil;
+  }
+
+  function markRemoteTarget(action, time) {
+    lastRemoteTarget = {
+      action,
+      time: Number(time) || 0,
+      at: Date.now()
+    };
+  }
+
+  function isEchoEvent(action, time) {
+    if (!lastRemoteTarget) return false;
+    const age = Date.now() - lastRemoteTarget.at;
+    if (age > 1500) return false;
+    if (lastRemoteTarget.action !== action) return false;
+    return Math.abs((Number(time) || 0) - lastRemoteTarget.time) < 1.3;
+  }
+
+  function emitLocalPlayback(action, time) {
+    const t = Math.max(0, Number(time) || 0);
+    if (isSuppressed() || isYouTubeAd() || isEchoEvent(action, t)) return;
+    const now = Date.now();
+    if (lastLocalEmit && lastLocalEmit.action === action &&
+        (now - lastLocalEmit.at) < 350 && Math.abs(t - lastLocalEmit.time) < 0.6) {
+      return;
+    }
+    lastLocalEmit = { action, time: t, at: now };
+    post({ type: 'playback', action, time: t });
+  }
+
+  function resetPlaybackRate(video) {
+    if (rateResetTimer) {
+      clearTimeout(rateResetTimer);
+      rateResetTimer = null;
+    }
+    const v = video || currentVideo;
+    if (v && Math.abs((v.playbackRate || 1) - 1.0) > 0.001) {
+      try { v.playbackRate = 1.0; } catch (_) {}
+    }
+  }
+
+  function computeCatchupRate(drift) {
+    const abs = Math.abs(drift);
+    const delta = Math.min(0.08, Math.max(0.03, abs * 0.08));
+    return drift >= 0 ? (1.0 + delta) : (1.0 - delta);
   }
 
   function isYouTubeAd() {
@@ -282,10 +327,12 @@ private let directSiteUserScriptSource = #"""
 
   function applyPlaybackToVideo(video, action, time) {
     if (!video) return;
-    const targetTime = Number(time) || 0;
-    suppress(450);
+    const targetTime = Math.max(0, Number(time) || 0);
+    resetPlaybackRate(video);
+    markRemoteTarget(action, targetTime);
+    suppress(950);
     if (action === 'play') {
-      if (Math.abs((video.currentTime || 0) - targetTime) > 0.6) {
+      if (Math.abs((video.currentTime || 0) - targetTime) > 0.5) {
         try { video.currentTime = targetTime; } catch (_) {}
       }
       safePlay(video);
@@ -295,7 +342,9 @@ private let directSiteUserScriptSource = #"""
         try { video.currentTime = targetTime; } catch (_) {}
       }
     } else if (action === 'seek') {
-      try { video.currentTime = targetTime; } catch (_) {}
+      if (Math.abs((video.currentTime || 0) - targetTime) > 0.35) {
+        try { video.currentTime = targetTime; } catch (_) {}
+      }
     }
   }
 
@@ -305,7 +354,9 @@ private let directSiteUserScriptSource = #"""
       initApplied = true;
       const { startSeconds, shouldPlay } = pendingInit;
       pendingInit = null;
-      suppress(650);
+      resetPlaybackRate(video);
+      markRemoteTarget(shouldPlay ? 'play' : 'pause', startSeconds);
+      suppress(1200);
       if (startSeconds > 0.5) {
         try { video.currentTime = startSeconds; } catch (_) {}
       }
@@ -333,10 +384,28 @@ private let directSiteUserScriptSource = #"""
     tryApplyPending(video);
     if (video.__usHooked) return;
     video.__usHooked = true;
+    let lastProgressSentAt = 0;
+
+    function emitProgress(ended) {
+      if (isYouTubeAd()) return;
+      const now = Date.now();
+      if (!ended && now - lastProgressSentAt < 4500) return;
+      lastProgressSentAt = now;
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      post({
+        type: 'progress',
+        time: video.currentTime || 0,
+        duration: dur,
+        ended: !!ended,
+        title: document.title || ''
+      });
+    }
 
     video.addEventListener('loadedmetadata', () => {
       activateCinemaIfReady(video);
       tryApplyPending(video);
+      lastProgressSentAt = 0;
+      emitProgress(false);
     });
 
     video.addEventListener('canplay', () => {
@@ -344,22 +413,75 @@ private let directSiteUserScriptSource = #"""
       tryApplyPending(video);
     });
 
+    video.addEventListener('waiting', () => {
+      if (video !== currentVideo) return;
+      isBuffering = true;
+      resetPlaybackRate(video);
+      post({ type: 'sync_status', mode: 'buffering', drift: 0, rate: 1 });
+    });
+
+    video.addEventListener('stalled', () => {
+      if (video !== currentVideo) return;
+      isBuffering = true;
+      resetPlaybackRate(video);
+    });
+
+    video.addEventListener('playing', () => {
+      if (video !== currentVideo) return;
+      isBuffering = false;
+    });
+
+    video.addEventListener('canplaythrough', () => {
+      if (video !== currentVideo) return;
+      isBuffering = false;
+    });
+
+    video.addEventListener('timeupdate', () => {
+      emitProgress(false);
+    });
+
+    video.addEventListener('ended', () => {
+      resetPlaybackRate(video);
+      emitProgress(true);
+    });
+
     video.addEventListener('play', () => {
       currentVideo = video;
       activateCinemaIfReady(video);
-      if (isSuppressed() || isYouTubeAd()) return;
-      post({ type: 'playback', action: 'play', time: video.currentTime || 0 });
+      if (pauseDebounceTimer) {
+        clearTimeout(pauseDebounceTimer);
+        pauseDebounceTimer = null;
+      }
+      emitLocalPlayback('play', video.currentTime || 0);
     });
 
     video.addEventListener('pause', () => {
-      if (isSuppressed() || isYouTubeAd()) return;
-      if (video.ended) return;
-      post({ type: 'playback', action: 'pause', time: video.currentTime || 0 });
+      resetPlaybackRate(video);
+      lastProgressSentAt = 0;
+      emitProgress(false);
+      if (isSuppressed() || isYouTubeAd() || video.ended || video.seeking) return;
+      if (isBuffering || video.readyState < 3) {
+        if (pauseDebounceTimer) clearTimeout(pauseDebounceTimer);
+        pauseDebounceTimer = setTimeout(() => {
+          pauseDebounceTimer = null;
+          if (!video || !video.paused || video.seeking || video.ended || isSuppressed() || isYouTubeAd()) return;
+          emitLocalPlayback('pause', video.currentTime || 0);
+        }, 280);
+        return;
+      }
+      emitLocalPlayback('pause', video.currentTime || 0);
     });
 
     video.addEventListener('seeked', () => {
+      lastProgressSentAt = 0;
+      emitProgress(false);
       if (isSuppressed() || isYouTubeAd()) return;
-      post({ type: 'playback', action: 'seek', time: video.currentTime || 0 });
+      if (seekDebounceTimer) clearTimeout(seekDebounceTimer);
+      seekDebounceTimer = setTimeout(() => {
+        seekDebounceTimer = null;
+        if (!video || isSuppressed() || isYouTubeAd()) return;
+        emitLocalPlayback('seek', video.currentTime || 0);
+      }, 220);
     });
   }
 
@@ -402,6 +524,90 @@ private let directSiteUserScriptSource = #"""
     });
   }
 
+  function handleSyncDrift(expectedTime, shouldPlay, forceStateSync) {
+    scan();
+    const video = currentVideo;
+    if (!video || video.readyState < 1) {
+      relayToChildFrames({
+        __usDirectRelay: true,
+        cmd: 'syncDrift',
+        expectedTime: Number(expectedTime) || 0,
+        shouldPlay: !!shouldPlay,
+        forceStateSync: !!forceStateSync
+      });
+      return;
+    }
+
+    if (isYouTubeAd() || isSuppressed()) return;
+    if (isBuffering || video.readyState < 2) {
+      resetPlaybackRate(video);
+      post({ type: 'sync_status', mode: 'buffering', drift: 0, rate: 1 });
+      return;
+    }
+
+    const target = Math.max(0, Number(expectedTime) || 0);
+    let cur = video.currentTime || 0;
+    let drift = target - cur;
+    let absDrift = Math.abs(drift);
+
+    if (shouldPlay && video.paused) {
+      resetPlaybackRate(video);
+      markRemoteTarget('play', target);
+      suppress(950);
+      if (absDrift > 1.8) {
+        try { video.currentTime = target; } catch (_) {}
+      }
+      safePlay(video);
+    } else if (!shouldPlay && !video.paused) {
+      resetPlaybackRate(video);
+      markRemoteTarget('pause', target);
+      suppress(950);
+      safePause(video);
+      if (absDrift > 0.35) {
+        try { video.currentTime = target; } catch (_) {}
+      }
+      post({ type: 'sync_status', mode: 'synced', drift: 0, rate: 1 });
+      return;
+    }
+
+    cur = video.currentTime || 0;
+    drift = target - cur;
+    absDrift = Math.abs(drift);
+
+    if (!shouldPlay) {
+      resetPlaybackRate(video);
+      if (absDrift > 0.35) {
+        markRemoteTarget('seek', target);
+        suppress(950);
+        try { video.currentTime = target; } catch (_) {}
+        post({ type: 'sync_status', mode: 'seeking', drift, rate: 1 });
+      } else {
+        post({ type: 'sync_status', mode: 'synced', drift, rate: 1 });
+      }
+      return;
+    }
+
+    if (absDrift < 0.35) {
+      resetPlaybackRate(video);
+      post({ type: 'sync_status', mode: 'synced', drift, rate: 1 });
+    } else if (absDrift <= 1.8) {
+      const rate = computeCatchupRate(drift);
+      try { video.playbackRate = rate; } catch (_) {}
+      if (rateResetTimer) clearTimeout(rateResetTimer);
+      const catchupMs = Math.min(5500, Math.max(1200, Math.round((absDrift / Math.abs(rate - 1.0)) * 1000)));
+      rateResetTimer = setTimeout(() => {
+        resetPlaybackRate(video);
+      }, catchupMs);
+      post({ type: 'sync_status', mode: 'catching_up', drift, rate });
+    } else {
+      resetPlaybackRate(video);
+      markRemoteTarget('seek', target);
+      suppress(1000);
+      try { video.currentTime = target; } catch (_) {}
+      post({ type: 'sync_status', mode: 'seeking', drift, rate: 1 });
+    }
+  }
+
   window.addEventListener('message', (ev) => {
     const data = ev && ev.data;
     if (!data || data.__usDirectRelay !== true) return;
@@ -409,12 +615,15 @@ private let directSiteUserScriptSource = #"""
       handleApplyPlayback(data.action, data.time);
     } else if (data.cmd === 'setInitialState') {
       handleSetInitialState(data.startSeconds, data.shouldPlay);
+    } else if (data.cmd === 'syncDrift') {
+      handleSyncDrift(data.expectedTime, data.shouldPlay, data.forceStateSync);
     }
   });
 
   window.__usDirectAPI = {
     setInitialState: handleSetInitialState,
-    applyPlayback: handleApplyPlayback
+    applyPlayback: handleApplyPlayback,
+    syncDrift: handleSyncDrift
   };
 
   function startObserving() {
@@ -447,15 +656,30 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     weak var webView: WKWebView?
     var onLocalPlayback: ((String, Double) -> Void)?
     var onVideoHookedChange: ((Bool) -> Void)?
+    var onProgress: ((Double, Double, Bool, String?) -> Void)?
+    var onSyncStatus: ((SyncStatus, Double) -> Void)?
 
     private var mode: Mode = .serverPlayer
     private var apiReady = false
     private var directReady = false
     private var configuredServerPlayerURL: URL?
     private var currentDirectURL: URL?
+    private var currentLoadedMediaKey: String?
     private var pendingLoad: (media: MediaSource, startSeconds: Double, shouldPlay: Bool)?
     private var pendingDirectInit: (startSeconds: Double, shouldPlay: Bool)?
     private var pendingPlayback: (action: String, time: Double)?
+
+    func isDisplaying(_ media: MediaSource) -> Bool {
+        guard !media.isEmpty, currentLoadedMediaKey == media.historyKey else {
+            return false
+        }
+        switch mode {
+        case .directSite:
+            return directReady && currentDirectURL == directURL(for: media)
+        case .serverPlayer:
+            return apiReady
+        }
+    }
 
     func configureServerPlayerURL(_ url: URL) {
         guard let webView else { return }
@@ -469,6 +693,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private func loadServerPlayerPage(url: URL, in webView: WKWebView) {
         mode = .serverPlayer
         currentDirectURL = nil
+        currentLoadedMediaKey = nil
         apiReady = false
         directReady = false
         onVideoHookedChange?(false)
@@ -488,6 +713,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             mode = .directSite
             pendingLoad = nil
             pendingPlayback = nil
+            currentLoadedMediaKey = media.historyKey
 
             if !forceReload, currentDirectURL == directURL, directReady {
                 sendDirectInitialState(startSeconds: startSeconds, shouldPlay: shouldPlay, in: webView)
@@ -515,8 +741,28 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             return
         }
 
+        currentLoadedMediaKey = media.historyKey
         onVideoHookedChange?(true)
         sendServerPlayerLoadMedia(media, startSeconds: startSeconds, shouldPlay: shouldPlay, in: webView)
+    }
+
+    func syncDrift(expectedTime: Double, shouldPlay: Bool, forceStateSync: Bool = false) {
+        guard let webView else { return }
+        let safeTime = expectedTime.isFinite ? max(0, expectedTime) : 0
+        let playArg = shouldPlay ? "true" : "false"
+        let forceArg = forceStateSync ? "true" : "false"
+
+        switch mode {
+        case .directSite:
+            guard directReady else { return }
+            let js = "window.__usDirectAPI && window.__usDirectAPI.syncDrift(\(safeTime), \(playArg), \(forceArg));"
+            webView.evaluateJavaScript(js, completionHandler: nil)
+
+        case .serverPlayer:
+            guard apiReady else { return }
+            let js = "window.usPlayerAPI && window.usPlayerAPI.syncDrift(\(safeTime), \(playArg), \(forceArg));"
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     func applyPlayback(action: String, time: Double) {
@@ -552,6 +798,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         pendingDirectInit = nil
         pendingPlayback = nil
         currentDirectURL = nil
+        currentLoadedMediaKey = nil
         onVideoHookedChange?(false)
         guard let webView else { return }
 
@@ -657,6 +904,27 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             if let action {
                 self.onLocalPlayback?(action, time)
             }
+        case "progress":
+            let duration = dict["duration"] as? Double ?? 0
+            let ended = dict["ended"] as? Bool ?? false
+            let title = dict["title"] as? String
+            self.onProgress?(time, duration, ended, title)
+        case "sync_status":
+            let modeStr = dict["mode"] as? String ?? "synced"
+            let drift = dict["drift"] as? Double ?? 0
+            let rate = dict["rate"] as? Double ?? 1.0
+            let status: SyncStatus
+            switch modeStr {
+            case "catching_up":
+                status = .catchingUp(drift: drift, rate: rate)
+            case "seeking":
+                status = .seeking(drift: drift)
+            case "buffering":
+                status = .buffering
+            default:
+                status = .synced(drift: drift)
+            }
+            self.onSyncStatus?(status, drift)
         default:
             break
         }
