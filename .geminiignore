@@ -1,0 +1,23 @@
+# История и тяжёлые файлы
+PROJECT_HISTORY.md
+*.pdf
+*.icns
+*.zip
+.DS_Store
+
+# Сборки, бинарники и шум
+.cache/
+.build/
+.swiftpm/
+DerivedData/
+macos/dist/
+server/bin/
+*.app/
+*.svg
+*.min.js
+*.min.css
+node_modules/
+.venv/
+__pycache__/
+dist/
+build/

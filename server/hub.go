@@ -1,0 +1,609 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"log"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	maxChatHistory      = 100
+	maxMessageRunes     = 1000
+	maxReactionsPerUser = 3
+	maxAvatarBytes      = 256 * 1024
+	maxReadBytes    = 512 * 1024
+	writeWait       = 10 * time.Second
+	pongWait        = 60 * time.Second
+	pingPeriod      = 25 * time.Second
+)
+
+var ytIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+
+type UserProfile struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Avatar string `json:"avatar"`
+}
+
+type ChatMessage struct {
+	ID        string              `json:"id"`
+	User      UserProfile         `json:"user"`
+	Text      string              `json:"text"`
+	Timestamp int64               `json:"ts"`
+	Reactions map[string][]string `json:"reactions"`
+}
+
+type RoomSnapshot struct {
+	Provider  string        `json:"provider,omitempty"`
+	VideoID   string        `json:"videoId"`
+	EmbedURL  string        `json:"embedUrl,omitempty"`
+	SourceURL string        `json:"sourceUrl,omitempty"`
+	Playing   bool          `json:"playing"`
+	Time      float64       `json:"time"`
+	UpdatedAt int64         `json:"updatedAt"`
+	Seq       uint64        `json:"seq"`
+	Users     []UserProfile `json:"users"`
+	Messages  []ChatMessage `json:"messages"`
+}
+
+type IncomingMessage struct {
+	Type      string       `json:"type"`
+	User      *UserProfile `json:"user,omitempty"`
+	Provider  string       `json:"provider,omitempty"`
+	VideoID   string       `json:"videoId,omitempty"`
+	EmbedURL  string       `json:"embedUrl,omitempty"`
+	SourceURL string       `json:"sourceUrl,omitempty"`
+	URL       string       `json:"url,omitempty"`
+	Action    string       `json:"action,omitempty"`
+	Time      float64      `json:"time,omitempty"`
+	Text      string       `json:"text,omitempty"`
+	MessageID string       `json:"messageId,omitempty"`
+	Emoji     string       `json:"emoji,omitempty"`
+}
+
+type OutgoingMessage struct {
+	Type      string              `json:"type"`
+	Room      *RoomSnapshot       `json:"room,omitempty"`
+	Users     []UserProfile       `json:"users,omitempty"`
+	SenderID  string              `json:"senderId,omitempty"`
+	Provider  string              `json:"provider,omitempty"`
+	VideoID   string              `json:"videoId,omitempty"`
+	EmbedURL  string              `json:"embedUrl,omitempty"`
+	SourceURL string              `json:"sourceUrl,omitempty"`
+	Action    string              `json:"action,omitempty"`
+	Time      float64             `json:"time,omitempty"`
+	UpdatedAt int64               `json:"updatedAt,omitempty"`
+	Seq       uint64              `json:"seq,omitempty"`
+	Message   *ChatMessage        `json:"message,omitempty"`
+	MessageID string              `json:"messageId,omitempty"`
+	Reactions map[string][]string `json:"reactions,omitempty"`
+}
+
+type Client struct {
+	hub  *Hub
+	conn *websocket.Conn
+	send chan []byte
+	user UserProfile
+}
+
+type Hub struct {
+	mu        sync.RWMutex
+	clients   map[*Client]struct{}
+	provider  string
+	videoID   string
+	embedURL  string
+	sourceURL string
+	playing   bool
+	timeSec   float64
+	updatedAt int64
+	seq       uint64
+	messages  []ChatMessage
+}
+
+func NewHub() *Hub {
+	return &Hub{
+		clients:  make(map[*Client]struct{}),
+		messages: make([]ChatMessage, 0, 32),
+	}
+}
+
+func (h *Hub) ClientCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.clients)
+}
+
+func (h *Hub) Register(c *Client) {
+	h.mu.Lock()
+	h.clients[c] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *Hub) Unregister(c *Client) {
+	h.mu.Lock()
+	_, ok := h.clients[c]
+	if ok {
+		delete(h.clients, c)
+		close(c.send)
+	}
+	users := h.collectUsersLocked()
+	h.mu.Unlock()
+
+	if ok {
+		h.broadcast(OutgoingMessage{Type: "users", Users: users}, nil)
+	}
+}
+
+func (h *Hub) HandleMessage(c *Client, raw []byte) {
+	var msg IncomingMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return
+	}
+
+	switch msg.Type {
+	case "hello", "profile_update":
+		h.handleProfile(c, msg.User, msg.Type == "hello")
+	case "video_load":
+		h.handleVideoLoad(c, msg)
+	case "video_clear":
+		h.handleVideoClear(c)
+	case "playback":
+		h.handlePlayback(c, msg.Action, msg.Time)
+	case "chat_send":
+		h.handleChatSend(c, msg.Text)
+	case "chat_react":
+		h.handleChatReact(c, msg.MessageID, msg.Emoji)
+	}
+}
+
+func (h *Hub) handleProfile(c *Client, u *UserProfile, sendSnapshot bool) {
+	h.mu.Lock()
+	if u != nil {
+		if id := strings.TrimSpace(u.ID); id != "" {
+			c.user.ID = truncateRunes(id, 64)
+		}
+		if name := strings.TrimSpace(u.Name); name != "" {
+			c.user.Name = truncateRunes(name, 40)
+		}
+		if len(u.Avatar) <= maxAvatarBytes {
+			c.user.Avatar = strings.TrimSpace(u.Avatar)
+		}
+	}
+	if c.user.ID == "" {
+		c.user.ID = randomID(8)
+	}
+	if c.user.Name == "" {
+		c.user.Name = "guest"
+	}
+
+	users := h.collectUsersLocked()
+	var snap *RoomSnapshot
+	if sendSnapshot {
+		s := h.snapshotLocked(users)
+		snap = &s
+	}
+	h.mu.Unlock()
+
+	if snap != nil {
+		h.sendTo(c, OutgoingMessage{Type: "state", Room: snap})
+	}
+	h.broadcast(OutgoingMessage{Type: "users", Users: users}, nil)
+}
+
+func (h *Hub) handleVideoLoad(c *Client, msg IncomingMessage) {
+	provider := strings.ToLower(strings.TrimSpace(msg.Provider))
+	var videoID, embedURL, sourceURL string
+
+	switch provider {
+	case "vk":
+		candidate := strings.TrimSpace(msg.EmbedURL)
+		if isValidVKEmbedURL(candidate) {
+			oid, id, hash, _ := parseVKURL(candidate)
+			videoID = oid + "_" + id
+			embedURL = buildVKEmbedURL(oid, id, hash)
+			sourceURL = strings.TrimSpace(msg.SourceURL)
+			if sourceURL == "" {
+				sourceURL = "https://vkvideo.ru/video" + videoID
+			}
+		} else if oid, id, hash, ok := parseVKURL(msg.URL); ok {
+			videoID = oid + "_" + id
+			embedURL = buildVKEmbedURL(oid, id, hash)
+			sourceURL = "https://vkvideo.ru/video" + videoID
+		} else if oid, id, hash, ok := parseVKURL(msg.SourceURL); ok {
+			videoID = oid + "_" + id
+			embedURL = buildVKEmbedURL(oid, id, hash)
+			sourceURL = "https://vkvideo.ru/video" + videoID
+		} else {
+			return
+		}
+
+	case "direct":
+		raw := strings.TrimSpace(msg.EmbedURL)
+		if raw == "" {
+			raw = strings.TrimSpace(msg.URL)
+		}
+		if raw == "" {
+			raw = strings.TrimSpace(msg.SourceURL)
+		}
+		if !isDirectMediaURL(raw) {
+			return
+		}
+		videoID = raw
+		embedURL = raw
+		sourceURL = raw
+
+	default:
+		provider = "youtube"
+		id := extractYouTubeID(msg.VideoID)
+		if id == "" {
+			id = extractYouTubeID(msg.URL)
+		}
+		if id == "" {
+			id = extractYouTubeID(msg.SourceURL)
+		}
+		if id == "" {
+			return
+		}
+		videoID = id
+		embedURL = ""
+		sourceURL = "https://youtu.be/" + id
+	}
+
+	now := time.Now().UnixMilli()
+	h.mu.Lock()
+	h.provider = provider
+	h.videoID = videoID
+	h.embedURL = embedURL
+	h.sourceURL = sourceURL
+	h.playing = false
+	h.timeSec = 0
+	h.updatedAt = now
+	h.seq++
+	seq := h.seq
+	senderID := c.user.ID
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:      "video_load",
+		SenderID:  senderID,
+		Provider:  provider,
+		VideoID:   videoID,
+		EmbedURL:  embedURL,
+		SourceURL: sourceURL,
+		Time:      0,
+		UpdatedAt: now,
+		Seq:       seq,
+	}, c)
+}
+
+func (h *Hub) handleVideoClear(c *Client) {
+	now := time.Now().UnixMilli()
+	h.mu.Lock()
+	h.provider = ""
+	h.videoID = ""
+	h.embedURL = ""
+	h.sourceURL = ""
+	h.playing = false
+	h.timeSec = 0
+	h.updatedAt = now
+	h.seq++
+	seq := h.seq
+	senderID := c.user.ID
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:      "video_clear",
+		SenderID:  senderID,
+		UpdatedAt: now,
+		Seq:       seq,
+	}, c)
+}
+
+func (h *Hub) handlePlayback(c *Client, action string, timeSec float64) {
+	if action != "play" && action != "pause" && action != "seek" {
+		return
+	}
+	if timeSec < 0 {
+		timeSec = 0
+	}
+
+	now := time.Now().UnixMilli()
+	h.mu.Lock()
+	switch action {
+	case "play":
+		h.playing = true
+	case "pause":
+		h.playing = false
+	}
+	h.timeSec = timeSec
+	h.updatedAt = now
+	h.seq++
+	seq := h.seq
+	senderID := c.user.ID
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:      "playback",
+		SenderID:  senderID,
+		Action:    action,
+		Time:      timeSec,
+		UpdatedAt: now,
+		Seq:       seq,
+	}, c)
+}
+
+func (h *Hub) handleChatSend(c *Client, text string) {
+	cleaned := strings.TrimSpace(text)
+	if cleaned == "" {
+		return
+	}
+	cleaned = truncateRunes(cleaned, maxMessageRunes)
+
+	h.mu.Lock()
+	msg := ChatMessage{
+		ID:        randomID(10),
+		User:      c.user,
+		Text:      cleaned,
+		Timestamp: time.Now().UnixMilli(),
+		Reactions: map[string][]string{},
+	}
+	h.messages = append(h.messages, msg)
+	if len(h.messages) > maxChatHistory {
+		h.messages = h.messages[len(h.messages)-maxChatHistory:]
+	}
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:    "chat_message",
+		Message: &msg,
+	}, nil)
+}
+
+func (h *Hub) handleChatReact(c *Client, messageID, emoji string) {
+	emoji = strings.TrimSpace(emoji)
+	if messageID == "" || emoji == "" || len(emoji) > 32 {
+		return
+	}
+
+	h.mu.Lock()
+	var updated map[string][]string
+	for i := range h.messages {
+		if h.messages[i].ID == messageID {
+			if h.messages[i].Reactions == nil {
+				h.messages[i].Reactions = map[string][]string{}
+			}
+			users := h.messages[i].Reactions[emoji]
+			if idx := slices.Index(users, c.user.ID); idx >= 0 {
+				users = slices.Delete(users, idx, idx+1)
+				if len(users) == 0 {
+					delete(h.messages[i].Reactions, emoji)
+				} else {
+					h.messages[i].Reactions[emoji] = users
+				}
+				updated = cloneReactions(h.messages[i].Reactions)
+			} else {
+				userCount := 0
+				for _, reactedUsers := range h.messages[i].Reactions {
+					if slices.Contains(reactedUsers, c.user.ID) {
+						userCount++
+					}
+				}
+				if userCount < maxReactionsPerUser {
+					h.messages[i].Reactions[emoji] = append(users, c.user.ID)
+					updated = cloneReactions(h.messages[i].Reactions)
+				}
+			}
+			break
+		}
+	}
+	h.mu.Unlock()
+
+	if updated != nil {
+		h.broadcast(OutgoingMessage{
+			Type:      "chat_reaction",
+			MessageID: messageID,
+			Reactions: updated,
+		}, nil)
+	}
+}
+
+func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
+	now := time.Now().UnixMilli()
+	curTime := h.timeSec
+	if h.playing && h.updatedAt > 0 {
+		elapsed := float64(now-h.updatedAt) / 1000.0
+		if elapsed > 0 {
+			curTime += elapsed
+		}
+	}
+
+	msgs := make([]ChatMessage, len(h.messages))
+	for i, m := range h.messages {
+		m.Reactions = cloneReactions(m.Reactions)
+		msgs[i] = m
+	}
+
+	return RoomSnapshot{
+		Provider:  h.provider,
+		VideoID:   h.videoID,
+		EmbedURL:  h.embedURL,
+		SourceURL: h.sourceURL,
+		Playing:   h.playing,
+		Time:      curTime,
+		UpdatedAt: now,
+		Seq:       h.seq,
+		Users:     users,
+		Messages:  msgs,
+	}
+}
+
+func (h *Hub) collectUsersLocked() []UserProfile {
+	seen := make(map[string]struct{}, len(h.clients))
+	users := make([]UserProfile, 0, len(h.clients))
+	for c := range h.clients {
+		if c.user.ID == "" {
+			continue
+		}
+		if _, dup := seen[c.user.ID]; dup {
+			continue
+		}
+		seen[c.user.ID] = struct{}{}
+		users = append(users, c.user)
+	}
+	return users
+}
+
+func (h *Hub) sendTo(c *Client, out OutgoingMessage) {
+	data, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
+	select {
+	case c.send <- data:
+	default:
+	}
+}
+
+func (h *Hub) broadcast(out OutgoingMessage, exclude *Client) {
+	data, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for c := range h.clients {
+		if c == exclude {
+			continue
+		}
+		select {
+		case c.send <- data:
+		default:
+		}
+	}
+}
+
+func (c *Client) readPump() {
+	defer func() {
+		c.hub.Unregister(c)
+		_ = c.conn.Close()
+	}()
+
+	c.conn.SetReadLimit(maxReadBytes)
+	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
+
+	for {
+		_, data, err := c.conn.ReadMessage()
+		if err != nil {
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure, websocket.CloseNormalClosure) {
+				log.Printf("ws read error: %v", err)
+			}
+			break
+		}
+		c.hub.HandleMessage(c, data)
+	}
+}
+
+func (c *Client) writePump() {
+	ticker := time.NewTicker(pingPeriod)
+	defer func() {
+		ticker.Stop()
+		_ = c.conn.Close()
+	}()
+
+	for {
+		select {
+		case msg, ok := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if !ok {
+				_ = c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				return
+			}
+			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func extractYouTubeID(input string) string {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return ""
+	}
+	if ytIDRegex.MatchString(s) {
+		return s
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimPrefix(host, "www.")
+	host = strings.TrimPrefix(host, "m.")
+
+	if host == "youtu.be" {
+		seg := strings.Trim(u.Path, "/")
+		if parts := strings.Split(seg, "/"); len(parts) > 0 && ytIDRegex.MatchString(parts[0]) {
+			return parts[0]
+		}
+	}
+	if host == "youtube.com" || host == "music.youtube.com" || host == "youtube-nocookie.com" {
+		if v := u.Query().Get("v"); ytIDRegex.MatchString(v) {
+			return v
+		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) >= 2 && (parts[0] == "embed" || parts[0] == "shorts" || parts[0] == "live" || parts[0] == "v") {
+			if ytIDRegex.MatchString(parts[1]) {
+				return parts[1]
+			}
+		}
+	}
+	return ""
+}
+
+func cloneReactions(src map[string][]string) map[string][]string {
+	dst := make(map[string][]string, len(src))
+	for k, v := range src {
+		cp := make([]string, len(v))
+		copy(cp, v)
+		dst[k] = cp
+	}
+	return dst
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+func randomID(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return hex.EncodeToString([]byte(time.Now().Format("150405.000")))
+	}
+	return hex.EncodeToString(b)
+}

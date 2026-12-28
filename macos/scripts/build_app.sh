@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DIST_DIR="$ROOT_DIR/dist"
+APP_DIR="$DIST_DIR/us.app"
+
+cd "$ROOT_DIR"
+
+# CLT macOS 27.3 SDK turns @State into SwiftUIMacros.StateMacro, whose plugin
+# is only bundled in full Xcode. Fall back to MacOSX26.5.sdk when building with CLT.
+if [ -z "${SDKROOT:-}" ]; then
+    CLT_26_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+    if [ -d "$CLT_26_SDK" ] && ! xcodebuild -version >/dev/null 2>&1; then
+        export SDKROOT="$CLT_26_SDK"
+    fi
+fi
+
+swift build -c release --arch arm64
+BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
+BIN_PATH="$BIN_DIR/us"
+
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/us"
+chmod +x "$APP_DIR/Contents/MacOS/us"
+
+if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
+
+cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>ru</string>
+    <key>CFBundleExecutable</key>
+    <string>us</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.uswatch.us</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>us</string>
+    <key>CFBundleDisplayName</key>
+    <string>us</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
+EOF
+
+codesign --force --deep --sign - "$APP_DIR"
+echo "Built: $APP_DIR"
+file "$APP_DIR/Contents/MacOS/us"

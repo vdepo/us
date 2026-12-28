@@ -1,0 +1,328 @@
+import Foundation
+
+struct UserProfile: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var name: String
+    var avatar: String
+}
+
+struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var user: UserProfile
+    var text: String
+    var ts: Int64
+    var reactions: [String: [String]]
+
+    var date: Date {
+        Date(timeIntervalSince1970: TimeInterval(ts) / 1000.0)
+    }
+}
+
+enum MediaProvider: String, Codable, Equatable, Sendable {
+    case youtube
+    case vk
+    case direct
+
+    init(rawOrDefault raw: String?) {
+        switch raw?.lowercased() {
+        case "vk": self = .vk
+        case "direct": self = .direct
+        default: self = .youtube
+        }
+    }
+}
+
+struct MediaSource: Codable, Equatable, Sendable {
+    var provider: MediaProvider
+    var videoId: String
+    var embedUrl: String
+    var sourceUrl: String
+
+    var isEmpty: Bool {
+        videoId.isEmpty && embedUrl.isEmpty
+    }
+}
+
+struct RoomSnapshot: Codable, Sendable {
+    var provider: String?
+    var videoId: String
+    var embedUrl: String?
+    var sourceUrl: String?
+    var playing: Bool
+    var time: Double
+    var updatedAt: Int64
+    var seq: UInt64
+    var users: [UserProfile]
+    var messages: [ChatMessage]
+}
+
+struct OutgoingWSMessage: Encodable, Sendable {
+    var type: String
+    var user: UserProfile?
+    var provider: String?
+    var videoId: String?
+    var embedUrl: String?
+    var sourceUrl: String?
+    var url: String?
+    var action: String?
+    var time: Double?
+    var text: String?
+    var messageId: String?
+    var emoji: String?
+}
+
+struct IncomingWSMessage: Decodable, Sendable {
+    var type: String
+    var room: RoomSnapshot?
+    var users: [UserProfile]?
+    var senderId: String?
+    var provider: String?
+    var videoId: String?
+    var embedUrl: String?
+    var sourceUrl: String?
+    var action: String?
+    var time: Double?
+    var updatedAt: Int64?
+    var seq: UInt64?
+    var message: ChatMessage?
+    var messageId: String?
+    var reactions: [String: [String]]?
+}
+
+struct FloatingBubble: Identifiable, Equatable {
+    let id: String
+    let message: ChatMessage
+}
+
+enum ConnectionState: Equatable {
+    case disconnected
+    case connecting
+    case connected
+    case error(String)
+
+    var label: String {
+        switch self {
+        case .disconnected: return "отключено"
+        case .connecting: return "подключение..."
+        case .connected: return "в сети"
+        case .error(let msg): return msg
+        }
+    }
+}
+
+enum YouTubeParser {
+    static func extractVideoID(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if isValidID(trimmed) {
+            return trimmed
+        }
+
+        let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let url = URL(string: normalized), let host = url.host?.lowercased() else {
+            return nil
+        }
+
+        let cleanHost = host
+            .replacingOccurrences(of: "www.", with: "")
+            .replacingOccurrences(of: "m.", with: "")
+
+        if cleanHost == "youtu.be" {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if let first = parts.first, isValidID(first) {
+                return first
+            }
+        }
+
+        if cleanHost == "youtube.com" || cleanHost == "music.youtube.com" || cleanHost == "youtube-nocookie.com" {
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let v = comps.queryItems?.first(where: { $0.name == "v" })?.value,
+               isValidID(v) {
+                return v
+            }
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if parts.count >= 2, ["embed", "shorts", "live", "v"].contains(parts[0]), isValidID(parts[1]) {
+                return parts[1]
+            }
+        }
+
+        return nil
+    }
+
+    private static func isValidID(_ s: String) -> Bool {
+        guard s.count == 11 else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        return s.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+}
+
+enum MediaURLParser {
+    private static let directExtensions: Set<String> = ["mp4", "m3u8", "webm", "mov", "m4v", "ogv"]
+
+    static func parse(_ raw: String) -> MediaSource? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let ytId = YouTubeParser.extractVideoID(from: trimmed) {
+            return MediaSource(
+                provider: .youtube,
+                videoId: ytId,
+                embedUrl: "",
+                sourceUrl: "https://youtu.be/\(ytId)"
+            )
+        }
+
+        if let vk = parseVK(trimmed) {
+            return vk
+        }
+
+        if let direct = parseDirect(trimmed) {
+            return direct
+        }
+
+        return nil
+    }
+
+    private static func parseVK(_ raw: String) -> MediaSource? {
+        let normalized = raw.contains("://") ? raw : "https://\(raw)"
+        guard let url = URL(string: normalized),
+              let host = url.host?.lowercased() else {
+            return nil
+        }
+        let cleanHost = host
+            .replacingOccurrences(of: "www.", with: "")
+            .replacingOccurrences(of: "m.", with: "")
+        guard cleanHost == "vk.com" || cleanHost == "vkvideo.ru" else {
+            return nil
+        }
+
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let queryItems = comps?.queryItems ?? []
+        let queryValue: (String) -> String? = { name in
+            queryItems.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if url.path.contains("video_ext.php"),
+           let oid = queryValue("oid"), !oid.isEmpty,
+           let id = queryValue("id"), !id.isEmpty {
+            let hash = queryValue("hash") ?? ""
+            return MediaSource(
+                provider: .vk,
+                videoId: "\(oid)_\(id)",
+                embedUrl: buildVKEmbedURL(oid: oid, id: id, hash: hash),
+                sourceUrl: "https://vkvideo.ru/video\(oid)_\(id)"
+            )
+        }
+
+        let pairPattern = #"(?:video|clip)(-?\d+)_(\d+)"#
+        if let regex = try? NSRegularExpression(pattern: pairPattern) {
+            let candidates = [url.path, queryValue("z") ?? ""]
+            for candidate in candidates where !candidate.isEmpty {
+                let range = NSRange(candidate.startIndex..., in: candidate)
+                if let match = regex.firstMatch(in: candidate, range: range),
+                   let oidRange = Range(match.range(at: 1), in: candidate),
+                   let idRange = Range(match.range(at: 2), in: candidate) {
+                    let oid = String(candidate[oidRange])
+                    let id = String(candidate[idRange])
+                    let hash = queryValue("hash") ?? ""
+                    return MediaSource(
+                        provider: .vk,
+                        videoId: "\(oid)_\(id)",
+                        embedUrl: buildVKEmbedURL(oid: oid, id: id, hash: hash),
+                        sourceUrl: "https://vkvideo.ru/video\(oid)_\(id)"
+                    )
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func buildVKEmbedURL(oid: String, id: String, hash: String) -> String {
+        var comps = URLComponents(string: "https://vkvideo.ru/video_ext.php")!
+        var items = [
+            URLQueryItem(name: "oid", value: oid),
+            URLQueryItem(name: "id", value: id),
+            URLQueryItem(name: "js_api", value: "1"),
+            URLQueryItem(name: "hd", value: "2")
+        ]
+        if !hash.isEmpty {
+            items.insert(URLQueryItem(name: "hash", value: hash), at: 2)
+        }
+        comps.queryItems = items
+        return comps.url?.absoluteString ?? "https://vkvideo.ru/video_ext.php?oid=\(oid)&id=\(id)&js_api=1"
+    }
+
+    private static func parseDirect(_ raw: String) -> MediaSource? {
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              url.host != nil else {
+            return nil
+        }
+        let ext = url.pathExtension.lowercased()
+        guard directExtensions.contains(ext) else {
+            return nil
+        }
+        return MediaSource(
+            provider: .direct,
+            videoId: raw,
+            embedUrl: raw,
+            sourceUrl: raw
+        )
+    }
+}
+
+struct ServerEndpoint {
+    let httpBaseURL: URL
+    let wsURL: URL
+    let secret: String
+
+    static func parse(address: String, secret: String) -> ServerEndpoint? {
+        let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+
+        let withScheme: String
+        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+            withScheme = raw
+        } else {
+            withScheme = "http://\(raw)"
+        }
+
+        guard let httpURL = URL(string: withScheme), httpURL.host != nil else {
+            return nil
+        }
+
+        guard var wsComps = URLComponents(url: httpURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        wsComps.scheme = (httpURL.scheme == "https") ? "wss" : "ws"
+        wsComps.path = "/ws"
+        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSecret.isEmpty {
+            wsComps.queryItems = [URLQueryItem(name: "secret", value: trimmedSecret)]
+        } else {
+            wsComps.queryItems = nil
+        }
+
+        guard let wsURL = wsComps.url else { return nil }
+        return ServerEndpoint(httpBaseURL: httpURL, wsURL: wsURL, secret: trimmedSecret)
+    }
+
+    var playerURL: URL {
+        httpBaseURL.appendingPathComponent("player")
+    }
+
+    func resolveURL(for rawURL: String) -> URL? {
+        guard var comps = URLComponents(url: httpBaseURL.appendingPathComponent("resolve"), resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var items = [URLQueryItem(name: "url", value: rawURL)]
+        if !secret.isEmpty {
+            items.append(URLQueryItem(name: "secret", value: secret))
+        }
+        comps.queryItems = items
+        return comps.url
+    }
+}

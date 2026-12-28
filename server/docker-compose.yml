@@ -1,0 +1,10 @@
+services:
+  us-server:
+    build: .
+    container_name: us-server
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8765}:8765"
+    environment:
+      PORT: "8765"
+      ROOM_SECRET: "${ROOM_SECRET:-}"

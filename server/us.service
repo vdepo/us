@@ -1,0 +1,23 @@
+[Unit]
+Description=us watch-together server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=us
+Group=us
+WorkingDirectory=/opt/us
+Environment=PORT=8765
+# Optional: set ROOM_SECRET to require a shared secret on /ws
+Environment=ROOM_SECRET=
+ExecStart=/opt/us/us-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

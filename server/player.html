@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>us player</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0a0a0c;
+      color: rgba(255, 255, 255, 0.72);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #player-wrap {
+      position: relative;
+      width: 100%;
+      height: 100%;
+    }
+    #player, #player iframe, #player video {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+      background: #000;
+    }
+    #error-banner {
+      position: absolute;
+      left: 50%;
+      bottom: 24px;
+      transform: translateX(-50%);
+      max-width: min(520px, calc(100% - 32px));
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: rgba(20, 20, 22, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: rgba(255, 255, 255, 0.92);
+      font-size: 12.5px;
+      line-height: 1.4;
+      display: none;
+      align-items: center;
+      gap: 10px;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      z-index: 20;
+    }
+    #error-banner.visible {
+      display: flex;
+    }
+    #error-close {
+      background: transparent;
+      border: 0;
+      color: rgba(255, 255, 255, 0.65);
+      cursor: pointer;
+      font-size: 14px;
+      padding: 2px 4px;
+    }
+    #empty {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: radial-gradient(circle at 50% 42%, #181a22 0%, #0a0a0c 70%);
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    #empty.hidden {
+      opacity: 0;
+    }
+    .badge {
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: rgba(255, 255, 255, 0.9);
+    }
+    .hint {
+      font-size: 13px;
+      color: rgba(255, 255, 255, 0.45);
+    }
+  </style>
+</head>
+<body>
+  <div id="player-wrap">
+    <div id="player"></div>
+    <div id="empty">
+      <div class="badge">us</div>
+      <div class="hint">вставь ссылку на youtube, vk видео или прямой поток сверху</div>
+    </div>
+    <div id="error-banner">
+      <span id="error-text"></span>
+      <button id="error-close" type="button">✕</button>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      let activeProvider = "";
+      let activeAdapter = null;
+      let suppressUntil = 0;
+
+      // YouTube shared state
+      let ytApiReady = false;
+      let ytPendingLoad = null;
+
+      // VK script loader state
+      let vkApiLoading = false;
+      let vkApiCallbacks = [];
+
+      function postNative(payload) {
+        try {
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.usPlayer) {
+            window.webkit.messageHandlers.usPlayer.postMessage(payload);
+          }
+        } catch (err) {
+          console.error("usPlayer postMessage error:", err);
+        }
+      }
+
+      function isSuppressed() {
+        return Date.now() < suppressUntil;
+      }
+
+      function suppress(ms) {
+        const until = Date.now() + (ms || 900);
+        if (until > suppressUntil) suppressUntil = until;
+      }
+
+      function setEmptyVisible(visible) {
+        const el = document.getElementById("empty");
+        if (!el) return;
+        el.classList.toggle("hidden", !visible);
+      }
+
+      function showError(msg) {
+        const banner = document.getElementById("error-banner");
+        const text = document.getElementById("error-text");
+        if (!banner || !text) return;
+        if (!msg) {
+          banner.classList.remove("visible");
+          text.textContent = "";
+          return;
+        }
+        text.textContent = msg;
+        banner.classList.add("visible");
+      }
+
+      const closeBtn = document.getElementById("error-close");
+      if (closeBtn) {
+        closeBtn.addEventListener("click", function () { showError(""); });
+      }
+
+      function resetPlayerContainer() {
+        const wrap = document.getElementById("player-wrap");
+        if (!wrap) return null;
+        let container = document.getElementById("player");
+        if (container) {
+          container.remove();
+        }
+        container = document.createElement("div");
+        container.id = "player";
+        wrap.insertBefore(container, wrap.firstChild);
+        return container;
+      }
+
+      function destroyActiveAdapter() {
+        ytPendingLoad = null;
+        if (activeAdapter && typeof activeAdapter.destroy === "function") {
+          try { activeAdapter.destroy(); } catch (_) {}
+        }
+        activeAdapter = null;
+        activeProvider = "";
+        resetPlayerContainer();
+      }
+
+      // ---------- YouTube Adapter ----------
+      function createYouTubeAdapter() {
+        let player = null;
+        let playerReady = false;
+        let currentVideoId = "";
+        let lastTime = 0;
+        let lastTickAt = 0;
+        let lastEmittedState = -1;
+        let pollTimer = null;
+
+        function safeCurrentTime() {
+          try {
+            if (player && playerReady && typeof player.getCurrentTime === "function") {
+              const t = player.getCurrentTime();
+              return Number.isFinite(t) ? t : 0;
+            }
+          } catch (_) {}
+          return 0;
+        }
+
+        function safePlayerState() {
+          try {
+            if (player && playerReady && typeof player.getPlayerState === "function") {
+              return player.getPlayerState();
+            }
+          } catch (_) {}
+          return -1;
+        }
+
+        function startPolling() {
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = setInterval(function () {
+            if (!player || !playerReady || !currentVideoId) return;
+            const now = Date.now();
+            const t = safeCurrentTime();
+            const st = safePlayerState();
+
+            if (lastTickAt > 0 && !isSuppressed()) {
+              const dt = (now - lastTickAt) / 1000;
+              const expected = st === YT.PlayerState.PLAYING ? lastTime + dt : lastTime;
+              if (Math.abs(t - expected) > 1.8) {
+                postNative({ type: "playback", action: "seek", time: t });
+              }
+            }
+            lastTime = t;
+            lastTickAt = now;
+          }, 500);
+        }
+
+        function load(media, startSeconds, shouldPlay) {
+          const videoId = media.videoId || "";
+          if (!ytApiReady) {
+            ytPendingLoad = { media, startSeconds, shouldPlay };
+            return;
+          }
+          currentVideoId = videoId;
+          setEmptyVisible(!videoId);
+          showError("");
+          if (!videoId) return;
+
+          suppress(1400);
+
+          if (!player) {
+            resetPlayerContainer();
+            player = new YT.Player("player", {
+              width: "100%",
+              height: "100%",
+              videoId: videoId,
+              playerVars: {
+                autoplay: shouldPlay ? 1 : 0,
+                playsinline: 1,
+                fs: 0,
+                rel: 0,
+                modestbranding: 1,
+                enablejsapi: 1,
+                origin: window.location.origin
+              },
+              events: {
+                onReady: function () {
+                  playerReady = true;
+                  if (startSeconds && startSeconds > 0.5) {
+                    suppress(1200);
+                    player.seekTo(startSeconds, true);
+                  }
+                  if (shouldPlay) {
+                    suppress(1200);
+                    player.playVideo();
+                  }
+                  lastTime = startSeconds || 0;
+                  lastTickAt = Date.now();
+                  startPolling();
+                  postNative({ type: "ready" });
+                },
+                onStateChange: function (e) {
+                  const state = e.data;
+                  const t = safeCurrentTime();
+                  lastTime = t;
+                  lastTickAt = Date.now();
+
+                  if (isSuppressed()) {
+                    lastEmittedState = state;
+                    return;
+                  }
+
+                  if (state === YT.PlayerState.PLAYING && lastEmittedState !== YT.PlayerState.PLAYING) {
+                    lastEmittedState = state;
+                    postNative({ type: "playback", action: "play", time: t });
+                  } else if (state === YT.PlayerState.PAUSED && lastEmittedState !== YT.PlayerState.PAUSED) {
+                    lastEmittedState = state;
+                    postNative({ type: "playback", action: "pause", time: t });
+                  }
+                },
+                onError: function (e) {
+                  if (e.data === 101 || e.data === 150) {
+                    showError("youtube запретил встраивание этого видео или оно 18+ — попробуй другую ссылку");
+                  } else if (e.data === 100) {
+                    showError("видео недоступно или удалено на youtube");
+                  } else {
+                    showError("ошибка youtube плеера (код " + e.data + ")");
+                  }
+                  postNative({ type: "error", code: e.data });
+                }
+              }
+            });
+          } else if (playerReady) {
+            if (shouldPlay) {
+              player.loadVideoById({ videoId: videoId, startSeconds: startSeconds || 0 });
+            } else {
+              player.cueVideoById({ videoId: videoId, startSeconds: startSeconds || 0 });
+            }
+            lastTime = startSeconds || 0;
+            lastTickAt = Date.now();
+            lastEmittedState = shouldPlay ? YT.PlayerState.PLAYING : YT.PlayerState.PAUSED;
+          } else {
+            ytPendingLoad = { media, startSeconds, shouldPlay };
+          }
+        }
+
+        function applyPlayback(action, time) {
+          if (!player || !playerReady) return;
+          const target = Number(time) || 0;
+          const cur = safeCurrentTime();
+          suppress(1000);
+
+          if (action === "seek") {
+            if (Math.abs(cur - target) > 0.8) {
+              player.seekTo(target, true);
+              lastTime = target;
+            }
+          } else if (action === "play") {
+            if (Math.abs(cur - target) > 1.2) {
+              player.seekTo(target, true);
+              lastTime = target;
+            }
+            lastEmittedState = YT.PlayerState.PLAYING;
+            player.playVideo();
+          } else if (action === "pause") {
+            if (Math.abs(cur - target) > 1.2) {
+              player.seekTo(target, true);
+              lastTime = target;
+            }
+            lastEmittedState = YT.PlayerState.PAUSED;
+            player.pauseVideo();
+          }
+          lastTickAt = Date.now();
+        }
+
+        function destroy() {
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          if (player) {
+            try {
+              if (typeof player.stopVideo === "function") player.stopVideo();
+              if (typeof player.destroy === "function") player.destroy();
+            } catch (_) {}
+            player = null;
+            playerReady = false;
+          }
+        }
+
+        return { load, applyPlayback, destroy };
+      }
+
+      // ---------- VK Video Adapter ----------
+      function ensureVKAPI(cb) {
+        if (window.VK && typeof window.VK.VideoPlayer === "function") {
+          cb();
+          return;
+        }
+        vkApiCallbacks.push(cb);
+        if (vkApiLoading) return;
+        vkApiLoading = true;
+        const s = document.createElement("script");
+        s.src = "https://vk.com/js/api/videoplayer.js";
+        s.onload = function () {
+          const list = vkApiCallbacks.slice();
+          vkApiCallbacks = [];
+          list.forEach(function (fn) { try { fn(); } catch (_) {} });
+        };
+        s.onerror = function () {
+          vkApiLoading = false;
+          showError("не удалось загрузить api vk видео");
+        };
+        document.head.appendChild(s);
+      }
+
+      function createVKAdapter() {
+        let vkPlayer = null;
+        let ready = false;
+        let destroyed = false;
+        let isPlaying = false;
+        let currentTime = 0;
+        let lastTime = 0;
+        let lastTickAt = 0;
+        let pendingPlayback = null;
+
+        function load(media, startSeconds, shouldPlay) {
+          const embedUrl = media.embedUrl || "";
+          setEmptyVisible(!embedUrl);
+          showError("");
+          if (!embedUrl) return;
+
+          suppress(1600);
+          ready = false;
+          isPlaying = Boolean(shouldPlay);
+          currentTime = startSeconds || 0;
+          lastTime = currentTime;
+          lastTickAt = Date.now();
+
+          const container = resetPlayerContainer();
+          if (!container) return;
+
+          const iframe = document.createElement("iframe");
+          iframe.src = embedUrl;
+          iframe.allow = "autoplay; encrypted-media; fullscreen; picture-in-picture; screen-wake-lock;";
+          iframe.setAttribute("allowfullscreen", "true");
+          iframe.style.width = "100%";
+          iframe.style.height = "100%";
+          iframe.style.border = "0";
+          container.appendChild(iframe);
+
+          ensureVKAPI(function () {
+            if (destroyed || !iframe.isConnected) return;
+            try {
+              vkPlayer = window.VK.VideoPlayer(iframe);
+            } catch (err) {
+              showError("не удалось инициализировать vk плеер");
+              return;
+            }
+
+            vkPlayer.on("inited", function () {
+              if (destroyed) return;
+              ready = true;
+              if (startSeconds && startSeconds > 0.5) {
+                suppress(1200);
+                try { vkPlayer.seek(startSeconds); } catch (_) {}
+              }
+              if (shouldPlay) {
+                suppress(1200);
+                try { vkPlayer.play(); } catch (_) {}
+              }
+              if (pendingPlayback) {
+                const pb = pendingPlayback;
+                pendingPlayback = null;
+                applyPlayback(pb.action, pb.time);
+              }
+              postNative({ type: "ready" });
+            });
+
+            function onPlayEvent(state) {
+              if (destroyed) return;
+              ready = true;
+              const t = (state && typeof state.time === "number") ? state.time : currentTime;
+              currentTime = t;
+              lastTime = t;
+              lastTickAt = Date.now();
+              if (isSuppressed()) {
+                isPlaying = true;
+                return;
+              }
+              if (!isPlaying) {
+                isPlaying = true;
+                postNative({ type: "playback", action: "play", time: t });
+              }
+            }
+
+            vkPlayer.on("started", onPlayEvent);
+            vkPlayer.on("resumed", onPlayEvent);
+
+            vkPlayer.on("paused", function (state) {
+              if (destroyed) return;
+              ready = true;
+              const t = (state && typeof state.time === "number") ? state.time : currentTime;
+              currentTime = t;
+              lastTime = t;
+              lastTickAt = Date.now();
+              if (isSuppressed()) {
+                isPlaying = false;
+                return;
+              }
+              if (isPlaying) {
+                isPlaying = false;
+                postNative({ type: "playback", action: "pause", time: t });
+              }
+            });
+
+            vkPlayer.on("timeupdate", function (state) {
+              if (destroyed || !state || typeof state.time !== "number") return;
+              ready = true;
+              const now = Date.now();
+              const t = state.time;
+              if (lastTickAt > 0 && !isSuppressed()) {
+                const dt = (now - lastTickAt) / 1000;
+                const expected = isPlaying ? lastTime + dt : lastTime;
+                if (Math.abs(t - expected) > 1.9) {
+                  postNative({ type: "playback", action: "seek", time: t });
+                }
+              }
+              currentTime = t;
+              lastTime = t;
+              lastTickAt = now;
+            });
+
+            vkPlayer.on("error", function () {
+              if (destroyed) return;
+              showError("vk видео не открылось — если видео 18+, войди в vk в настройках");
+              postNative({ type: "error", code: -1 });
+            });
+          });
+        }
+
+        function applyPlayback(action, time) {
+          const target = Number(time) || 0;
+          if (!vkPlayer || !ready) {
+            pendingPlayback = { action, time: target };
+            return;
+          }
+          suppress(1200);
+          try {
+            if (action === "seek") {
+              if (Math.abs(currentTime - target) > 0.9) {
+                vkPlayer.seek(target);
+                currentTime = target;
+                lastTime = target;
+              }
+            } else if (action === "play") {
+              if (Math.abs(currentTime - target) > 1.3) {
+                vkPlayer.seek(target);
+                currentTime = target;
+                lastTime = target;
+              }
+              isPlaying = true;
+              vkPlayer.play();
+            } else if (action === "pause") {
+              if (Math.abs(currentTime - target) > 1.3) {
+                vkPlayer.seek(target);
+                currentTime = target;
+                lastTime = target;
+              }
+              isPlaying = false;
+              vkPlayer.pause();
+            }
+          } catch (_) {}
+          lastTickAt = Date.now();
+        }
+
+        function destroy() {
+          destroyed = true;
+          try { if (vkPlayer && typeof vkPlayer.pause === "function") vkPlayer.pause(); } catch (_) {}
+          vkPlayer = null;
+        }
+
+        return { load, applyPlayback, destroy };
+      }
+
+      // ---------- HTML5 Direct Video Adapter (.mp4 / .m3u8 / .webm) ----------
+      function createHTML5Adapter() {
+        let video = null;
+        let ready = false;
+        let pendingPlayback = null;
+
+        function load(media, startSeconds, shouldPlay) {
+          const url = media.embedUrl || media.sourceUrl || "";
+          setEmptyVisible(!url);
+          showError("");
+          if (!url) return;
+
+          suppress(1400);
+          ready = false;
+
+          const container = resetPlayerContainer();
+          if (!container) return;
+
+          video = document.createElement("video");
+          video.controls = true;
+          video.playsInline = true;
+          video.preload = "auto";
+          video.src = url;
+          container.appendChild(video);
+
+          video.addEventListener("loadedmetadata", function () {
+            ready = true;
+            if (startSeconds && startSeconds > 0.5) {
+              suppress(1000);
+              try { video.currentTime = startSeconds; } catch (_) {}
+            }
+            if (shouldPlay) {
+              suppress(1000);
+              video.play().catch(function () {});
+            }
+            if (pendingPlayback) {
+              const pb = pendingPlayback;
+              pendingPlayback = null;
+              applyPlayback(pb.action, pb.time);
+            }
+            postNative({ type: "ready" });
+          });
+
+          video.addEventListener("play", function () {
+            if (isSuppressed()) return;
+            postNative({ type: "playback", action: "play", time: video.currentTime || 0 });
+          });
+
+          video.addEventListener("pause", function () {
+            if (isSuppressed() || video.seeking) return;
+            postNative({ type: "playback", action: "pause", time: video.currentTime || 0 });
+          });
+
+          video.addEventListener("seeked", function () {
+            if (isSuppressed()) return;
+            postNative({ type: "playback", action: "seek", time: video.currentTime || 0 });
+          });
+
+          video.addEventListener("error", function () {
+            showError("не удалось открыть прямой поток (проверь ссылку или формат)");
+            postNative({ type: "error", code: -2 });
+          });
+        }
+
+        function applyPlayback(action, time) {
+          const target = Number(time) || 0;
+          if (!video || !ready) {
+            pendingPlayback = { action, time: target };
+            return;
+          }
+          suppress(900);
+          const cur = video.currentTime || 0;
+          if (action === "seek") {
+            if (Math.abs(cur - target) > 0.8) {
+              video.currentTime = target;
+            }
+          } else if (action === "play") {
+            if (Math.abs(cur - target) > 1.2) {
+              video.currentTime = target;
+            }
+            video.play().catch(function () {});
+          } else if (action === "pause") {
+            if (Math.abs(cur - target) > 1.2) {
+              video.currentTime = target;
+            }
+            video.pause();
+          }
+        }
+
+        function destroy() {
+          if (video) {
+            try {
+              video.pause();
+              video.removeAttribute("src");
+              video.load();
+            } catch (_) {}
+            video = null;
+          }
+        }
+
+        return { load, applyPlayback, destroy };
+      }
+
+      function loadMediaInternal(media, startSeconds, shouldPlay) {
+        const provider = (media && media.provider ? String(media.provider) : "youtube").toLowerCase();
+        const hasContent = Boolean(media && (media.videoId || media.embedUrl || media.sourceUrl));
+        if (!hasContent) {
+          destroyActiveAdapter();
+          setEmptyVisible(true);
+          showError("");
+          return;
+        }
+
+        if (activeProvider !== provider || !activeAdapter) {
+          destroyActiveAdapter();
+          activeProvider = provider;
+          if (provider === "vk") {
+            activeAdapter = createVKAdapter();
+          } else if (provider === "direct") {
+            activeAdapter = createHTML5Adapter();
+          } else {
+            activeProvider = "youtube";
+            activeAdapter = createYouTubeAdapter();
+          }
+        }
+
+        activeAdapter.load(media, Number(startSeconds) || 0, Boolean(shouldPlay));
+      }
+
+      window.onYouTubeIframeAPIReady = function () {
+        ytApiReady = true;
+        if (ytPendingLoad && activeProvider === "youtube" && activeAdapter) {
+          const p = ytPendingLoad;
+          ytPendingLoad = null;
+          activeAdapter.load(p.media, p.startSeconds, p.shouldPlay);
+        }
+      };
+
+      window.usPlayerAPI = {
+        loadMedia: function (media, startSeconds, shouldPlay) {
+          loadMediaInternal(media || {}, startSeconds, shouldPlay);
+        },
+        loadVideo: function (videoId, startSeconds, shouldPlay) {
+          loadMediaInternal({ provider: "youtube", videoId: videoId || "" }, startSeconds, shouldPlay);
+        },
+        clearVideo: function () {
+          suppress(1200);
+          destroyActiveAdapter();
+          showError("");
+          setEmptyVisible(true);
+        },
+        applyPlayback: function (action, time) {
+          if (activeAdapter && typeof activeAdapter.applyPlayback === "function") {
+            activeAdapter.applyPlayback(action, time);
+          }
+        }
+      };
+
+      // Immediately signal ready to native host (VK/HTML5 don't need to wait for YouTube API).
+      postNative({ type: "api_ready" });
+
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      document.head.appendChild(tag);
+    })();
+  </script>
+</body>
+</html>

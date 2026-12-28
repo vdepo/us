@@ -1,0 +1,26 @@
+# macOS / Xcode / Swift
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+macos/dist/
+*.app/
+
+# Go
+server/bin/
+server/us-server
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Local agent context & cache
+PROJECT_CONTEXT.md
+PROJECT_HISTORY.md
+.cache/
+
+# Misc
+на удаление/
