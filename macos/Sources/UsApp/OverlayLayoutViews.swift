@@ -1,6 +1,16 @@
 import AppKit
 import SwiftUI
 
+private struct OverlayContentSizeKey: PreferenceKey {
+    nonisolated(unsafe) static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0 || next.height > 0 {
+            value = next
+        }
+    }
+}
+
 struct DraggableOverlayAnchor<Content: View>: View {
     @Binding var normalizedPosition: RoomStore.NormalizedPosition?
     let isEditing: Bool
@@ -12,6 +22,9 @@ struct DraggableOverlayAnchor<Content: View>: View {
 
     @State private var dragTranslation: CGSize = .zero
     @State private var isDragging: Bool = false
+    @State private var contentSize: CGSize = .zero
+
+    private let safeEdgeInset: CGFloat = 8
 
     init(
         normalizedPosition: Binding<RoomStore.NormalizedPosition?>,
@@ -37,14 +50,22 @@ struct DraggableOverlayAnchor<Content: View>: View {
             let useExplicitPosition = normalizedPosition != nil || isEditing
 
             if useExplicitPosition {
-                let basePoint = resolvedCenter(in: size)
-                let clampedX = min(max(edgeMargin.width, basePoint.x + dragTranslation.width), max(edgeMargin.width, size.width - edgeMargin.width))
-                let clampedY = min(max(edgeMargin.height, basePoint.y + dragTranslation.height), max(edgeMargin.height, size.height - edgeMargin.height))
+                let halfW = contentSize.width > 1 ? contentSize.width / 2 : edgeMargin.width
+                let halfH = contentSize.height > 1 ? contentSize.height / 2 : edgeMargin.height
+                let minX = min(size.width / 2, halfW + safeEdgeInset)
+                let maxX = max(size.width / 2, size.width - halfW - safeEdgeInset)
+                let minY = min(size.height / 2, halfH + safeEdgeInset)
+                let maxY = max(size.height / 2, size.height - halfH - safeEdgeInset)
 
-                styledContent
+                let basePoint = resolvedCenter(in: size, halfW: halfW, halfH: halfH)
+                let clampedX = min(max(minX, basePoint.x + dragTranslation.width), maxX)
+                let clampedY = min(max(minY, basePoint.y + dragTranslation.height), maxY)
+                let labelBelow = (clampedY - halfH) < 26
+
+                styledContent(labelBelow: labelBelow)
                     .position(x: clampedX, y: clampedY)
                     .gesture(
-                        DragGesture(minimumDistance: 2)
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named("overlayAnchorCanvas"))
                             .onChanged { value in
                                 guard isEditing else { return }
                                 isDragging = true
@@ -53,8 +74,8 @@ struct DraggableOverlayAnchor<Content: View>: View {
                             .onEnded { value in
                                 guard isEditing else { return }
                                 isDragging = false
-                                let finalX = min(max(edgeMargin.width, basePoint.x + value.translation.width), max(edgeMargin.width, size.width - edgeMargin.width))
-                                let finalY = min(max(edgeMargin.height, basePoint.y + value.translation.height), max(edgeMargin.height, size.height - edgeMargin.height))
+                                let finalX = min(max(minX, basePoint.x + value.translation.width), maxX)
+                                let finalY = min(max(minY, basePoint.y + value.translation.height), maxY)
                                 dragTranslation = .zero
                                 guard size.width > 1, size.height > 1 else { return }
                                 normalizedPosition = RoomStore.NormalizedPosition(
@@ -64,66 +85,84 @@ struct DraggableOverlayAnchor<Content: View>: View {
                             }
                     )
             } else {
-                content()
+                measuredContent
                     .padding(defaultPadding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: defaultAlignment)
             }
         }
-    }
-
-    @ViewBuilder
-    private var styledContent: some View {
-        if isEditing {
-            VStack(spacing: 4) {
-                Text(label)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(AppPalette.accent.opacity(0.92)))
-
-                content()
-                    .allowsHitTesting(false)
-                    .padding(4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(AppPalette.accent.opacity(isDragging ? 0.22 : 0.12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .strokeBorder(
-                                        AppPalette.accent,
-                                        style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
-                                    )
-                            )
-                    )
+        .coordinateSpace(name: "overlayAnchorCanvas")
+        .onPreferenceChange(OverlayContentSizeKey.self) { newSize in
+            if abs(newSize.width - contentSize.width) > 0.5 || abs(newSize.height - contentSize.height) > 0.5 {
+                contentSize = newSize
             }
-            .contentShape(Rectangle())
-            .scaleEffect(isDragging ? 1.03 : 1.0)
-            .animation(.easeOut(duration: 0.14), value: isDragging)
-        } else {
-            content()
         }
     }
 
-    private func resolvedCenter(in size: CGSize) -> CGPoint {
+    private var measuredContent: some View {
+        content()
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(key: OverlayContentSizeKey.self, value: geo.size)
+                }
+            )
+    }
+
+    @ViewBuilder
+    private func styledContent(labelBelow: Bool) -> some View {
+        if isEditing {
+            measuredContent
+                .allowsHitTesting(false)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(AppPalette.accent.opacity(isDragging ? 0.22 : 0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(
+                                    AppPalette.accent,
+                                    style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
+                                )
+                        )
+                        .padding(-4)
+                        .allowsHitTesting(false)
+                }
+                .overlay(alignment: labelBelow ? .bottom : .top) {
+                    Text(label)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .fixedSize()
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(AppPalette.accent.opacity(0.92)))
+                        .offset(y: labelBelow ? 22 : -22)
+                        .allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+                .scaleEffect(isDragging ? 1.03 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: isDragging)
+        } else {
+            measuredContent
+        }
+    }
+
+    private func resolvedCenter(in size: CGSize, halfW: CGFloat, halfH: CGFloat) -> CGPoint {
         if let pos = normalizedPosition {
             return CGPoint(x: CGFloat(pos.x) * size.width, y: CGFloat(pos.y) * size.height)
         }
         let x: CGFloat
         switch defaultAlignment.horizontal {
         case .leading:
-            x = defaultPadding.leading + edgeMargin.width
+            x = defaultPadding.leading + halfW
         case .trailing:
-            x = size.width - defaultPadding.trailing - edgeMargin.width
+            x = size.width - defaultPadding.trailing - halfW
         default:
             x = size.width * 0.5
         }
         let y: CGFloat
         switch defaultAlignment.vertical {
         case .top:
-            y = defaultPadding.top + edgeMargin.height
+            y = defaultPadding.top + halfH
         case .bottom:
-            y = size.height - defaultPadding.bottom - edgeMargin.height
+            y = size.height - defaultPadding.bottom - halfH
         default:
             y = size.height * 0.5
         }
