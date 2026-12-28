@@ -251,6 +251,7 @@ struct WindowDragArea: NSViewRepresentable {
 }
 
 struct WindowFullscreenObserver: NSViewRepresentable {
+    var isMiniMode: Bool = false
     let onChange: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -261,12 +262,14 @@ struct WindowFullscreenObserver: NSViewRepresentable {
         let view = ObserverView()
         view.onAttach = { [weak coordinator = context.coordinator] window in
             coordinator?.attach(to: window)
+            coordinator?.applyMiniMode(isMiniMode)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.onChange = onChange
+        context.coordinator.applyMiniMode(isMiniMode)
     }
 
     @MainActor
@@ -274,6 +277,9 @@ struct WindowFullscreenObserver: NSViewRepresentable {
         var onChange: (Bool) -> Void
         private weak var observedWindow: NSWindow?
         private var tokens: [NSObjectProtocol] = []
+        private var currentMiniMode: Bool = false
+        private var savedNormalFrame: NSRect?
+        private var savedMiniFrame: NSRect?
 
         init(onChange: @escaping (Bool) -> Void) {
             self.onChange = onChange
@@ -306,6 +312,51 @@ struct WindowFullscreenObserver: NSViewRepresentable {
             })
         }
 
+        func applyMiniMode(_ mini: Bool) {
+            guard let window = observedWindow, currentMiniMode != mini else { return }
+            if mini && window.styleMask.contains(.fullScreen) { return }
+            currentMiniMode = mini
+
+            if mini {
+                savedNormalFrame = window.frame
+                window.level = .floating
+                window.collectionBehavior.insert(.canJoinAllSpaces)
+                window.standardWindowButton(.closeButton)?.isHidden = true
+                window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+                window.standardWindowButton(.zoomButton)?.isHidden = true
+                window.minSize = NSSize(width: 320, height: 180)
+
+                let targetFrame: NSRect
+                if let saved = savedMiniFrame {
+                    targetFrame = saved
+                } else if let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
+                    let w: CGFloat = 420
+                    let h: CGFloat = 236
+                    targetFrame = NSRect(
+                        x: visible.maxX - w - 22,
+                        y: visible.minY + 22,
+                        width: w,
+                        height: h
+                    )
+                } else {
+                    targetFrame = NSRect(x: window.frame.minX, y: window.frame.minY, width: 420, height: 236)
+                }
+                window.setFrame(targetFrame, display: true, animate: true)
+            } else {
+                savedMiniFrame = window.frame
+                window.level = .normal
+                window.collectionBehavior.remove(.canJoinAllSpaces)
+                window.standardWindowButton(.closeButton)?.isHidden = false
+                window.standardWindowButton(.miniaturizeButton)?.isHidden = false
+                window.standardWindowButton(.zoomButton)?.isHidden = false
+                window.minSize = NSSize(width: 760, height: 520)
+
+                if let normalFrame = savedNormalFrame {
+                    window.setFrame(normalFrame, display: true, animate: true)
+                }
+            }
+        }
+
         private func configureCinemaWindow(_ window: NSWindow) {
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
@@ -327,9 +378,10 @@ struct WindowFullscreenObserver: NSViewRepresentable {
 
 struct WindowPointerActivityMonitor: NSViewRepresentable {
     let onActivity: () -> Void
+    var onKeyDown: ((NSEvent) -> Bool)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onActivity: onActivity)
+        Coordinator(onActivity: onActivity, onKeyDown: onKeyDown)
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -342,6 +394,7 @@ struct WindowPointerActivityMonitor: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.onActivity = onActivity
+        context.coordinator.onKeyDown = onKeyDown
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -351,12 +404,14 @@ struct WindowPointerActivityMonitor: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var onActivity: () -> Void
+        var onKeyDown: ((NSEvent) -> Bool)?
         private weak var observedWindow: NSWindow?
         private nonisolated(unsafe) var monitor: Any?
         private var lastFireTime: TimeInterval = 0
 
-        init(onActivity: @escaping () -> Void) {
+        init(onActivity: @escaping () -> Void, onKeyDown: ((NSEvent) -> Bool)?) {
             self.onActivity = onActivity
+            self.onKeyDown = onKeyDown
         }
 
         func attach(to window: NSWindow?) {
@@ -365,8 +420,14 @@ struct WindowPointerActivityMonitor: NSViewRepresentable {
             observedWindow = window
             guard window != nil else { return }
 
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
                 guard let self, let targetWindow = self.observedWindow else { return event }
+                if event.type == .keyDown {
+                    if event.window === targetWindow, self.onKeyDown?(event) == true {
+                        return nil
+                    }
+                    return event
+                }
                 if event.window === targetWindow || event.window == nil {
                     let now = ProcessInfo.processInfo.systemUptime
                     if now - self.lastFireTime >= 0.12 {

@@ -567,3 +567,186 @@ func TestReconnectSnapshotAndSlowClientEviction(t *testing.T) {
 		t.Fatalf("expected stuck client evicted (before=%d after=%d)", before, hub.ClientCount())
 	}
 }
+
+func TestQueueAddRemoveLimitSnapshotAndDoubleAdvanceGuard(t *testing.T) {
+	hub := NewHubWithConfig(HubConfig{
+		RateLimitBurst:  200,
+		RateLimitPerSec: 200,
+	})
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	c2 := dialTestWS(t, ts.URL, "")
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	readUntilType(t, c1, "state")
+	readUntilType(t, c1, "users")
+
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "kate"}})
+	readUntilType(t, c2, "state")
+	readUntilType(t, c2, "users")
+	readUntilType(t, c1, "users")
+
+	// Load initial video
+	_ = c1.WriteJSON(IncomingMessage{
+		Type: "video_load",
+		URL:  "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+	})
+	initialLoad := readUntilType(t, c2, "video_load")
+	initialSeq := initialLoad.Seq
+
+	// Add 3 items to queue (youtube, vk, direct)
+	_ = c1.WriteJSON(IncomingMessage{
+		Type:  "queue_add",
+		URL:   "https://youtu.be/abcdefghijk",
+		Title: "first queued",
+	})
+	q1 := readUntilType(t, c2, "queue_state")
+	_ = readUntilType(t, c1, "queue_state")
+	if len(q1.Queue) != 1 || q1.Queue[0].VideoID != "abcdefghijk" || q1.Queue[0].Title != "first queued" {
+		t.Fatalf("unexpected queue after first add: %+v", q1.Queue)
+	}
+
+	_ = c1.WriteJSON(IncomingMessage{
+		Type:     "queue_add",
+		Provider: "vk",
+		URL:      "https://vkvideo.ru/video-12345_67890",
+		Title:    "second queued",
+	})
+	q2 := readUntilType(t, c2, "queue_state")
+	_ = readUntilType(t, c1, "queue_state")
+	if len(q2.Queue) != 2 || q2.Queue[1].Provider != "vk" {
+		t.Fatalf("unexpected queue after second add: %+v", q2.Queue)
+	}
+
+	_ = c1.WriteJSON(IncomingMessage{
+		Type:     "queue_add",
+		Provider: "direct",
+		URL:      "https://cdn.example.com/clip.mp4",
+		Title:    "third queued",
+	})
+	q3 := readUntilType(t, c2, "queue_state")
+	_ = readUntilType(t, c1, "queue_state")
+	if len(q3.Queue) != 3 {
+		t.Fatalf("expected 3 items in queue, got %d", len(q3.Queue))
+	}
+
+	// Remove middle item
+	_ = c2.WriteJSON(IncomingMessage{
+		Type:        "queue_remove",
+		QueueItemID: q3.Queue[1].ID,
+	})
+	qAfterRemove := readUntilType(t, c1, "queue_state")
+	_ = readUntilType(t, c2, "queue_state")
+	if len(qAfterRemove.Queue) != 2 || qAfterRemove.Queue[1].Provider != "direct" {
+		t.Fatalf("unexpected queue after remove: %+v", qAfterRemove.Queue)
+	}
+
+	// New client gets queue in RoomSnapshot
+	c3 := dialTestWS(t, ts.URL, "")
+	_ = c3.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u3", Name: "guest"}})
+	snap := readUntilType(t, c3, "state")
+	if snap.Room == nil || len(snap.Room.Queue) != 2 {
+		t.Fatalf("expected 2 queued items in snapshot, got %+v", snap.Room)
+	}
+
+	// Simulate simultaneous ended -> queue_play_next from BOTH c1 and c2 with the same videoId + seq
+	_ = c1.WriteJSON(IncomingMessage{
+		Type:    "queue_play_next",
+		VideoID: "dQw4w9WgXcQ",
+		Seq:     initialSeq,
+	})
+	_ = c2.WriteJSON(IncomingMessage{
+		Type:    "queue_play_next",
+		VideoID: "dQw4w9WgXcQ",
+		Seq:     initialSeq,
+	})
+
+	nextLoad := readUntilType(t, c1, "video_load")
+	nextQueue := readUntilType(t, c1, "queue_state")
+	if nextLoad.VideoID != "abcdefghijk" || nextLoad.Action != "play" {
+		t.Fatalf("expected first queued video to load & play, got %+v", nextLoad)
+	}
+	if len(nextQueue.Queue) != 1 || nextQueue.Queue[0].Provider != "direct" {
+		t.Fatalf("expected second client's duplicate queue_play_next to be ignored (1 item left), got %+v", nextQueue.Queue)
+	}
+
+	// Verify no second video_load arrives on c1 (double-advance blocked)
+	_ = c1.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	var stray OutgoingMessage
+	if err := c1.ReadJSON(&stray); err == nil && stray.Type == "video_load" {
+		t.Fatalf("unexpected second video_load from duplicate queue_play_next: %+v", stray)
+	}
+	_ = c1.SetReadDeadline(time.Time{})
+
+	// Verify queue limit (maxQueueItems = 50)
+	for i := 0; i < maxQueueItems+10; i++ {
+		_ = c1.WriteJSON(IncomingMessage{
+			Type:     "queue_add",
+			Provider: "direct",
+			URL:      "https://cdn.example.com/item.mp4",
+		})
+	}
+	// Drain briefly and verify via fresh snapshot that queue length never exceeds maxQueueItems
+	time.Sleep(150 * time.Millisecond)
+	c4 := dialTestWS(t, ts.URL, "")
+	_ = c4.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u4", Name: "check"}})
+	snapLimit := readUntilType(t, c4, "state")
+	if snapLimit.Room == nil || len(snapLimit.Room.Queue) != maxQueueItems {
+		t.Fatalf("expected queue capped at %d, got %d", maxQueueItems, len(snapLimit.Room.Queue))
+	}
+}
+
+func TestVideoReactionEphemeralAndRateLimited(t *testing.T) {
+	hub := NewHubWithConfig(HubConfig{
+		RateLimitBurst:     100,
+		RateLimitPerSec:    100,
+		ReactionRateBurst:  3,
+		ReactionRatePerSec: 0.5,
+	})
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	c2 := dialTestWS(t, ts.URL, "")
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	readUntilType(t, c1, "state")
+	readUntilType(t, c1, "users")
+
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "kate"}})
+	readUntilType(t, c2, "state")
+	readUntilType(t, c2, "users")
+	readUntilType(t, c1, "users")
+
+	// Send 8 reactions in a tight burst; burst=3 should allow only 3 through
+	for i := 0; i < 8; i++ {
+		_ = c1.WriteJSON(IncomingMessage{Type: "video_reaction", Emoji: "🔥"})
+	}
+
+	received := 0
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for {
+		_ = c2.SetReadDeadline(deadline)
+		var out OutgoingMessage
+		if err := c2.ReadJSON(&out); err != nil {
+			break
+		}
+		if out.Type == "video_reaction" {
+			if out.Emoji != "🔥" || out.SenderID != "u1" {
+				t.Fatalf("unexpected video_reaction payload: %+v", out)
+			}
+			received++
+		}
+	}
+	if received != 3 {
+		t.Fatalf("expected exactly 3 rate-limited reactions, got %d", received)
+	}
+
+	// Verify reactions are ephemeral and never written to chat history
+	c3 := dialTestWS(t, ts.URL, "")
+	_ = c3.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u3", Name: "check"}})
+	snap := readUntilType(t, c3, "state")
+	if snap.Room == nil || len(snap.Room.Messages) != 0 {
+		t.Fatalf("expected 0 chat messages after video reactions, got %+v", snap.Room.Messages)
+	}
+}

@@ -105,14 +105,24 @@ final class RoomStore {
     }
 
     var watchHistory: [WatchHistoryItem] = []
+    var queue: [QueueItem] = []
+    var videoReactions: [FloatingVideoReaction] = []
+    var isMiniMode: Bool = false
+    var isPlayerMuted: Bool = false
 
     static let maxReactionsPerUser = 3
+    static let maxQueueItems = 50
+    static let quickVideoReactions: [String] = ["❤️", "😂", "🔥", "😮", "👏", "💀"]
     private static let maxWatchHistoryItems = 50
     private static let incomingSoundCooldown: TimeInterval = 1.5
 
     @ObservationIgnored private var lastIncomingSoundAt: Date = .distantPast
     @ObservationIgnored private var activeNotificationSound: NSSound?
     @ObservationIgnored private var lastHistorySaveAt: Date = .distantPast
+    @ObservationIgnored private var lastAutoNextKey: String = ""
+    @ObservationIgnored private var lastVideoReactionSentAt: Date = .distantPast
+    @ObservationIgnored private var chatExpandedBeforeMiniMode: Bool = true
+    @ObservationIgnored private var reactionRemovalTasks: [UUID: Task<Void, Never>] = [:]
 
     var isChatExpanded: Bool = true {
         didSet {
@@ -125,6 +135,9 @@ final class RoomStore {
         didSet {
             if isWindowFullscreen {
                 showFullscreenChatOverlay = false
+                if isMiniMode {
+                    isMiniMode = false
+                }
             } else {
                 showFullscreenChatOverlay = false
             }
@@ -290,6 +303,9 @@ final class RoomStore {
         }
         playerBridge.onProgress = { [weak self] time, duration, ended, title in
             self?.updateCurrentMediaProgress(time: time, duration: duration, ended: ended, title: title)
+        }
+        playerBridge.onMuteChanged = { [weak self] muted in
+            self?.handleMuteStateChanged(muted)
         }
         playerBridge.onSyncStatus = { [weak self] status, drift in
             self?.syncStatus = status
@@ -692,6 +708,7 @@ final class RoomStore {
             let previousMedia = currentMedia
             self.users = room.users
             self.messages = room.messages
+            self.queue = room.queue ?? []
             lastAppliedSeq = room.seq
             lastAppliedUpdatedAt = room.updatedAt
             updateClockOffset(serverTimeMs: room.serverTime ?? room.updatedAt)
@@ -744,15 +761,17 @@ final class RoomStore {
             let media = MediaSource(provider: provider, videoId: videoId, embedUrl: embedUrl, sourceUrl: sourceUrl)
             if !media.isEmpty {
                 let startAt = max(0, msg.startTime ?? msg.time ?? 0)
+                let shouldPlay = msg.action == "play"
                 let isSameDisplayedMedia = currentMedia?.historyKey == media.historyKey
                     && playerBridge.isDisplaying(media)
+                lastAutoNextKey = ""
                 applyMediaState(media)
-                setRoomAnchor(time: startAt, playing: false)
+                setRoomAnchor(time: startAt, playing: shouldPlay)
                 if isSameDisplayedMedia {
-                    playerBridge.syncDrift(expectedTime: startAt, shouldPlay: false, forceStateSync: true)
+                    playerBridge.syncDrift(expectedTime: startAt, shouldPlay: shouldPlay, forceStateSync: true)
                 } else {
                     syncStatus = .idle
-                    playerBridge.loadMedia(media, startSeconds: startAt, shouldPlay: false)
+                    playerBridge.loadMedia(media, startSeconds: startAt, shouldPlay: shouldPlay)
                 }
                 recordSyncEvent(senderId: msg.senderId, kind: .videoLoad, mediaTime: startAt, isLocal: false)
             }
@@ -822,6 +841,14 @@ final class RoomStore {
             if let messageId = msg.messageId, let reactions = msg.reactions,
                let idx = self.messages.firstIndex(where: { $0.id == messageId }) {
                 self.messages[idx].reactions = reactions
+            }
+
+        case "queue_state":
+            self.queue = msg.queue ?? []
+
+        case "video_reaction":
+            if let emoji = msg.emoji, !emoji.isEmpty {
+                spawnVideoReaction(emoji: emoji, senderId: msg.senderId)
             }
 
         default:
@@ -989,6 +1016,146 @@ final class RoomStore {
         loadAndBroadcastMedia(parsed)
     }
 
+    func addURLToQueue() {
+        let raw = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = MediaURLParser.parse(raw) else {
+            urlError = "нужна ссылка youtube, vk видео или .mp4/.m3u8"
+            return
+        }
+        urlError = nil
+        if queue.count >= Self.maxQueueItems {
+            urlError = "очередь заполнена (макс. \(Self.maxQueueItems))"
+            return
+        }
+        addMediaToQueue(parsed)
+        urlInput = ""
+    }
+
+    func addMediaToQueue(_ media: MediaSource, title: String? = nil) {
+        guard queue.count < Self.maxQueueItems else { return }
+        let label = title ?? media.fallbackTitle
+        send(OutgoingWSMessage(
+            type: "queue_add",
+            provider: media.provider.rawValue,
+            videoId: media.videoId,
+            embedUrl: media.embedUrl.isEmpty ? nil : media.embedUrl,
+            sourceUrl: media.sourceUrl.isEmpty ? nil : media.sourceUrl,
+            title: label
+        ))
+        pushToast(
+            title: "в очереди",
+            detail: label,
+            icon: "text.badge.plus",
+            tone: .accent,
+            duration: 2.0
+        )
+    }
+
+    func removeQueueItem(id: String) {
+        send(OutgoingWSMessage(type: "queue_remove", queueItemId: id))
+    }
+
+    func playNextInQueue(autoTriggered: Bool = false, itemId: String? = nil) {
+        guard !queue.isEmpty else { return }
+        if autoTriggered {
+            let key = "\(currentMedia?.historyKey ?? "")|\(lastAppliedSeq)"
+            guard key != lastAutoNextKey else { return }
+            lastAutoNextKey = key
+            send(OutgoingWSMessage(
+                type: "queue_play_next",
+                videoId: currentVideoID.isEmpty ? nil : currentVideoID,
+                seq: lastAppliedSeq > 0 ? lastAppliedSeq : nil
+            ))
+        } else {
+            send(OutgoingWSMessage(
+                type: "queue_play_next",
+                queueItemId: itemId
+            ))
+        }
+    }
+
+    func sendVideoReaction(_ emoji: String) {
+        let trimmed = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastVideoReactionSentAt) >= 0.22 else { return }
+        lastVideoReactionSentAt = now
+        spawnVideoReaction(emoji: trimmed, senderId: userId)
+        send(OutgoingWSMessage(type: "video_reaction", emoji: trimmed))
+    }
+
+    private func spawnVideoReaction(emoji: String, senderId: String?) {
+        let senderName: String
+        if senderId == userId {
+            senderName = nickname
+        } else if let senderId, let found = users.first(where: { $0.id == senderId }) {
+            senderName = found.name
+        } else {
+            senderName = ""
+        }
+        let item = FloatingVideoReaction(
+            id: UUID(),
+            emoji: emoji,
+            senderName: senderName,
+            xFraction: Double.random(in: 0.20...0.82),
+            driftX: Double.random(in: -26...26),
+            scale: Double.random(in: 0.94...1.18),
+            createdAt: Date()
+        )
+        videoReactions.append(item)
+        if videoReactions.count > 24 {
+            let overflow = videoReactions.removeFirst()
+            reactionRemovalTasks[overflow.id]?.cancel()
+            reactionRemovalTasks[overflow.id] = nil
+        }
+        reactionRemovalTasks[item.id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(2350))
+            guard let self, !Task.isCancelled else { return }
+            self.videoReactions.removeAll { $0.id == item.id }
+            self.reactionRemovalTasks[item.id] = nil
+        }
+    }
+
+    func toggleMiniMode() {
+        if isWindowFullscreen {
+            NSApp.keyWindow?.toggleFullScreen(nil)
+            return
+        }
+        if isMiniMode {
+            isMiniMode = false
+            isChatExpanded = chatExpandedBeforeMiniMode
+        } else {
+            chatExpandedBeforeMiniMode = isChatExpanded
+            isChatExpanded = false
+            isMiniMode = true
+        }
+    }
+
+    func togglePlayPauseFromHotkey() {
+        guard hasActiveMedia else { return }
+        playerBridge.togglePlayPause()
+    }
+
+    func seekByFromHotkey(delta: Double) {
+        guard hasActiveMedia else { return }
+        playerBridge.seekBy(delta: delta)
+    }
+
+    func toggleMuteFromHotkey() {
+        guard hasActiveMedia else { return }
+        playerBridge.toggleMute()
+    }
+
+    func handleMuteStateChanged(_ muted: Bool) {
+        isPlayerMuted = muted
+        pushToast(
+            title: muted ? "звук выключен" : "звук включён",
+            icon: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+            tone: .neutral,
+            duration: 1.5
+        )
+    }
+
     private func loadAndBroadcastMedia(_ media: MediaSource, startSeconds: Double = 0) {
         let cleanStart = startSeconds.isFinite ? max(0, startSeconds) : 0
         applyMediaState(media)
@@ -1085,6 +1252,9 @@ final class RoomStore {
         }
         if ended {
             setRoomAnchor(time: item.lastPosition, playing: false)
+            if !queue.isEmpty {
+                playNextInQueue(autoTriggered: true)
+            }
         }
         item.updatedAt = Date()
         watchHistory[idx] = item

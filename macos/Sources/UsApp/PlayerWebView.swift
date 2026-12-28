@@ -608,6 +608,65 @@ private let directSiteUserScriptSource = #"""
     }
   }
 
+  function isEditableElement(el) {
+    if (!el) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (el.isContentEditable) return true;
+    if (typeof el.closest === 'function' && el.closest('[contenteditable="true"], [role="textbox"]')) return true;
+    return false;
+  }
+
+  let lastInputFocused = false;
+  function notifyInputFocus() {
+    const focused = isEditableElement(document.activeElement);
+    if (focused !== lastInputFocused) {
+      lastInputFocused = focused;
+      post({ type: 'input_focus', focused });
+    }
+  }
+  document.addEventListener('focusin', notifyInputFocus, true);
+  document.addEventListener('focusout', () => setTimeout(notifyInputFocus, 0), true);
+
+  function handleTogglePlay() {
+    scan();
+    const video = currentVideo;
+    if (video) {
+      if (video.paused) {
+        safePlay(video);
+      } else {
+        safePause(video);
+      }
+      return;
+    }
+    relayToChildFrames({ __usDirectRelay: true, cmd: 'togglePlay' });
+  }
+
+  function handleSeekBy(delta) {
+    scan();
+    const video = currentVideo;
+    if (video) {
+      const cur = Number(video.currentTime) || 0;
+      const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+      const next = Math.max(0, Math.min(dur, cur + (Number(delta) || 0)));
+      try { video.currentTime = next; } catch (_) {}
+      post({ type: 'playback', action: 'seek', time: next });
+      return;
+    }
+    relayToChildFrames({ __usDirectRelay: true, cmd: 'seekBy', delta: Number(delta) || 0 });
+  }
+
+  function handleToggleMute() {
+    scan();
+    const video = currentVideo;
+    if (video) {
+      try { video.muted = !video.muted; } catch (_) {}
+      post({ type: 'mute_state', muted: !!video.muted });
+      return;
+    }
+    relayToChildFrames({ __usDirectRelay: true, cmd: 'toggleMute' });
+  }
+
   window.addEventListener('message', (ev) => {
     const data = ev && ev.data;
     if (!data || data.__usDirectRelay !== true) return;
@@ -617,13 +676,22 @@ private let directSiteUserScriptSource = #"""
       handleSetInitialState(data.startSeconds, data.shouldPlay);
     } else if (data.cmd === 'syncDrift') {
       handleSyncDrift(data.expectedTime, data.shouldPlay, data.forceStateSync);
+    } else if (data.cmd === 'togglePlay') {
+      handleTogglePlay();
+    } else if (data.cmd === 'seekBy') {
+      handleSeekBy(data.delta);
+    } else if (data.cmd === 'toggleMute') {
+      handleToggleMute();
     }
   });
 
   window.__usDirectAPI = {
     setInitialState: handleSetInitialState,
     applyPlayback: handleApplyPlayback,
-    syncDrift: handleSyncDrift
+    syncDrift: handleSyncDrift,
+    togglePlay: handleTogglePlay,
+    seekBy: handleSeekBy,
+    toggleMute: handleToggleMute
   };
 
   function startObserving() {
@@ -658,6 +726,8 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     var onVideoHookedChange: ((Bool) -> Void)?
     var onProgress: ((Double, Double, Bool, String?) -> Void)?
     var onSyncStatus: ((SyncStatus, Double) -> Void)?
+    var onMuteChanged: ((Bool) -> Void)?
+    private(set) var isWebInputFocused: Bool = false
 
     private var mode: Mode = .serverPlayer
     private var apiReady = false
@@ -696,6 +766,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         currentLoadedMediaKey = nil
         apiReady = false
         directReady = false
+        isWebInputFocused = false
         onVideoHookedChange?(false)
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -799,6 +870,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         pendingPlayback = nil
         currentDirectURL = nil
         currentLoadedMediaKey = nil
+        isWebInputFocused = false
         onVideoHookedChange?(false)
         guard let webView else { return }
 
@@ -815,6 +887,62 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         guard apiReady else { return }
         let js = "window.usPlayerAPI && window.usPlayerAPI.clearVideo();"
         webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func togglePlayPause() {
+        guard let webView else { return }
+        switch mode {
+        case .directSite:
+            webView.evaluateJavaScript("window.__usDirectAPI && window.__usDirectAPI.togglePlay();", completionHandler: nil)
+        case .serverPlayer:
+            let js = """
+            (function(){
+              var v = document.querySelector('video');
+              if (!v) return;
+              if (v.paused) { var p = v.play(); if (p && p.catch) p.catch(function(){}); }
+              else { v.pause(); }
+            })();
+            """
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    func seekBy(delta: Double) {
+        guard let webView, delta.isFinite else { return }
+        switch mode {
+        case .directSite:
+            webView.evaluateJavaScript("window.__usDirectAPI && window.__usDirectAPI.seekBy(\(delta));", completionHandler: nil)
+        case .serverPlayer:
+            let js = """
+            (function(){
+              var v = document.querySelector('video');
+              if (!v) return;
+              var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
+              v.currentTime = Math.max(0, Math.min(dur, (v.currentTime || 0) + (\(delta))));
+            })();
+            """
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    func toggleMute() {
+        guard let webView else { return }
+        switch mode {
+        case .directSite:
+            webView.evaluateJavaScript("window.__usDirectAPI && window.__usDirectAPI.toggleMute();", completionHandler: nil)
+        case .serverPlayer:
+            let js = """
+            (function(){
+              var v = document.querySelector('video');
+              if (!v) return;
+              v.muted = !v.muted;
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.usPlayer) {
+                window.webkit.messageHandlers.usPlayer.postMessage({ type: 'mute_state', muted: !!v.muted });
+              }
+            })();
+            """
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -925,6 +1053,12 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                 status = .synced(drift: drift)
             }
             self.onSyncStatus?(status, drift)
+        case "input_focus":
+            let focused = dict["focused"] as? Bool ?? false
+            self.isWebInputFocused = focused
+        case "mute_state":
+            let muted = dict["muted"] as? Bool ?? false
+            self.onMuteChanged?(muted)
         default:
             break
         }

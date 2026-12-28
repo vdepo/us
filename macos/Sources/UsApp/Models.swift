@@ -83,6 +83,41 @@ struct WatchHistoryItem: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+struct QueueItem: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var provider: String
+    var videoId: String
+    var embedUrl: String?
+    var sourceUrl: String?
+    var title: String?
+    var addedBy: UserProfile
+    var addedAt: Int64
+
+    var mediaSource: MediaSource {
+        let p = MediaProvider(rawOrDefault: provider)
+        let embed = embedUrl ?? ""
+        let src = sourceUrl ?? (p == .youtube && !videoId.isEmpty ? "https://youtu.be/\(videoId)" : embed)
+        return MediaSource(provider: p, videoId: videoId, embedUrl: embed, sourceUrl: src)
+    }
+
+    var displayTitle: String {
+        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        return mediaSource.fallbackTitle
+    }
+}
+
+struct FloatingVideoReaction: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let emoji: String
+    let senderName: String
+    let xFraction: Double
+    let driftX: Double
+    let scale: Double
+    let createdAt: Date
+}
+
 struct RoomSnapshot: Codable, Sendable {
     var provider: String?
     var videoId: String
@@ -95,6 +130,7 @@ struct RoomSnapshot: Codable, Sendable {
     var seq: UInt64
     var users: [UserProfile]
     var messages: [ChatMessage]
+    var queue: [QueueItem]?
 }
 
 struct OutgoingWSMessage: Encodable, Sendable {
@@ -105,6 +141,8 @@ struct OutgoingWSMessage: Encodable, Sendable {
     var embedUrl: String?
     var sourceUrl: String?
     var url: String?
+    var title: String?
+    var queueItemId: String?
     var action: String?
     var time: Double?
     var startTime: Double?
@@ -134,6 +172,8 @@ struct IncomingWSMessage: Decodable, Sendable {
     var message: ChatMessage?
     var messageId: String?
     var reactions: [String: [String]]?
+    var queue: [QueueItem]?
+    var emoji: String?
 }
 
 enum SyncStatus: Equatable, Sendable {

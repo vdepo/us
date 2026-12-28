@@ -20,7 +20,10 @@ struct UsApp: App {
     var body: some Scene {
         WindowGroup("us") {
             ContentView(store: store)
-                .frame(minWidth: 760, minHeight: 520)
+                .frame(
+                    minWidth: store.isMiniMode ? 320 : 760,
+                    minHeight: store.isMiniMode ? 180 : 520
+                )
                 .preferredColorScheme(store.themeMode.colorScheme)
                 .tint(AppPalette.accent)
         }

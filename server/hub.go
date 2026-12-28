@@ -17,17 +17,21 @@ import (
 )
 
 const (
-	maxChatHistory      = 100
-	maxMessageRunes     = 1000
-	maxReactionsPerUser = 3
-	maxAvatarBytes      = 256 * 1024
-	maxReadBytes        = 512 * 1024
-	writeWait           = 10 * time.Second
-	pongWait            = 60 * time.Second
-	pingPeriod          = 25 * time.Second
-	defaultMaxClients   = 32
-	defaultWSRateBurst  = 25.0
-	defaultWSRatePerSec = 12.0
+	maxChatHistory            = 100
+	maxQueueItems             = 50
+	maxQueueTitleRunes        = 140
+	maxMessageRunes           = 1000
+	maxReactionsPerUser       = 3
+	maxAvatarBytes            = 256 * 1024
+	maxReadBytes              = 512 * 1024
+	writeWait                 = 10 * time.Second
+	pongWait                  = 60 * time.Second
+	pingPeriod                = 25 * time.Second
+	defaultMaxClients         = 32
+	defaultWSRateBurst        = 25.0
+	defaultWSRatePerSec       = 12.0
+	defaultReactionRateBurst  = 4.0
+	defaultReactionRatePerSec = 2.0
 )
 
 var ytIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
@@ -46,6 +50,17 @@ type ChatMessage struct {
 	Reactions map[string][]string `json:"reactions"`
 }
 
+type QueueItem struct {
+	ID        string      `json:"id"`
+	Provider  string      `json:"provider"`
+	VideoID   string      `json:"videoId"`
+	EmbedURL  string      `json:"embedUrl,omitempty"`
+	SourceURL string      `json:"sourceUrl,omitempty"`
+	Title     string      `json:"title,omitempty"`
+	AddedBy   UserProfile `json:"addedBy"`
+	AddedAt   int64       `json:"addedAt"`
+}
+
 type RoomSnapshot struct {
 	Provider   string        `json:"provider,omitempty"`
 	VideoID    string        `json:"videoId"`
@@ -58,25 +73,28 @@ type RoomSnapshot struct {
 	Seq        uint64        `json:"seq"`
 	Users      []UserProfile `json:"users"`
 	Messages   []ChatMessage `json:"messages"`
+	Queue      []QueueItem   `json:"queue,omitempty"`
 }
 
 type IncomingMessage struct {
-	Type       string       `json:"type"`
-	User       *UserProfile `json:"user,omitempty"`
-	Provider   string       `json:"provider,omitempty"`
-	VideoID    string       `json:"videoId,omitempty"`
-	EmbedURL   string       `json:"embedUrl,omitempty"`
-	SourceURL  string       `json:"sourceUrl,omitempty"`
-	URL        string       `json:"url,omitempty"`
-	Action     string       `json:"action,omitempty"`
-	Time       float64      `json:"time,omitempty"`
-	StartTime  float64      `json:"startTime,omitempty"`
-	Seq        uint64       `json:"seq,omitempty"`
-	UpdatedAt  int64        `json:"updatedAt,omitempty"`
-	ClientTime int64        `json:"clientTime,omitempty"`
-	Text       string       `json:"text,omitempty"`
-	MessageID  string       `json:"messageId,omitempty"`
-	Emoji      string       `json:"emoji,omitempty"`
+	Type        string       `json:"type"`
+	User        *UserProfile `json:"user,omitempty"`
+	Provider    string       `json:"provider,omitempty"`
+	VideoID     string       `json:"videoId,omitempty"`
+	EmbedURL    string       `json:"embedUrl,omitempty"`
+	SourceURL   string       `json:"sourceUrl,omitempty"`
+	URL         string       `json:"url,omitempty"`
+	Title       string       `json:"title,omitempty"`
+	QueueItemID string       `json:"queueItemId,omitempty"`
+	Action      string       `json:"action,omitempty"`
+	Time        float64      `json:"time,omitempty"`
+	StartTime   float64      `json:"startTime,omitempty"`
+	Seq         uint64       `json:"seq,omitempty"`
+	UpdatedAt   int64        `json:"updatedAt,omitempty"`
+	ClientTime  int64        `json:"clientTime,omitempty"`
+	Text        string       `json:"text,omitempty"`
+	MessageID   string       `json:"messageId,omitempty"`
+	Emoji       string       `json:"emoji,omitempty"`
 }
 
 type OutgoingMessage struct {
@@ -98,6 +116,8 @@ type OutgoingMessage struct {
 	Message    *ChatMessage        `json:"message,omitempty"`
 	MessageID  string              `json:"messageId,omitempty"`
 	Reactions  map[string][]string `json:"reactions,omitempty"`
+	Queue      []QueueItem         `json:"queue,omitempty"`
+	Emoji      string              `json:"emoji,omitempty"`
 }
 
 type tokenBucket struct {
@@ -139,17 +159,20 @@ func (tb *tokenBucket) allow(now time.Time) bool {
 }
 
 type Client struct {
-	hub     *Hub
-	conn    *websocket.Conn
-	send    chan []byte
-	user    UserProfile
-	limiter *tokenBucket
+	hub             *Hub
+	conn            *websocket.Conn
+	send            chan []byte
+	user            UserProfile
+	limiter         *tokenBucket
+	reactionLimiter *tokenBucket
 }
 
 type HubConfig struct {
-	MaxClients      int
-	RateLimitBurst  float64
-	RateLimitPerSec float64
+	MaxClients         int
+	RateLimitBurst     float64
+	RateLimitPerSec    float64
+	ReactionRateBurst  float64
+	ReactionRatePerSec float64
 }
 
 type Hub struct {
@@ -158,6 +181,8 @@ type Hub struct {
 	maxClients         int
 	rateBurst          float64
 	ratePerSec         float64
+	reactionBurst      float64
+	reactionPerSec     float64
 	provider           string
 	videoID            string
 	embedURL           string
@@ -170,6 +195,7 @@ type Hub struct {
 	lastMutator        *Client
 	lastMutatorBaseSeq uint64
 	messages           []ChatMessage
+	queue              []QueueItem
 }
 
 func NewHub() *Hub {
@@ -189,12 +215,23 @@ func NewHubWithConfig(cfg HubConfig) *Hub {
 	if rate <= 0 {
 		rate = defaultWSRatePerSec
 	}
+	reactionBurst := cfg.ReactionRateBurst
+	if reactionBurst <= 0 {
+		reactionBurst = defaultReactionRateBurst
+	}
+	reactionRate := cfg.ReactionRatePerSec
+	if reactionRate <= 0 {
+		reactionRate = defaultReactionRatePerSec
+	}
 	return &Hub{
-		clients:    make(map[*Client]struct{}),
-		maxClients: maxClients,
-		rateBurst:  burst,
-		ratePerSec: rate,
-		messages:   make([]ChatMessage, 0, 32),
+		clients:        make(map[*Client]struct{}),
+		maxClients:     maxClients,
+		rateBurst:      burst,
+		ratePerSec:     rate,
+		reactionBurst:  reactionBurst,
+		reactionPerSec: reactionRate,
+		messages:       make([]ChatMessage, 0, 32),
+		queue:          make([]QueueItem, 0, 16),
 	}
 }
 
@@ -218,6 +255,9 @@ func (h *Hub) Register(c *Client) bool {
 	}
 	if c.limiter == nil && h.rateBurst > 0 && h.ratePerSec > 0 {
 		c.limiter = newTokenBucket(h.rateBurst, h.ratePerSec)
+	}
+	if c.reactionLimiter == nil && h.reactionBurst > 0 && h.reactionPerSec > 0 {
+		c.reactionLimiter = newTokenBucket(h.reactionBurst, h.reactionPerSec)
 	}
 	h.clients[c] = struct{}{}
 	h.mu.Unlock()
@@ -302,6 +342,14 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 		h.handleChatSend(c, msg.Text)
 	case "chat_react":
 		h.handleChatReact(c, msg.MessageID, msg.Emoji)
+	case "queue_add":
+		h.handleQueueAdd(c, msg)
+	case "queue_remove":
+		h.handleQueueRemove(c, msg.QueueItemID)
+	case "queue_play_next":
+		h.handleQueuePlayNext(c, msg)
+	case "video_reaction":
+		h.handleVideoReaction(c, msg.Emoji)
 	}
 }
 
@@ -339,9 +387,8 @@ func (h *Hub) handleProfile(c *Client, u *UserProfile, sendSnapshot bool) {
 	h.broadcast(OutgoingMessage{Type: "users", Users: users}, nil)
 }
 
-func (h *Hub) handleVideoLoad(c *Client, msg IncomingMessage) {
-	provider := strings.ToLower(strings.TrimSpace(msg.Provider))
-	var videoID, embedURL, sourceURL string
+func parseMediaInput(msg IncomingMessage) (provider, videoID, embedURL, sourceURL string, ok bool) {
+	provider = strings.ToLower(strings.TrimSpace(msg.Provider))
 
 	switch provider {
 	case "vk":
@@ -354,17 +401,19 @@ func (h *Hub) handleVideoLoad(c *Client, msg IncomingMessage) {
 			if sourceURL == "" {
 				sourceURL = "https://vkvideo.ru/video" + videoID
 			}
-		} else if oid, id, hash, ok := parseVKURL(msg.URL); ok {
+			return provider, videoID, embedURL, sourceURL, true
+		} else if oid, id, hash, parsed := parseVKURL(msg.URL); parsed {
 			videoID = oid + "_" + id
 			embedURL = buildVKEmbedURL(oid, id, hash)
 			sourceURL = "https://vkvideo.ru/video" + videoID
-		} else if oid, id, hash, ok := parseVKURL(msg.SourceURL); ok {
+			return provider, videoID, embedURL, sourceURL, true
+		} else if oid, id, hash, parsed := parseVKURL(msg.SourceURL); parsed {
 			videoID = oid + "_" + id
 			embedURL = buildVKEmbedURL(oid, id, hash)
 			sourceURL = "https://vkvideo.ru/video" + videoID
-		} else {
-			return
+			return provider, videoID, embedURL, sourceURL, true
 		}
+		return "", "", "", "", false
 
 	case "direct":
 		raw := strings.TrimSpace(msg.EmbedURL)
@@ -375,11 +424,9 @@ func (h *Hub) handleVideoLoad(c *Client, msg IncomingMessage) {
 			raw = strings.TrimSpace(msg.SourceURL)
 		}
 		if !isDirectMediaURL(raw) {
-			return
+			return "", "", "", "", false
 		}
-		videoID = raw
-		embedURL = raw
-		sourceURL = raw
+		return provider, raw, raw, raw, true
 
 	default:
 		provider = "youtube"
@@ -391,11 +438,16 @@ func (h *Hub) handleVideoLoad(c *Client, msg IncomingMessage) {
 			id = extractYouTubeID(msg.SourceURL)
 		}
 		if id == "" {
-			return
+			return "", "", "", "", false
 		}
-		videoID = id
-		embedURL = ""
-		sourceURL = "https://youtu.be/" + id
+		return provider, id, "", "https://youtu.be/" + id, true
+	}
+}
+
+func (h *Hub) handleVideoLoad(c *Client, msg IncomingMessage) {
+	provider, videoID, embedURL, sourceURL, ok := parseMediaInput(msg)
+	if !ok {
+		return
 	}
 
 	startTime := sanitizeMediaTime(msg.StartTime)
@@ -598,6 +650,170 @@ func (h *Hub) handleChatReact(c *Client, messageID, emoji string) {
 	}
 }
 
+func (h *Hub) handleQueueAdd(c *Client, msg IncomingMessage) {
+	provider, videoID, embedURL, sourceURL, ok := parseMediaInput(msg)
+	if !ok {
+		return
+	}
+	title := truncateRunes(strings.TrimSpace(msg.Title), maxQueueTitleRunes)
+
+	h.mu.Lock()
+	if len(h.queue) >= maxQueueItems {
+		h.mu.Unlock()
+		return
+	}
+	item := QueueItem{
+		ID:        randomID(6),
+		Provider:  provider,
+		VideoID:   videoID,
+		EmbedURL:  embedURL,
+		SourceURL: sourceURL,
+		Title:     title,
+		AddedBy:   c.user,
+		AddedAt:   time.Now().UnixMilli(),
+	}
+	h.queue = append(h.queue, item)
+	cloned := append([]QueueItem(nil), h.queue...)
+	senderID := c.user.ID
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:     "queue_state",
+		SenderID: senderID,
+		Queue:    cloned,
+	}, nil)
+}
+
+func (h *Hub) handleQueueRemove(c *Client, itemID string) {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return
+	}
+
+	h.mu.Lock()
+	idx := -1
+	for i := range h.queue {
+		if h.queue[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		h.mu.Unlock()
+		return
+	}
+	h.queue = slices.Delete(h.queue, idx, idx+1)
+	cloned := make([]QueueItem, len(h.queue))
+	copy(cloned, h.queue)
+	senderID := c.user.ID
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:     "queue_state",
+		SenderID: senderID,
+		Queue:    cloned,
+	}, nil)
+}
+
+func (h *Hub) handleQueuePlayNext(c *Client, msg IncomingMessage) {
+	targetID := strings.TrimSpace(msg.QueueItemID)
+	expectedVideoID := strings.TrimSpace(msg.VideoID)
+
+	h.mu.Lock()
+	if len(h.queue) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	// Guard against duplicate auto-advance triggers from multiple clients on media ended.
+	if targetID == "" {
+		if expectedVideoID != "" && expectedVideoID != h.videoID {
+			h.mu.Unlock()
+			return
+		}
+		if msg.Seq > 0 && msg.Seq < h.mediaSeq {
+			h.mu.Unlock()
+			return
+		}
+	}
+
+	idx := 0
+	if targetID != "" {
+		idx = -1
+		for i := range h.queue {
+			if h.queue[i].ID == targetID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			h.mu.Unlock()
+			return
+		}
+	}
+
+	next := h.queue[idx]
+	h.queue = slices.Delete(h.queue, idx, idx+1)
+	cloned := make([]QueueItem, len(h.queue))
+	copy(cloned, h.queue)
+
+	now := h.nextTimestampLocked()
+	h.provider = next.Provider
+	h.videoID = next.VideoID
+	h.embedURL = next.EmbedURL
+	h.sourceURL = next.SourceURL
+	h.playing = true
+	h.timeSec = 0
+	h.updatedAt = now
+	h.lastMutator = c
+	h.lastMutatorBaseSeq = h.seq
+	h.seq++
+	h.mediaSeq = h.seq
+	seq := h.seq
+	senderID := c.user.ID
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:       "video_load",
+		SenderID:   senderID,
+		Provider:   next.Provider,
+		VideoID:    next.VideoID,
+		EmbedURL:   next.EmbedURL,
+		SourceURL:  next.SourceURL,
+		Action:     "play",
+		Time:       0,
+		StartTime:  0,
+		UpdatedAt:  now,
+		ServerTime: now,
+		Seq:        seq,
+	}, nil)
+
+	h.broadcast(OutgoingMessage{
+		Type:     "queue_state",
+		SenderID: senderID,
+		Queue:    cloned,
+	}, nil)
+}
+
+func (h *Hub) handleVideoReaction(c *Client, rawEmoji string) {
+	if c.reactionLimiter != nil && !c.reactionLimiter.allow(time.Now()) {
+		return
+	}
+	emoji := strings.TrimSpace(rawEmoji)
+	if emoji == "" || len(emoji) > 32 || len([]rune(emoji)) > 8 {
+		return
+	}
+	h.mu.RLock()
+	senderID := c.user.ID
+	h.mu.RUnlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:       "video_reaction",
+		SenderID:   senderID,
+		Emoji:      emoji,
+		ServerTime: time.Now().UnixMilli(),
+	}, c)
+}
+
 func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
 	now := time.Now().UnixMilli()
 	curTime := h.timeSec
@@ -614,6 +830,12 @@ func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
 		msgs[i] = m
 	}
 
+	var queueCopy []QueueItem
+	if len(h.queue) > 0 {
+		queueCopy = make([]QueueItem, len(h.queue))
+		copy(queueCopy, h.queue)
+	}
+
 	return RoomSnapshot{
 		Provider:   h.provider,
 		VideoID:    h.videoID,
@@ -626,6 +848,7 @@ func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
 		Seq:        h.seq,
 		Users:      users,
 		Messages:   msgs,
+		Queue:      queueCopy,
 	}
 }
 

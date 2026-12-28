@@ -5,11 +5,14 @@ struct ContentView: View {
     @Bindable var store: RoomStore
     @Environment(\.colorScheme) private var colorScheme
     @State private var showHistoryPopover: Bool = false
+    @State private var showQueuePopover: Bool = false
     @State private var isHUDVisible: Bool = true
     @State private var hudHideTask: Task<Void, Never>?
     @State private var isTopBarHovered: Bool = false
     @State private var isFullscreenHUDHovered: Bool = false
     @State private var isFullscreenExitHovered: Bool = false
+    @State private var isReactionBarHovered: Bool = false
+    @State private var isMiniControlsHovered: Bool = false
     @FocusState private var isURLFieldFocused: Bool
 
     private var palette: AppPalette {
@@ -21,7 +24,10 @@ struct ContentView: View {
             || isTopBarHovered
             || isFullscreenHUDHovered
             || isFullscreenExitHovered
+            || isReactionBarHovered
+            || isMiniControlsHovered
             || showHistoryPopover
+            || showQueuePopover
             || isURLFieldFocused
             || store.showSettings
     }
@@ -32,7 +38,7 @@ struct ContentView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if store.isChatVisible && store.fullscreenChatSide == .leading {
+            if !store.isMiniMode && store.isChatVisible && store.fullscreenChatSide == .leading {
                 SideChatPanelView(store: store, isFullscreen: store.isWindowFullscreen)
                     .transition(.move(edge: .leading))
 
@@ -51,8 +57,14 @@ struct ContentView: View {
                         .transition(.opacity)
                 }
 
+                // Floating ephemeral video reactions overlay (click-through)
+                if !store.videoReactions.isEmpty {
+                    VideoReactionOverlay(reactions: store.videoReactions)
+                        .allowsHitTesting(false)
+                }
+
                 // Floating auto-hiding top HUD in windowed mode
-                if !store.isWindowFullscreen {
+                if !store.isWindowFullscreen && !store.isMiniMode {
                     VStack(spacing: 0) {
                         topBar
                             .background(
@@ -91,7 +103,7 @@ struct ContentView: View {
                 }
 
                 // Floating auto-hiding corner controls in fullscreen mode
-                if store.isWindowFullscreen {
+                if store.isWindowFullscreen && !store.isMiniMode {
                     if !store.showFullscreenChatOverlay {
                         fullscreenCornerControls
                     } else {
@@ -99,17 +111,30 @@ struct ContentView: View {
                     }
                 }
 
+                // Compact hover overlay in floating always-on-top mini mode
+                if store.isMiniMode {
+                    miniModeOverlay
+                }
+
+                // Quick video reaction bar in bottom-trailing HUD (non-mini mode)
+                if store.hasActiveMedia && !store.isMiniMode {
+                    videoReactionBar
+                        .padding(.trailing, 18)
+                        .padding(.bottom, 20)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                }
+
                 // Non-intrusive cinema toast stack (sync events & quick confirmations)
                 if !store.toasts.isEmpty {
                     CinemaToastOverlay(toasts: store.toasts)
-                        .padding(.leading, 18)
-                        .padding(.bottom, 20)
+                        .padding(.leading, store.isMiniMode ? 10 : 18)
+                        .padding(.bottom, store.isMiniMode ? 10 : 20)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if store.isChatVisible && store.fullscreenChatSide == .trailing {
+            if !store.isMiniMode && store.isChatVisible && store.fullscreenChatSide == .trailing {
                 Rectangle()
                     .fill(palette.divider)
                     .frame(width: 1)
@@ -123,7 +148,7 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.22), value: store.hasActiveMedia)
         .background(palette.background)
         .background(
-            WindowFullscreenObserver { full in
+            WindowFullscreenObserver(isMiniMode: store.isMiniMode) { full in
                 if store.isWindowFullscreen != full {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         store.isWindowFullscreen = full
@@ -132,9 +157,14 @@ struct ContentView: View {
             }
         )
         .background(
-            WindowPointerActivityMonitor {
-                registerHUDActivity()
-            }
+            WindowPointerActivityMonitor(
+                onActivity: {
+                    registerHUDActivity()
+                },
+                onKeyDown: { event in
+                    handleKeyDown(event)
+                }
+            )
         )
         .foregroundStyle(palette.foreground)
         .sheet(isPresented: $store.showSettings) {
@@ -163,6 +193,9 @@ struct ContentView: View {
         .onChange(of: showHistoryPopover) { _, _ in
             scheduleHUDHideIfNeeded()
         }
+        .onChange(of: showQueuePopover) { _, _ in
+            scheduleHUDHideIfNeeded()
+        }
         .onChange(of: isURLFieldFocused) { _, focused in
             if focused {
                 registerHUDActivity()
@@ -175,6 +208,210 @@ struct ContentView: View {
         }
         .onChange(of: store.isWindowFullscreen) { _, _ in
             registerHUDActivity()
+        }
+    }
+
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+
+        // ⌘L -> focus URL field
+        if flags == .command && event.keyCode == 37 {
+            if store.isMiniMode {
+                store.toggleMiniMode()
+            }
+            registerHUDActivity()
+            isURLFieldFocused = true
+            return true
+        }
+
+        // ⌘K -> toggle chat (in non-mini mode)
+        if flags == .command && event.keyCode == 40 {
+            if !store.isMiniMode {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    store.toggleChatVisible()
+                }
+            }
+            return true
+        }
+
+        // Ignore plain hotkeys when modifiers are held, modals/popovers are open, or focus is in text input
+        guard flags.intersection([.command, .control, .option]).isEmpty else { return false }
+        guard !store.showSettings && !showHistoryPopover && !showQueuePopover else { return false }
+        guard !isURLFieldFocused else { return false }
+        if let responder = NSApp.keyWindow?.firstResponder,
+           (responder is NSText || responder is NSTextField) {
+            return false
+        }
+        guard !store.playerBridge.isWebInputFocused else { return false }
+
+        switch event.keyCode {
+        case 49: // Space -> play/pause
+            guard store.hasActiveMedia else { return false }
+            store.togglePlayPauseFromHotkey()
+            registerHUDActivity()
+            return true
+        case 123: // Left arrow -> -5s
+            guard store.hasActiveMedia else { return false }
+            store.seekByFromHotkey(delta: -5)
+            return true
+        case 124: // Right arrow -> +5s
+            guard store.hasActiveMedia else { return false }
+            store.seekByFromHotkey(delta: 5)
+            return true
+        case 46: // M -> mute
+            guard store.hasActiveMedia else { return false }
+            store.toggleMuteFromHotkey()
+            return true
+        case 3: // F -> fullscreen (or exit mini-mode)
+            if store.isMiniMode {
+                store.toggleMiniMode()
+            } else {
+                NSApp.keyWindow?.toggleFullScreen(nil)
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private var videoReactionBar: some View {
+        HStack(spacing: 4) {
+            ForEach(RoomStore.quickVideoReactions, id: \.self) { emoji in
+                Button {
+                    store.sendVideoReaction(emoji)
+                    registerHUDActivity()
+                } label: {
+                    Text(emoji)
+                        .font(.system(size: 16))
+                        .frame(width: 28, height: 28)
+                        .subtleHoverBackground(cornerRadius: 14)
+                }
+                .buttonStyle(.plain)
+                .help("реакция \(emoji)")
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .adaptiveGlassCapsule(prominent: true)
+        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+        .opacity(effectiveHUDVisible ? 1 : 0)
+        .offset(y: effectiveHUDVisible ? 0 : 8)
+        .allowsHitTesting(effectiveHUDVisible)
+        .animation(.easeInOut(duration: 0.24), value: effectiveHUDVisible)
+        .onHover { hovering in
+            isReactionBarHovered = hovering
+            if hovering {
+                registerHUDActivity()
+            } else {
+                scheduleHUDHideIfNeeded()
+            }
+        }
+    }
+
+    private var miniModeOverlay: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                WindowDragArea()
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 6, height: 6)
+                        .shadow(color: statusColor.opacity(0.6), radius: 2)
+
+                    if let indicator = store.syncIndicator {
+                        Text(indicator.text)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        store.togglePlayPauseFromHotkey()
+                        registerHUDActivity()
+                    } label: {
+                        Image(systemName: "playpause.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.black.opacity(0.55)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("пауза / воспроизвести (Space)")
+
+                    Button {
+                        store.toggleMiniMode()
+                    } label: {
+                        Image(systemName: "pip.exit")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.black.opacity(0.55)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("развернуть окно")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            }
+            .frame(height: 36)
+            .background(
+                LinearGradient(
+                    colors: [Color.black.opacity(0.72), Color.clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            )
+            .opacity(effectiveHUDVisible ? 1 : 0)
+            .allowsHitTesting(effectiveHUDVisible)
+            .animation(.easeInOut(duration: 0.22), value: effectiveHUDVisible)
+            .onHover { hovering in
+                isMiniControlsHovered = hovering
+                if hovering {
+                    registerHUDActivity()
+                } else {
+                    scheduleHUDHideIfNeeded()
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            if store.hasActiveMedia {
+                HStack(spacing: 3) {
+                    ForEach(RoomStore.quickVideoReactions.prefix(5), id: \.self) { emoji in
+                        Button {
+                            store.sendVideoReaction(emoji)
+                            registerHUDActivity()
+                        } label: {
+                            Text(emoji)
+                                .font(.system(size: 13))
+                                .frame(width: 22, height: 22)
+                                .subtleHoverBackground(cornerRadius: 11)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3)
+                .adaptiveGlassCapsule(prominent: true)
+                .padding(.trailing, 8)
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .opacity(effectiveHUDVisible ? 1 : 0)
+                .allowsHitTesting(effectiveHUDVisible)
+                .animation(.easeInOut(duration: 0.22), value: effectiveHUDVisible)
+                .onHover { hovering in
+                    isMiniControlsHovered = hovering
+                    if hovering {
+                        registerHUDActivity()
+                    } else {
+                        scheduleHUDHideIfNeeded()
+                    }
+                }
+            }
         }
     }
 
@@ -376,6 +613,50 @@ struct ContentView: View {
                     }
 
                     Button {
+                        showQueuePopover.toggle()
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "list.bullet")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(store.queue.isEmpty ? palette.secondary.opacity(0.55) : AppPalette.accent)
+                                .frame(width: 24, height: 24)
+                                .subtleHoverBackground(cornerRadius: 12)
+
+                            if !store.queue.isEmpty {
+                                Text("\(min(store.queue.count, 99))")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 3.5)
+                                    .padding(.vertical, 0.5)
+                                    .background(Capsule().fill(AppPalette.accent))
+                                    .offset(x: 4, y: -2)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("очередь видео (\(store.queue.count))")
+                    .popover(isPresented: $showQueuePopover, arrowEdge: .bottom) {
+                        QueuePopoverView(
+                            store: store,
+                            isPresented: $showQueuePopover,
+                            palette: palette
+                        )
+                    }
+
+                    Button {
+                        store.addURLToQueue()
+                    } label: {
+                        Image(systemName: "text.badge.plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(canSubmitURL ? AppPalette.accent : palette.secondary.opacity(0.45))
+                            .frame(width: 24, height: 24)
+                            .subtleHoverBackground(cornerRadius: 12)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmitURL || store.isResolvingURL)
+                    .help("добавить в очередь")
+
+                    Button {
                         store.submitVideoURL()
                     } label: {
                         Group {
@@ -483,6 +764,19 @@ struct ContentView: View {
                 .adaptiveGlassCapsule()
                 .keyboardShortcut("k", modifiers: .command)
                 .help(store.isChatExpanded ? "скрыть чат (⌘K)" : "открыть чат (⌘K)")
+
+                // Floating mini-window button (always-on-top)
+                Button {
+                    store.toggleMiniMode()
+                } label: {
+                    Image(systemName: "pip.enter")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.foreground.opacity(0.85))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .adaptiveGlassCapsule()
+                .help("компактное мини-окно поверх всех окон")
 
                 // Fullscreen window button
                 Button {
@@ -1093,5 +1387,207 @@ private struct WatchHistoryPopoverView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+private struct QueuePopoverView: View {
+    @Bindable var store: RoomStore
+    @Binding var isPresented: Bool
+    let palette: AppPalette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AppPalette.accent)
+                    Text("очередь")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.foreground)
+                    Text("\(store.queue.count)/\(RoomStore.maxQueueItems)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                }
+
+                Spacer()
+
+                if !store.queue.isEmpty {
+                    Button {
+                        store.playNextInQueue(autoTriggered: false)
+                        isPresented = false
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "forward.end.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("следующее")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(AppPalette.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(palette.accentSoft))
+                    }
+                    .buttonStyle(.plain)
+                    .help("включить следующее видео из очереди")
+                }
+            }
+
+            if store.queue.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "text.badge.plus")
+                        .font(.system(size: 22))
+                        .foregroundStyle(palette.secondary.opacity(0.55))
+                    Text("очередь пуста")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                    Text("вставь ссылку сверху и нажми «в очередь»")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.secondary.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(Array(store.queue.enumerated()), id: \.element.id) { index, item in
+                            queueRow(item, index: index)
+                        }
+                    }
+                }
+                .frame(maxHeight: 340)
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
+        .background(palette.background)
+    }
+
+    private func queueRow(_ item: QueueItem, index: Int) -> some View {
+        let provider = MediaProvider(rawOrDefault: item.provider)
+        return HStack(spacing: 10) {
+            Button {
+                store.playNextInQueue(autoTriggered: false, itemId: item.id)
+                isPresented = false
+            } label: {
+                HStack(spacing: 9) {
+                    Text("\(index + 1)")
+                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(index == 0 ? AppPalette.accent : palette.secondary)
+                        .frame(width: 18)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.displayTitle)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(palette.foreground)
+                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            Text(providerLabel(provider))
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(AppPalette.accent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(palette.accentSoft))
+
+                            Text(item.addedBy.name)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("включить сейчас")
+
+            Button {
+                store.removeQueueItem(id: item.id)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.secondary.opacity(0.8))
+                    .frame(width: 22, height: 22)
+                    .subtleHoverBackground(cornerRadius: 6)
+            }
+            .buttonStyle(.plain)
+            .help("убрать из очереди")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(index == 0 ? AppPalette.accent.opacity(0.08) : palette.surfaceMuted.opacity(0.55))
+        )
+    }
+
+    private func providerLabel(_ provider: MediaProvider) -> String {
+        switch provider {
+        case .youtube: return "YT"
+        case .vk: return "VK"
+        case .direct: return "VIDEO"
+        }
+    }
+}
+
+private struct VideoReactionOverlay: View {
+    let reactions: [FloatingVideoReaction]
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                ForEach(reactions) { item in
+                    FloatingReactionParticleView(
+                        item: item,
+                        containerSize: geo.size
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .clipped()
+    }
+}
+
+private struct FloatingReactionParticleView: View {
+    let item: FloatingVideoReaction
+    let containerSize: CGSize
+    @State private var launched = false
+
+    var body: some View {
+        let baseX = containerSize.width * item.xFraction
+        let startY = max(48, containerSize.height - 46)
+        let travelY = min(260, max(120, containerSize.height * 0.42))
+
+        VStack(spacing: 2) {
+            Text(item.emoji)
+                .font(.system(size: 32))
+                .shadow(color: Color.black.opacity(0.45), radius: 6, y: 2)
+
+            if !item.senderName.isEmpty {
+                Text(item.senderName)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.black.opacity(0.48)))
+                    .lineLimit(1)
+            }
+        }
+        .scaleEffect(launched ? item.scale : 0.45)
+        .opacity(launched ? 0.0 : 0.96)
+        .position(
+            x: baseX + (launched ? item.driftX : 0),
+            y: startY - (launched ? travelY : 0)
+        )
+        .onAppear {
+            withAnimation(.easeOut(duration: 2.25)) {
+                launched = true
+            }
+        }
     }
 }
