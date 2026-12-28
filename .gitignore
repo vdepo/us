@@ -6,6 +6,7 @@ DerivedData/
 *.xcodeproj/
 *.xcworkspace/
 macos/dist/
+macos/dist-preview/
 *.app/
 
 # Go

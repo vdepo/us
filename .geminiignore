@@ -1,5 +1,6 @@
 # История и тяжёлые файлы
 PROJECT_HISTORY.md
+docs/screenshots/*.png
 *.pdf
 *.icns
 *.zip
@@ -11,6 +12,7 @@ PROJECT_HISTORY.md
 .swiftpm/
 DerivedData/
 macos/dist/
+macos/dist-preview/
 server/bin/
 *.app/
 *.svg

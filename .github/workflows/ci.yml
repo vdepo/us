@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  server:
+    name: Server (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Test server (with race detector)
+        if: runner.os != 'Windows'
+        working-directory: server
+        run: go test -race ./...
+
+      - name: Test server (Windows)
+        if: runner.os == 'Windows'
+        working-directory: server
+        run: go test ./...
+
+      - name: Build server binary
+        working-directory: server
+        run: go build -trimpath -ldflags="-s -w" -o us-server${{ runner.os == 'Windows' && '.exe' || '' }} .
+
+  macos-client:
+    name: macOS Client (SwiftPM)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build macOS client
+        working-directory: macos
+        run: swift build --arch arm64

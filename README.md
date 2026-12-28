@@ -19,10 +19,12 @@ Lightweight self-hosted watch-together app for two — native macOS client (`Swi
 ### Возможности
 
 - **Провайдеры:** YouTube, VK Видео и прямые `.mp4` / `.m3u8` потоки.
-- **Синхронизация:** общее воспроизведение (`play` / `pause` / `seek`) с защитой от эхо-петли.
+- **Синхронизация:** общее воспроизведение (`play` / `pause` / `seek`) с защитой от эхо-петли, автоматическим реконнектом и коррекцией дрейфа.
+- **Общая очередь:** добавление, удаление и переход к следующему видео из общего плейлиста (до 50 элементов).
 - **Авторизация в сервисах:** встроенное окно входа с общими куками — работают ролики 18+ и видео с запретом встраивания.
-- **Чат и реакции:** боковая панель чата (выдвигается в фуллскрине по `⌘K`), до 3 реакций на сообщение, системные уведомления macOS.
-- **Приватность:** self-hosted, опциональный `ROOM_SECRET`, хорошо работает поверх Tailscale или локальной сети.
+- **Чат и реакции:** боковая панель чата (выдвигается в фуллскрине по `⌘K`), до 3 реакций на сообщение, быстрые реакции поверх видео и системные уведомления macOS.
+- **Окно и управление:** плавающее мини-окно (PiP поверх окон), настраиваемые горячие клавиши и редактор расположения оверлеев.
+- **Приватность:** self-hosted, опциональный `ROOM_SECRET` и `ALLOWED_ORIGINS`, хорошо работает поверх Tailscale или локальной сети.
 
 ### Требования
 
@@ -50,9 +52,10 @@ PORT=8765 ROOM_SECRET=your-secret ./bin/us-server
 
 ### Планы (Roadmap)
 
-- [ ] **Кроссплатформенность:** единая спецификация протокола + клиент под Windows и Linux (тонкая WebView-оболочка над тем же сервером).
-- [ ] **CI и авто-релизы:** GitHub Actions (`ubuntu-latest`, `macos-latest`, `windows-latest`) для автотестов и сборки артефактов.
-- [ ] **Скриншоты и демо-гиф** в README.
+- [x] **Спецификация протокола:** единый HTTP/WS контракт ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)).
+- [x] **CI и авто-релизы:** GitHub Actions (`ubuntu-latest`, `macos-latest`, `windows-latest`) для тестов и сборки артефактов.
+- [ ] **Клиент под Windows и Linux:** тонкая WebView-оболочка поверх [`docs/PROTOCOL.md`](docs/PROTOCOL.md) без переписывания серверной логики.
+- [ ] **Демо-гиф и доп. скриншоты** (мини-окно, очередь, редактор оверлеев).
 
 ### Баг-репорты и связь
 
@@ -68,10 +71,12 @@ PORT=8765 ROOM_SECRET=your-secret ./bin/us-server
 ## Features
 
 - **Video sources:** YouTube, VK Video, and direct `.mp4` / `.m3u8` streams.
-- **Playback sync:** synced `play`, `pause`, and `seek` with echo-loop protection.
+- **Playback sync:** synced `play`, `pause`, and `seek` with echo-loop protection, auto-reconnect, and drift correction.
+- **Shared queue:** collaborative playlist (`add` / `remove` / `play next`, up to 50 items).
 - **First-party logins:** sign into YouTube/VK inside the app using shared cookies (supports age-restricted and embed-disabled videos).
-- **Live chat:** fullscreen slide-over chat (`⌘K`, left or right side), up to 3 reactions per message, native macOS notifications.
-- **Lightweight & private:** single Go binary (~5 MB RAM), in-memory room state, no database, optional `ROOM_SECRET`, works cleanly over Tailscale or LAN.
+- **Live chat & reactions:** fullscreen slide-over chat (`⌘K`, left or right side), up to 3 reactions per message, floating video reactions, and native macOS notifications.
+- **Flexible UI:** floating mini-window, customizable hotkeys, and draggable overlay layout editor.
+- **Lightweight & private:** single Go binary (~5 MB RAM), in-memory room state, no database, optional `ROOM_SECRET` and `ALLOWED_ORIGINS`, works cleanly over Tailscale or LAN.
 
 ## Requirements
 
@@ -113,9 +118,10 @@ open macos/dist/us.app
 
 ## Roadmap
 
-- [ ] **Cross-platform support:** shared WS/HTTP protocol spec + thin desktop client for Windows and Linux.
-- [ ] **CI & automated releases:** GitHub Actions matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`).
-- [ ] **Screenshots & demo GIF** in README.
+- [x] **Protocol specification:** documented HTTP/WS contract in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+- [x] **CI & automated releases:** GitHub Actions matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`).
+- [ ] **Windows & Linux desktop client:** thin WebView client built on [`docs/PROTOCOL.md`](docs/PROTOCOL.md) sharing the same Go server.
+- [ ] **Demo GIF & extra screenshots** (mini-window, queue, overlay editor).
 
 ## Bug Reports & Contact
 
