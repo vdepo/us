@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>us</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="brand">
+        <span class="dot" id="conn-dot" title="status"></span>
+        <strong>us</strong>
+        <span class="pill" id="users-pill">0</span>
+      </div>
+
+      <form id="url-form" class="url-form">
+        <input id="url-input" type="text" placeholder="YouTube, VK Видео или .mp4 / .m3u8..." autocomplete="off" />
+        <button type="submit" class="btn primary">Смотреть</button>
+        <button type="button" id="queue-add-btn" class="btn" title="Добавить в очередь">+ Очередь</button>
+      </form>
+
+      <div class="actions">
+        <div class="reactions-bar" id="video-reactions">
+          <button type="button" class="icon-btn" data-emoji="❤️">❤️</button>
+          <button type="button" class="icon-btn" data-emoji="😂">😂</button>
+          <button type="button" class="icon-btn" data-emoji="🔥">🔥</button>
+          <button type="button" class="icon-btn" data-emoji="😮">😮</button>
+        </div>
+        <span class="pill" id="sync-pill">offline</span>
+        <button type="button" id="toggle-sidebar-btn" class="btn" title="Скрыть/показать панель">Чат</button>
+        <button type="button" id="settings-btn" class="btn" title="Настройки">⚙</button>
+      </div>
+    </header>
+
+    <main id="workspace">
+      <section id="player-stage">
+        <div class="stage-placeholder">
+          <div class="stage-logo">us</div>
+          <div class="stage-hint" id="stage-hint">подключи сервер в ⚙ и вставь ссылку сверху</div>
+        </div>
+        <div id="reaction-toast-layer"></div>
+      </section>
+
+      <aside id="sidebar">
+        <div class="tabs">
+          <button type="button" class="tab active" data-tab="chat">Чат</button>
+          <button type="button" class="tab" data-tab="queue">Очередь <span id="queue-count">0</span></button>
+        </div>
+
+        <div id="tab-chat" class="tab-panel active">
+          <div id="chat-list" class="scroll-list"></div>
+          <form id="chat-form" class="chat-form">
+            <input id="chat-input" type="text" placeholder="сообщение..." maxlength="1000" autocomplete="off" />
+            <button type="submit" class="btn primary">→</button>
+          </form>
+        </div>
+
+        <div id="tab-queue" class="tab-panel">
+          <div id="queue-list" class="scroll-list"></div>
+          <div class="queue-footer">
+            <button type="button" id="queue-next-btn" class="btn primary full">Следующее видео</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Настройки</h2>
+      <form id="settings-form">
+        <label>
+          <span>Сервер (host:8765 или URL)</span>
+          <input id="cfg-server" type="text" placeholder="127.0.0.1:8765" required />
+        </label>
+        <label>
+          <span>ROOM_SECRET (если задан)</span>
+          <input id="cfg-secret" type="password" placeholder="оставь пустым если не задан" />
+        </label>
+        <label>
+          <span>Никнейм</span>
+          <input id="cfg-name" type="text" placeholder="guest" maxlength="40" required />
+        </label>
+
+        <div class="login-row">
+          <button type="button" id="login-yt-btn" class="btn">Войти в YouTube</button>
+          <button type="button" id="login-vk-btn" class="btn">Войти в VK</button>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" id="settings-cancel" class="btn">Отмена</button>
+          <button type="submit" class="btn primary">Сохранить и подключиться</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

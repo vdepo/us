@@ -1,0 +1,316 @@
+use serde::Deserialize;
+use serde_json::Value;
+use std::sync::Mutex;
+use tauri::webview::WebviewBuilder;
+use tauri::window::WindowBuilder;
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl};
+use url::Url;
+
+const DIRECT_SITE_BRIDGE_JS: &str = include_str!("../../../shared/direct_site_bridge.js");
+
+#[derive(Default)]
+struct PlayerState {
+    mode: Mutex<PlayerMode>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PlayerMode {
+    #[default]
+    ServerPlayer,
+    DirectSite,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadMediaArgs {
+    provider: String,
+    video_id: String,
+    embed_url: String,
+    source_url: String,
+    server_player_url: String,
+    start_seconds: f64,
+    should_play: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoundsArgs {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn direct_url_for(provider: &str, video_id: &str, source_url: &str) -> Option<Url> {
+    match provider {
+        "youtube" => {
+            if video_id.is_empty() {
+                return None;
+            }
+            Url::parse(&format!("https://www.youtube.com/watch?v={video_id}")).ok()
+        }
+        "vk" => {
+            if !source_url.is_empty() {
+                if let Ok(u) = Url::parse(source_url) {
+                    return Some(u);
+                }
+            }
+            if video_id.is_empty() {
+                return None;
+            }
+            Url::parse(&format!("https://vkvideo.ru/video{video_id}")).ok()
+        }
+        _ => None,
+    }
+}
+
+#[tauri::command]
+fn player_event(app: AppHandle, payload: Value) {
+    let _ = app.emit_to("main", "player-event", payload);
+}
+
+#[tauri::command]
+fn set_player_bounds(app: AppHandle, bounds: BoundsArgs) -> Result<(), String> {
+    if let Some(wv) = app.get_webview("player") {
+        let w = bounds.width.max(1.0);
+        let h = bounds.height.max(1.0);
+        wv.set_position(LogicalPosition::new(bounds.x, bounds.y))
+            .map_err(|e| e.to_string())?;
+        wv.set_size(LogicalSize::new(w, h))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn load_media(
+    app: AppHandle,
+    state: State<PlayerState>,
+    args: LoadMediaArgs,
+) -> Result<(), String> {
+    let wv = app
+        .get_webview("player")
+        .ok_or_else(|| "player webview not found".to_string())?;
+
+    if let Some(direct_url) = direct_url_for(&args.provider, &args.video_id, &args.source_url) {
+        *state.mode.lock().unwrap() = PlayerMode::DirectSite;
+        wv.navigate(direct_url).map_err(|e| e.to_string())?;
+        let start = args.start_seconds.max(0.0);
+        let play = if args.should_play { "true" } else { "false" };
+        let init_js = format!(
+            "setTimeout(function(){{ window.__usDirectAPI && window.__usDirectAPI.setInitialState({start}, {play}); }}, 400);"
+        );
+        let _ = wv.eval(&init_js);
+        return Ok(());
+    }
+
+    // Direct .mp4 / .m3u8 via server's embedded player.html
+    *state.mode.lock().unwrap() = PlayerMode::ServerPlayer;
+    if let Ok(player_url) = Url::parse(&args.server_player_url) {
+        let current = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+        if current != player_url.as_str() {
+            wv.navigate(player_url).map_err(|e| e.to_string())?;
+        }
+    }
+    let payload = serde_json::json!({
+        "provider": args.provider,
+        "videoId": args.video_id,
+        "embedUrl": args.embed_url,
+        "sourceUrl": args.source_url,
+    });
+    let start = args.start_seconds.max(0.0);
+    let play = if args.should_play { "true" } else { "false" };
+    let js = format!(
+        "window.usPlayerAPI && window.usPlayerAPI.loadMedia({payload}, {start}, {play});"
+    );
+    let _ = wv.eval(&js);
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_media(app: AppHandle, state: State<PlayerState>, server_player_url: String) -> Result<(), String> {
+    let wv = app
+        .get_webview("player")
+        .ok_or_else(|| "player webview not found".to_string())?;
+    *state.mode.lock().unwrap() = PlayerMode::ServerPlayer;
+    if let Ok(u) = Url::parse(&server_player_url) {
+        let _ = wv.navigate(u);
+    } else {
+        let _ = wv.navigate(Url::parse("about:blank").unwrap());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_direct_initial_state(app: AppHandle, start_seconds: f64, should_play: bool) {
+    if let Some(wv) = app.get_webview("player") {
+        let start = start_seconds.max(0.0);
+        let play = if should_play { "true" } else { "false" };
+        let js = format!(
+            "window.__usDirectAPI && window.__usDirectAPI.setInitialState({start}, {play});"
+        );
+        let _ = wv.eval(&js);
+    }
+}
+
+#[tauri::command]
+fn apply_playback(app: AppHandle, state: State<PlayerState>, action: String, time: f64) {
+    let Some(wv) = app.get_webview("player") else {
+        return;
+    };
+    let mode = *state.mode.lock().unwrap();
+    let action_json = serde_json::to_string(&action).unwrap_or_else(|_| "\"pause\"".to_string());
+    let t = time.max(0.0);
+    let js = match mode {
+        PlayerMode::DirectSite => {
+            format!("window.__usDirectAPI && window.__usDirectAPI.applyPlayback({action_json}, {t});")
+        }
+        PlayerMode::ServerPlayer => {
+            format!("window.usPlayerAPI && window.usPlayerAPI.applyPlayback({action_json}, {t});")
+        }
+    };
+    let _ = wv.eval(&js);
+}
+
+#[tauri::command]
+fn sync_drift(
+    app: AppHandle,
+    state: State<PlayerState>,
+    expected_time: f64,
+    should_play: bool,
+    force: bool,
+) {
+    let Some(wv) = app.get_webview("player") else {
+        return;
+    };
+    let mode = *state.mode.lock().unwrap();
+    let t = expected_time.max(0.0);
+    let play = if should_play { "true" } else { "false" };
+    let force_str = if force { "true" } else { "false" };
+    let js = match mode {
+        PlayerMode::DirectSite => format!(
+            "window.__usDirectAPI && window.__usDirectAPI.syncDrift({t}, {play}, {force_str});"
+        ),
+        PlayerMode::ServerPlayer => format!(
+            "window.usPlayerAPI && window.usPlayerAPI.syncDrift({t}, {play}, {force_str});"
+        ),
+    };
+    let _ = wv.eval(&js);
+}
+
+#[tauri::command]
+fn seek_by(app: AppHandle, state: State<PlayerState>, delta: f64) {
+    let Some(wv) = app.get_webview("player") else {
+        return;
+    };
+    let mode = *state.mode.lock().unwrap();
+    let js = match mode {
+        PlayerMode::DirectSite => {
+            format!("window.__usDirectAPI && window.__usDirectAPI.seekBy({delta});")
+        }
+        PlayerMode::ServerPlayer => format!(
+            "(function(){{var v=document.querySelector('video');if(!v)return;var d=isFinite(v.duration)&&v.duration>0?v.duration:Infinity;v.currentTime=Math.max(0,Math.min(d,(v.currentTime||0)+({delta})));}})();"
+        ),
+    };
+    let _ = wv.eval(&js);
+}
+
+#[tauri::command]
+fn toggle_mute(app: AppHandle, state: State<PlayerState>) {
+    let Some(wv) = app.get_webview("player") else {
+        return;
+    };
+    let mode = *state.mode.lock().unwrap();
+    let js = match mode {
+        PlayerMode::DirectSite => {
+            "window.__usDirectAPI && window.__usDirectAPI.toggleMute();".to_string()
+        }
+        PlayerMode::ServerPlayer => {
+            "(function(){var v=document.querySelector('video');if(!v)return;v.muted=!v.muted;})();".to_string()
+        }
+    };
+    let _ = wv.eval(&js);
+}
+
+#[tauri::command]
+fn open_login_window(app: AppHandle, provider: String) -> Result<(), String> {
+    let (title, target_url) = match provider.as_str() {
+        "vk" => ("VK Login", "https://vkvideo.ru/"),
+        _ => ("YouTube Login", "https://accounts.google.com/ServiceLogin?service=youtube"),
+    };
+    let parsed = Url::parse(target_url).map_err(|e| e.to_string())?;
+    if let Some(existing) = app.get_webview_window("login") {
+        let _ = existing.navigate(parsed);
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(&app, "login", WebviewUrl::External(parsed))
+        .title(title)
+        .inner_size(960.0, 700.0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(PlayerState::default())
+        .invoke_handler(tauri::generate_handler![
+            player_event,
+            set_player_bounds,
+            load_media,
+            clear_media,
+            set_direct_initial_state,
+            apply_playback,
+            sync_drift,
+            seek_by,
+            toggle_mute,
+            open_login_window,
+        ])
+        .setup(|app| {
+            let win_w = 1280.0_f64;
+            let win_h = 760.0_f64;
+            let top_bar = 52.0_f64;
+            let sidebar_w = 320.0_f64;
+
+            let window = WindowBuilder::new(app, "root")
+                .title("us")
+                .inner_size(win_w, win_h)
+                .min_inner_size(860.0, 540.0)
+                .build()?;
+
+            let _main_wv = window.add_child(
+                WebviewBuilder::new("main", WebviewUrl::App("index.html".into())),
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(win_w, win_h),
+            )?;
+
+            let _player_wv = window.add_child(
+                WebviewBuilder::new("player", WebviewUrl::External(Url::parse("about:blank")?))
+                    .initialization_script_for_all_frames(DIRECT_SITE_BRIDGE_JS),
+                LogicalPosition::new(0.0, top_bar),
+                LogicalSize::new((win_w - sidebar_w).max(200.0), (win_h - top_bar).max(200.0)),
+            )?;
+
+            let app_handle = app.handle().clone();
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::Resized(phys_size) = event {
+                    if let Some(root_win) = app_handle.get_window("root") {
+                        let scale = root_win.scale_factor().unwrap_or(1.0);
+                        let logical = phys_size.to_logical::<f64>(scale);
+                        if let Some(main_wv) = app_handle.get_webview("main") {
+                            let _ = main_wv.set_size(LogicalSize::new(
+                                logical.width.max(1.0),
+                                logical.height.max(1.0),
+                            ));
+                        }
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running us desktop");
+}

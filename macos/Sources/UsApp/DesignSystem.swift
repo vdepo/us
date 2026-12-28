@@ -160,6 +160,7 @@ struct AdaptiveGlassSurface<S: InsettableShape>: ViewModifier {
 
     func body(content: Content) -> some View {
         let palette = AppPalette(colorScheme: colorScheme)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             content
                 .glassEffect(.regular.tint(palette.glassTint), in: shape)
@@ -172,6 +173,15 @@ struct AdaptiveGlassSurface<S: InsettableShape>: ViewModifier {
                 )
                 .shadow(color: palette.shadow, radius: prominent ? 10 : 6, x: 0, y: 2)
         }
+        #else
+        content
+            .background(.ultraThinMaterial, in: shape)
+            .background(palette.surface.opacity(prominent ? 0.82 : 0.68), in: shape)
+            .overlay(
+                shape.strokeBorder(palette.border, lineWidth: 0.85)
+            )
+            .shadow(color: palette.shadow, radius: prominent ? 10 : 6, x: 0, y: 2)
+        #endif
     }
 }
 
@@ -181,6 +191,7 @@ struct CinemaToastGlass<S: InsettableShape>: ViewModifier {
 
     func body(content: Content) -> some View {
         let palette = AppPalette(colorScheme: colorScheme)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             content
                 .glassEffect(.regular.tint(palette.toastTint), in: shape)
@@ -194,6 +205,15 @@ struct CinemaToastGlass<S: InsettableShape>: ViewModifier {
                 )
                 .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
         }
+        #else
+        content
+            .background(.ultraThinMaterial, in: shape)
+            .background(palette.toastTint, in: shape)
+            .overlay(
+                shape.strokeBorder(palette.toastBorder, lineWidth: 0.85)
+            )
+            .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
+        #endif
     }
 }
 

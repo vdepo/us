@@ -1,0 +1,27 @@
+[package]
+name = "us-desktop"
+version = "0.2.0"
+description = "Cross-platform desktop client for us (watch-together)"
+authors = ["depo"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "us_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

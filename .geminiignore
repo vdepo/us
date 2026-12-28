@@ -13,6 +13,8 @@ docs/screenshots/*.png
 DerivedData/
 macos/dist/
 macos/dist-preview/
+desktop/src-tauri/target/
+desktop/src-tauri/icons/
 server/bin/
 *.app/
 *.svg

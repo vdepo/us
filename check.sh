@@ -30,6 +30,9 @@ LAST_STEP="shared-bridge-check"
 test -s shared/direct_site_bridge.js || { echo "Missing shared/direct_site_bridge.js" >&2; exit 1; }
 if command -v node >/dev/null 2>&1; then
     node --check shared/direct_site_bridge.js
+    if [ -f desktop/ui/app.js ]; then
+        node --check desktop/ui/app.js
+    fi
 fi
 
 LAST_STEP="go-test"

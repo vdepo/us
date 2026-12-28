@@ -13,6 +13,9 @@ macos/dist-preview/
 server/bin/
 server/us-server
 
+# Desktop (Tauri / Rust)
+desktop/src-tauri/target/
+
 # Env / secrets
 .env
 .env.*

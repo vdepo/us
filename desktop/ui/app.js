@@ -1,0 +1,521 @@
+(() => {
+  const tauri = window.__TAURI__;
+  const invoke = tauri?.core?.invoke || (() => Promise.resolve());
+  const listen = tauri?.event?.listen || (() => Promise.resolve());
+
+  const STORAGE_KEY = "us_desktop_cfg_v1";
+
+  function randomId() {
+    if (crypto.randomUUID) return crypto.randomUUID().slice(0, 12);
+    return Math.random().toString(36).slice(2, 14);
+  }
+
+  function loadConfig() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch (_) {}
+    return {
+      userId: randomId(),
+      server: "127.0.0.1:8765",
+      secret: "",
+      name: "guest",
+    };
+  }
+
+  function saveConfig(cfg) {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+  }
+
+  function parseEndpoint(rawAddress, rawSecret) {
+    let addr = (rawAddress || "").trim();
+    if (!addr) return null;
+    if (!/^https?:\/\//i.test(addr)) addr = "http://" + addr;
+    try {
+      const u = new URL(addr);
+      const httpBase = `${u.protocol}//${u.host}`;
+      const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
+      const secret = (rawSecret || "").trim();
+      const wsUrl = new URL(`${wsProto}//${u.host}/ws`);
+      if (secret) wsUrl.searchParams.set("secret", secret);
+      return {
+        httpBase,
+        playerUrl: `${httpBase}/player`,
+        wsUrl: wsUrl.toString(),
+        secret,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const state = {
+    cfg: loadConfig(),
+    ws: null,
+    connected: false,
+    reconnectMs: 1000,
+    reconnectTimer: null,
+    pingTimer: null,
+    driftTimer: null,
+    clockOffsetMs: 0,
+    room: {
+      provider: "",
+      videoId: "",
+      embedUrl: "",
+      sourceUrl: "",
+      playing: false,
+      time: 0,
+      updatedAt: 0,
+      seq: 0,
+      users: [],
+      messages: [],
+      queue: [],
+    },
+    modalOpen: false,
+  };
+
+  // DOM refs
+  const $ = (id) => document.getElementById(id);
+  const connDot = $("conn-dot");
+  const usersPill = $("users-pill");
+  const syncPill = $("sync-pill");
+  const stageHint = $("stage-hint");
+  const playerStage = $("player-stage");
+  const sidebar = $("sidebar");
+  const chatList = $("chat-list");
+  const queueList = $("queue-list");
+  const queueCount = $("queue-count");
+  const settingsModal = $("settings-modal");
+
+  function setStatus(kind, text) {
+    connDot.className = `dot ${kind}`;
+    syncPill.textContent = text;
+  }
+
+  function syncPlayerBounds() {
+    if (state.modalOpen) {
+      invoke("set_player_bounds", { bounds: { x: -10000, y: -10000, width: 1, height: 1 } }).catch(() => {});
+      return;
+    }
+    const r = playerStage.getBoundingClientRect();
+    invoke("set_player_bounds", {
+      bounds: {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.max(1, Math.round(r.width)),
+        height: Math.max(1, Math.round(r.height)),
+      },
+    }).catch(() => {});
+  }
+
+  new ResizeObserver(syncPlayerBounds).observe(playerStage);
+  window.addEventListener("resize", syncPlayerBounds);
+
+  function serverNowMs() {
+    return Date.now() + state.clockOffsetMs;
+  }
+
+  function expectedRoomTime() {
+    const r = state.room;
+    if (!r.playing || !r.updatedAt) return Math.max(0, r.time || 0);
+    const elapsed = Math.max(0, (serverNowMs() - r.updatedAt) / 1000);
+    return Math.max(0, (r.time || 0) + elapsed);
+  }
+
+  function sendWS(obj) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function renderUsers() {
+    usersPill.textContent = String(state.room.users.length);
+  }
+
+  function renderChat() {
+    chatList.innerHTML = "";
+    for (const m of state.room.messages) {
+      const el = document.createElement("div");
+      el.className = "msg";
+
+      const head = document.createElement("div");
+      head.className = "msg-head";
+      const timeStr = m.ts ? new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      head.innerHTML = `<strong></strong><span>${timeStr}</span>`;
+      head.querySelector("strong").textContent = m.user?.name || "guest";
+
+      const body = document.createElement("div");
+      body.className = "msg-text";
+      body.textContent = m.text || "";
+
+      const reacts = document.createElement("div");
+      reacts.className = "msg-reacts";
+      const map = m.reactions || {};
+      for (const [emoji, ids] of Object.entries(map)) {
+        if (!ids || !ids.length) continue;
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "react-chip";
+        chip.textContent = `${emoji} ${ids.length}`;
+        chip.onclick = () => sendWS({ type: "chat_react", messageId: m.id, emoji });
+        reacts.appendChild(chip);
+      }
+
+      el.append(head, body, reacts);
+      chatList.appendChild(el);
+    }
+    chatList.scrollTop = chatList.scrollHeight;
+  }
+
+  function renderQueue() {
+    const q = state.room.queue || [];
+    queueCount.textContent = String(q.length);
+    queueList.innerHTML = "";
+    if (!q.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--muted)";
+      empty.textContent = "очередь пуста";
+      queueList.appendChild(empty);
+      return;
+    }
+    for (const item of q) {
+      const row = document.createElement("div");
+      row.className = "queue-item";
+
+      const title = document.createElement("div");
+      title.className = "queue-title";
+      title.textContent = item.title || item.sourceUrl || item.videoId;
+      title.title = title.textContent;
+
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "btn";
+      playBtn.textContent = "▶";
+      playBtn.onclick = () => sendWS({ type: "queue_play_next", queueItemId: item.id });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn";
+      delBtn.textContent = "✕";
+      delBtn.onclick = () => sendWS({ type: "queue_remove", queueItemId: item.id });
+
+      row.append(title, playBtn, delBtn);
+      queueList.appendChild(row);
+    }
+  }
+
+  function loadCurrentRoomMedia() {
+    const ep = parseEndpoint(state.cfg.server, state.cfg.secret);
+    if (!ep) return;
+    const r = state.room;
+    if (!r.videoId) {
+      invoke("clear_media", { serverPlayerUrl: ep.playerUrl }).catch(() => {});
+      return;
+    }
+    invoke("load_media", {
+      args: {
+        provider: r.provider || "youtube",
+        videoId: r.videoId,
+        embedUrl: r.embedUrl || "",
+        sourceUrl: r.sourceUrl || "",
+        serverPlayerUrl: ep.playerUrl,
+        startSeconds: expectedRoomTime(),
+        shouldPlay: !!r.playing,
+      },
+    }).catch(() => {});
+  }
+
+  function handleServerMessage(msg) {
+    switch (msg.type) {
+      case "pong": {
+        if (msg.serverTime && msg.clientTime) {
+          const rtt = Date.now() - msg.clientTime;
+          state.clockOffsetMs = msg.serverTime - (msg.clientTime + rtt / 2);
+        }
+        break;
+      }
+      case "state": {
+        if (!msg.room) break;
+        const r = msg.room;
+        state.room = {
+          provider: r.provider || "",
+          videoId: r.videoId || "",
+          embedUrl: r.embedUrl || "",
+          sourceUrl: r.sourceUrl || "",
+          playing: !!r.playing,
+          time: r.time || 0,
+          updatedAt: r.updatedAt || Date.now(),
+          seq: r.seq || 0,
+          users: r.users || [],
+          messages: r.messages || [],
+          queue: r.queue || [],
+        };
+        renderUsers();
+        renderChat();
+        renderQueue();
+        loadCurrentRoomMedia();
+        break;
+      }
+      case "users":
+        state.room.users = msg.users || [];
+        renderUsers();
+        break;
+      case "video_load":
+        state.room.provider = msg.provider || "youtube";
+        state.room.videoId = msg.videoId || "";
+        state.room.embedUrl = msg.embedUrl || "";
+        state.room.sourceUrl = msg.sourceUrl || "";
+        state.room.playing = false;
+        state.room.time = msg.startTime || 0;
+        state.room.updatedAt = msg.updatedAt || serverNowMs();
+        state.room.seq = msg.seq || state.room.seq;
+        loadCurrentRoomMedia();
+        break;
+      case "video_clear":
+        state.room.videoId = "";
+        state.room.playing = false;
+        state.room.time = 0;
+        loadCurrentRoomMedia();
+        break;
+      case "playback":
+        if (msg.senderId === state.cfg.userId) break;
+        state.room.playing = msg.action === "play" ? true : msg.action === "pause" ? false : state.room.playing;
+        state.room.time = msg.time || 0;
+        state.room.updatedAt = msg.updatedAt || serverNowMs();
+        state.room.seq = msg.seq || state.room.seq;
+        invoke("apply_playback", { action: msg.action, time: msg.time || 0 }).catch(() => {});
+        break;
+      case "chat_message":
+        if (msg.message) {
+          state.room.messages.push(msg.message);
+          if (state.room.messages.length > 100) state.room.messages.shift();
+          renderChat();
+        }
+        break;
+      case "chat_reaction": {
+        const target = state.room.messages.find((m) => m.id === msg.messageId);
+        if (target) {
+          target.reactions = msg.reactions || {};
+          renderChat();
+        }
+        break;
+      }
+      case "queue_state":
+        state.room.queue = msg.queue || [];
+        renderQueue();
+        break;
+      case "video_reaction":
+        if (msg.emoji) {
+          syncPill.textContent = `${msg.emoji}`;
+          setTimeout(() => {
+            if (state.connected) syncPill.textContent = "synced";
+          }, 1200);
+        }
+        break;
+    }
+  }
+
+  function disconnect() {
+    clearTimeout(state.reconnectTimer);
+    clearInterval(state.pingTimer);
+    clearInterval(state.driftTimer);
+    if (state.ws) {
+      state.ws.onclose = null;
+      state.ws.close();
+      state.ws = null;
+    }
+    state.connected = false;
+  }
+
+  function connect() {
+    disconnect();
+    const ep = parseEndpoint(state.cfg.server, state.cfg.secret);
+    if (!ep) {
+      setStatus("", "no server");
+      return;
+    }
+    setStatus("warn", "connecting...");
+    const ws = new WebSocket(ep.wsUrl);
+    state.ws = ws;
+
+    ws.onopen = () => {
+      state.connected = true;
+      state.reconnectMs = 1000;
+      setStatus("ok", "synced");
+      stageHint.textContent = "вставь ссылку на YouTube, VK Видео или прямой поток сверху";
+      sendWS({
+        type: "hello",
+        user: { id: state.cfg.userId, name: state.cfg.name, avatar: "" },
+      });
+      sendWS({ type: "ping", clientTime: Date.now() });
+      state.pingTimer = setInterval(() => {
+        sendWS({ type: "ping", clientTime: Date.now() });
+      }, 15000);
+      state.driftTimer = setInterval(() => {
+        if (!state.room.videoId) return;
+        invoke("sync_drift", {
+          expectedTime: expectedRoomTime(),
+          shouldPlay: !!state.room.playing,
+          force: false,
+        }).catch(() => {});
+      }, 3000);
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        handleServerMessage(JSON.parse(ev.data));
+      } catch (_) {}
+    };
+
+    ws.onerror = () => setStatus("", "error");
+    ws.onclose = () => {
+      state.connected = false;
+      clearInterval(state.pingTimer);
+      clearInterval(state.driftTimer);
+      setStatus("warn", "reconnecting...");
+      state.reconnectTimer = setTimeout(connect, state.reconnectMs);
+      state.reconnectMs = Math.min(15000, Math.round(state.reconnectMs * 1.6));
+    };
+  }
+
+  async function resolveInput(rawUrl) {
+    const ep = parseEndpoint(state.cfg.server, state.cfg.secret);
+    if (!ep) throw new Error("Server not configured");
+    const u = new URL(`${ep.httpBase}/resolve`);
+    u.searchParams.set("url", rawUrl);
+    if (ep.secret) u.searchParams.set("secret", ep.secret);
+    const res = await fetch(u.toString());
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  // Player events relayed from Rust
+  listen("player-event", (event) => {
+    const p = event.payload || {};
+    if (p.type === "direct_ready" && state.room.videoId) {
+      invoke("set_direct_initial_state", {
+        startSeconds: expectedRoomTime(),
+        shouldPlay: !!state.room.playing,
+      }).catch(() => {});
+    } else if (p.type === "playback" && p.action) {
+      const t = Math.max(0, Number(p.time) || 0);
+      state.room.playing = p.action === "play" ? true : p.action === "pause" ? false : state.room.playing;
+      state.room.time = t;
+      state.room.updatedAt = serverNowMs();
+      sendWS({ type: "playback", action: p.action, time: t, seq: state.room.seq });
+    } else if (p.type === "sync_status" && p.mode) {
+      syncPill.textContent = p.mode;
+    }
+  });
+
+  // UI handlers
+  $("url-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = $("url-input").value.trim();
+    if (!raw) return;
+    try {
+      const media = await resolveInput(raw);
+      sendWS({
+        type: "video_load",
+        provider: media.provider,
+        videoId: media.videoId,
+        embedUrl: media.embedUrl,
+        sourceUrl: media.sourceUrl,
+        startTime: 0,
+      });
+      $("url-input").value = "";
+    } catch (err) {
+      syncPill.textContent = err.message || "resolve error";
+    }
+  });
+
+  $("queue-add-btn").addEventListener("click", async () => {
+    const raw = $("url-input").value.trim();
+    if (!raw) return;
+    try {
+      const media = await resolveInput(raw);
+      sendWS({
+        type: "queue_add",
+        provider: media.provider,
+        videoId: media.videoId,
+        embedUrl: media.embedUrl,
+        sourceUrl: media.sourceUrl,
+        title: media.sourceUrl || raw,
+      });
+      $("url-input").value = "";
+    } catch (err) {
+      syncPill.textContent = err.message || "resolve error";
+    }
+  });
+
+  $("queue-next-btn").addEventListener("click", () => {
+    sendWS({ type: "queue_play_next" });
+  });
+
+  $("chat-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = $("chat-input").value.trim();
+    if (!text) return;
+    sendWS({ type: "chat_send", text });
+    $("chat-input").value = "";
+  });
+
+  $("video-reactions").addEventListener("click", (e) => {
+    const emoji = e.target?.dataset?.emoji;
+    if (emoji) sendWS({ type: "video_reaction", emoji });
+  });
+
+  $("toggle-sidebar-btn").addEventListener("click", () => {
+    sidebar.classList.toggle("hidden");
+    requestAnimationFrame(syncPlayerBounds);
+  });
+
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $(`tab-${btn.dataset.tab}`).classList.add("active");
+    });
+  });
+
+  function openSettings() {
+    $("cfg-server").value = state.cfg.server;
+    $("cfg-secret").value = state.cfg.secret;
+    $("cfg-name").value = state.cfg.name;
+    state.modalOpen = true;
+    settingsModal.classList.remove("hidden");
+    syncPlayerBounds();
+  }
+
+  function closeSettings() {
+    state.modalOpen = false;
+    settingsModal.classList.add("hidden");
+    syncPlayerBounds();
+  }
+
+  $("settings-btn").addEventListener("click", openSettings);
+  $("settings-cancel").addEventListener("click", closeSettings);
+
+  $("settings-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    state.cfg.server = $("cfg-server").value.trim();
+    state.cfg.secret = $("cfg-secret").value.trim();
+    state.cfg.name = $("cfg-name").value.trim() || "guest";
+    saveConfig(state.cfg);
+    closeSettings();
+    connect();
+  });
+
+  $("login-yt-btn").addEventListener("click", () => {
+    invoke("open_login_window", { provider: "youtube" }).catch(() => {});
+  });
+  $("login-vk-btn").addEventListener("click", () => {
+    invoke("open_login_window", { provider: "vk" }).catch(() => {});
+  });
+
+  // Init
+  requestAnimationFrame(syncPlayerBounds);
+  connect();
+})();
