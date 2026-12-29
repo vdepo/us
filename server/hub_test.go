@@ -750,3 +750,66 @@ func TestVideoReactionEphemeralAndRateLimited(t *testing.T) {
 		t.Fatalf("expected 0 chat messages after video reactions, got %+v", snap.Room.Messages)
 	}
 }
+
+func TestQueueAutoAdvanceByVideoLoader(t *testing.T) {
+	hub := NewHub()
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	c2 := dialTestWS(t, ts.URL, "")
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	initSnap := readUntilType(t, c1, "state")
+	readUntilType(t, c1, "users")
+
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
+	readUntilType(t, c2, "state")
+	readUntilType(t, c2, "users")
+	readUntilType(t, c1, "users")
+
+	// Seed a baseline seq on c1 via playback from c2 so c1 has a non-zero lastAppliedSeq.
+	_ = c2.WriteJSON(IncomingMessage{Type: "video_load", Provider: "youtube", VideoID: "aaaaaaaaaaa"})
+	v0 := readUntilType(t, c1, "video_load")
+	if v0.Seq == 0 {
+		t.Fatalf("expected non-zero seq on initial load")
+	}
+	c1Seq := v0.Seq
+
+	// c1 loads video #1 (server does not echo video_load back to c1, so c1 keeps c1Seq < h.mediaSeq).
+	_ = c1.WriteJSON(IncomingMessage{Type: "video_load", Provider: "youtube", VideoID: "bbbbbbbbbbb"})
+	v1 := readUntilType(t, c2, "video_load")
+	if v1.VideoID != "bbbbbbbbbbb" || v1.Seq <= c1Seq {
+		t.Fatalf("unexpected v1 load: %+v", v1)
+	}
+
+	// Queue video #2 and video #3.
+	_ = c1.WriteJSON(IncomingMessage{Type: "queue_add", Provider: "youtube", VideoID: "ccccccccccc", Title: "next"})
+	readUntilType(t, c1, "queue_state")
+	readUntilType(t, c2, "queue_state")
+	_ = c1.WriteJSON(IncomingMessage{Type: "queue_add", Provider: "youtube", VideoID: "ddddddddddd", Title: "third"})
+	readUntilType(t, c1, "queue_state")
+	readUntilType(t, c2, "queue_state")
+
+	// Video #1 ends: loader c1 auto-advances with its stale c1Seq (< h.mediaSeq). Must succeed!
+	_ = c1.WriteJSON(IncomingMessage{Type: "queue_play_next", VideoID: "bbbbbbbbbbb", Seq: c1Seq})
+	v2c1 := readUntilType(t, c1, "video_load")
+	v2c2 := readUntilType(t, c2, "video_load")
+	q1 := readUntilType(t, c1, "queue_state")
+	readUntilType(t, c2, "queue_state")
+	if v2c1.VideoID != "ccccccccccc" || v2c2.VideoID != "ccccccccccc" {
+		t.Fatalf("expected loader auto-advance to ccccccccccc, got c1=%s c2=%s", v2c1.VideoID, v2c2.VideoID)
+	}
+	if len(q1.Queue) != 1 || q1.Queue[0].VideoID != "ddddddddddd" {
+		t.Fatalf("expected 1 remaining queue item ddddddddddd, got %+v", q1.Queue)
+	}
+
+	// Duplicate stale auto-advance from c1 with old seq must be ignored (must not skip ddddddddddd).
+	_ = c1.WriteJSON(IncomingMessage{Type: "queue_play_next", VideoID: "ccccccccccc", Seq: c1Seq})
+	_ = c2.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	var stray OutgoingMessage
+	if err := c2.ReadJSON(&stray); err == nil {
+		t.Fatalf("expected duplicate stale auto-advance to be ignored, got %+v", stray)
+	}
+	_ = initSnap
+}

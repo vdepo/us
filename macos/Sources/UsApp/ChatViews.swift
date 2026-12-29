@@ -91,33 +91,68 @@ struct SideChatPanelView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var draftText: String = ""
     @State private var showEmojiPicker: Bool = false
+    @State private var isNearBottom: Bool = true
+    @State private var unreadWhileScrolledUp: Int = 0
+
+    private var chatToggleHelp: String {
+        if let key = store.shortcut(for: .toggleChat)?.displayString {
+            return "скрыть чат (\(key))"
+        }
+        return "скрыть чат"
+    }
 
     private var palette: AppPalette {
         AppPalette(colorScheme: colorScheme)
+    }
+
+    private var isLiquidGlass: Bool {
+        store.visualStyle == .liquidGlass
+    }
+
+    private var partner: UserProfile? {
+        store.users.first(where: { $0.id != store.userId })
     }
 
     private var canSend: Bool {
         !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private func isGroupedWithPrevious(at index: Int) -> Bool {
+        guard index > 0 else { return false }
+        let prev = store.messages[index - 1]
+        let curr = store.messages[index]
+        return prev.user.id == curr.user.id && curr.date.timeIntervalSince(prev.date) <= 180
+    }
+
     var body: some View {
+        chatPanelContent
+            .frame(width: isFullscreen ? 340 : 320)
+            .frame(maxHeight: .infinity)
+            .modifier(ChatPanelContainerModifier(isLiquidGlass: isLiquidGlass, palette: palette))
+    }
+
+    private var chatPanelContent: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(AppPalette.accent)
+                if let partner {
+                    AvatarView(avatar: partner.avatar, name: partner.name, size: 22, showPulse: true)
+                    VStack(alignment: .leading, spacing: 0.5) {
+                        Text(partner.name)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(palette.foreground)
+                            .lineLimit(1)
+                        Text("в комнате")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(palette.secondary)
+                    }
+                } else {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AppPalette.accent)
 
-                Text("чат")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.foreground)
-
-                if !store.users.isEmpty {
-                    Text("\(store.users.count)")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(palette.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(palette.hoverSurface))
+                    Text("чат")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.foreground)
                 }
 
                 Spacer()
@@ -148,11 +183,10 @@ struct SideChatPanelView: View {
                         .subtleHoverBackground(cornerRadius: 7)
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut("k", modifiers: .command)
-                .help("скрыть чат (⌘K)")
+                .help(chatToggleHelp)
             }
             .padding(.horizontal, 12)
-            .padding(.top, (isFullscreen || store.fullscreenChatSide == .leading) ? 38 : 12)
+            .padding(.top, (!isLiquidGlass && (isFullscreen || store.fullscreenChatSide == .leading)) ? 38 : 12)
             .padding(.bottom, 10)
 
             Rectangle()
@@ -161,7 +195,7 @@ struct SideChatPanelView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         if store.messages.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "bubble.left.and.bubble.right")
@@ -174,16 +208,20 @@ struct SideChatPanelView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.vertical, 48)
                         } else {
-                            ForEach(store.messages) { msg in
+                            ForEach(Array(store.messages.enumerated()), id: \.element.id) { idx, msg in
+                                let grouped = isGroupedWithPrevious(at: idx)
                                 ChatMessageBubbleRow(
                                     message: msg,
                                     isOwn: msg.user.id == store.userId,
+                                    isGroupedWithPrevious: grouped,
+                                    visualStyle: store.visualStyle,
                                     currentUserId: store.userId,
                                     palette: palette,
                                     onToggleReaction: { emoji in
                                         store.toggleReaction(messageId: msg.id, emoji: emoji)
                                     }
                                 )
+                                .padding(.top, idx == 0 ? 0 : (grouped ? 2 : 12))
                                 .id(msg.id)
                             }
                         }
@@ -191,23 +229,60 @@ struct SideChatPanelView: View {
                         Color.clear
                             .frame(height: 1)
                             .id(Self.bottomAnchorID)
+                            .onAppear {
+                                isNearBottom = true
+                                unreadWhileScrolledUp = 0
+                            }
+                            .onDisappear {
+                                isNearBottom = false
+                            }
                     }
                     .padding(.horizontal, 12)
                     .padding(.top, 16)
                     .padding(.bottom, 8)
                 }
                 .defaultScrollAnchor(.bottom)
+                .overlay(alignment: .bottom) {
+                    if !isNearBottom && unreadWhileScrolledUp > 0 {
+                        Button {
+                            unreadWhileScrolledUp = 0
+                            scrollToBottom(proxy: proxy, animated: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("новые (\(unreadWhileScrolledUp))")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(AppPalette.accentGradient))
+                            .shadow(color: Color.black.opacity(0.28), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 8)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+                }
                 .onAppear {
+                    isNearBottom = true
+                    unreadWhileScrolledUp = 0
                     scrollToBottom(proxy: proxy, animated: false)
                 }
                 .onChange(of: store.messages.last?.id) { _, _ in
-                    scrollToBottom(proxy: proxy, animated: true)
-                }
-                .onChange(of: store.messages.count) { _, _ in
-                    scrollToBottom(proxy: proxy, animated: true)
+                    let isOwnLast = store.messages.last?.user.id == store.userId
+                    if isNearBottom || isOwnLast {
+                        unreadWhileScrolledUp = 0
+                        scrollToBottom(proxy: proxy, animated: true)
+                    } else {
+                        unreadWhileScrolledUp += 1
+                    }
                 }
                 .onChange(of: store.isChatVisible) { _, visible in
                     if visible {
+                        isNearBottom = true
+                        unreadWhileScrolledUp = 0
                         scrollToBottom(proxy: proxy, animated: false)
                     }
                 }
@@ -254,11 +329,11 @@ struct SideChatPanelView: View {
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(canSend ? palette.primaryButtonFg : palette.secondary)
                         .frame(width: 26, height: 26)
                         .background(
                             Circle()
-                                .fill(canSend ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(palette.secondary.opacity(0.28)))
+                                .fill(canSend ? palette.primaryButtonBg : palette.glassControlBg)
                         )
                 }
                 .buttonStyle(.plain)
@@ -270,25 +345,14 @@ struct SideChatPanelView: View {
             .adaptiveGlassCapsule()
             .padding(12)
         }
-        .frame(width: isFullscreen ? 340 : 320)
-        .frame(maxHeight: .infinity)
-        .background(.ultraThinMaterial)
-        .background(palette.panelBackground.opacity(palette.isDark ? 0.86 : 0.78))
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        let perform = {
-            if animated {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                }
-            } else {
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) {
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
             }
-        }
-        perform()
-        Task { @MainActor in
-            await Task.yield()
+        } else {
             proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
     }
@@ -301,9 +365,29 @@ struct SideChatPanelView: View {
     }
 }
 
+private struct ChatPanelContainerModifier: ViewModifier {
+    let isLiquidGlass: Bool
+    let palette: AppPalette
+
+    func body(content: Content) -> some View {
+        if isLiquidGlass {
+            content
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .adaptiveGlass(cornerRadius: 18, prominent: true)
+                .padding(.vertical, 10)
+                .padding(.horizontal, 10)
+        } else {
+            content
+                .background(palette.panelBackground)
+        }
+    }
+}
+
 private struct ChatMessageBubbleRow: View {
     let message: ChatMessage
     let isOwn: Bool
+    let isGroupedWithPrevious: Bool
+    let visualStyle: VisualStyle
     let currentUserId: String
     let palette: AppPalette
     let onToggleReaction: (String) -> Void
@@ -333,26 +417,22 @@ private struct ChatMessageBubbleRow: View {
 
     private var bubbleShape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
-            topLeadingRadius: 18,
-            bottomLeadingRadius: isOwn ? 18 : 6,
-            bottomTrailingRadius: isOwn ? 6 : 18,
-            topTrailingRadius: 18,
+            topLeadingRadius: isGroupedWithPrevious && !isOwn ? 8 : 16,
+            bottomLeadingRadius: isOwn ? 16 : 6,
+            bottomTrailingRadius: isOwn ? 6 : 16,
+            topTrailingRadius: isGroupedWithPrevious && isOwn ? 8 : 16,
             style: .continuous
         )
     }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            if isOwn {
-                Spacer(minLength: 48)
-                bubbleColumn
+        Group {
+            if visualStyle == .editorial {
+                editorialRow
             } else {
-                AvatarView(avatar: message.user.avatar, name: message.user.name, size: 26)
-                bubbleColumn
-                Spacer(minLength: 48)
+                liquidGlassRow
             }
         }
-        .frame(maxWidth: .infinity, alignment: isOwn ? .trailing : .leading)
         .contentShape(Rectangle())
         .zIndex(showReactions ? 10 : 0)
         .onHover { hovering in
@@ -362,18 +442,86 @@ private struct ChatMessageBubbleRow: View {
         }
     }
 
+    private var editorialRow: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if !isGroupedWithPrevious {
+                HStack(spacing: 6) {
+                    Text(isOwn ? "ты" : message.user.name)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(isOwn ? AppPalette.accent : palette.foreground.opacity(0.92))
+                    if !isOwn {
+                        Circle()
+                            .fill(AppPalette.success.opacity(0.85))
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .padding(.bottom, 1)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(message.text)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.foreground.opacity(isOwn ? 0.88 : 0.96))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 4)
+
+                Text(Self.timeFormatter.string(from: message.date))
+                    .font(AppTypography.monoMicro)
+                    .foregroundStyle(palette.tertiary)
+                    .opacity(isRowHovered ? 1 : 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isRowHovered ? palette.hoverSurface : Color.clear)
+            )
+            .padding(.horizontal, -8)
+
+            reactionsRow
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .topTrailing) {
+            if showReactions {
+                quickReactionBar
+                    .fixedSize()
+                    .offset(y: -22)
+                    .onHover { hovering in
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            isBarHovered = hovering
+                        }
+                    }
+            }
+        }
+    }
+
+    private var liquidGlassRow: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if isOwn {
+                Spacer(minLength: 42)
+                bubbleColumn
+            } else {
+                if isGroupedWithPrevious {
+                    Color.clear.frame(width: 24, height: 1)
+                } else {
+                    AvatarView(avatar: message.user.avatar, name: message.user.name, size: 24)
+                }
+                bubbleColumn
+                Spacer(minLength: 42)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: isOwn ? .trailing : .leading)
+    }
+
     private var bubbleColumn: some View {
         VStack(alignment: isOwn ? .trailing : .leading, spacing: 3) {
-            if !isOwn {
-                HStack(spacing: 5) {
-                    Text(message.user.name)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.secondary)
-                    Text(Self.timeFormatter.string(from: message.date))
-                        .font(.system(size: 10))
-                        .foregroundStyle(palette.secondary.opacity(0.75))
-                }
-                .padding(.leading, 4)
+            if !isOwn && !isGroupedWithPrevious {
+                Text(message.user.name)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+                    .padding(.leading, 4)
             }
 
             HStack(alignment: .bottom, spacing: 6) {
@@ -383,61 +531,33 @@ private struct ChatMessageBubbleRow: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if isOwn {
+                if isRowHovered {
                     Text(Self.timeFormatter.string(from: message.date))
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Color.white.opacity(0.70))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(isOwn ? Color.white.opacity(0.75) : palette.tertiary)
                         .padding(.bottom, 1)
+                        .transition(.opacity)
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7.5)
             .background {
                 if isOwn {
-                    bubbleShape.fill(AppPalette.accentGradient)
+                    bubbleShape
+                        .fill(palette.ownBubbleBg)
+                        .overlay(
+                            bubbleShape.strokeBorder(palette.specularBorder, lineWidth: 0.75)
+                        )
                 } else {
                     bubbleShape
-                        .fill(palette.otherBubble)
+                        .fill(palette.otherBubble.opacity(0.76))
                         .overlay(
-                            bubbleShape.strokeBorder(palette.border, lineWidth: 0.8)
+                            bubbleShape.strokeBorder(palette.border, lineWidth: 0.7)
                         )
-                        .shadow(color: palette.shadow, radius: 4, x: 0, y: 1)
                 }
             }
 
-            if !sortedReactions.isEmpty {
-                HStack(spacing: 4) {
-                    ForEach(sortedReactions, id: \.emoji) { item in
-                        let reacted = item.users.contains(currentUserId)
-                        Button {
-                            onToggleReaction(item.emoji)
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text(item.emoji)
-                                    .font(.system(size: 11))
-                                Text("\(item.users.count)")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(reacted ? AppPalette.accent : palette.secondary)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                Capsule()
-                                    .fill(reacted ? AppPalette.accent.opacity(0.18) : palette.surfaceMuted)
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(reacted ? AppPalette.accent.opacity(0.55) : palette.border, lineWidth: 0.8)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser)
-                        .opacity(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser ? 0.5 : 1.0)
-                        .help(reacted ? "убрать реакцию" : (myReactionCount >= RoomStore.maxReactionsPerUser ? "максимум 3 реакции" : "поставить реакцию"))
-                    }
-                }
-                .padding(.top, 1)
-            }
+            reactionsRow
         }
         .overlay(alignment: isOwn ? .topTrailing : .topLeading) {
             if showReactions {
@@ -450,6 +570,43 @@ private struct ChatMessageBubbleRow: View {
                         }
                     }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var reactionsRow: some View {
+        if !sortedReactions.isEmpty {
+            HStack(spacing: 4) {
+                ForEach(sortedReactions, id: \.emoji) { item in
+                    let reacted = item.users.contains(currentUserId)
+                    Button {
+                        onToggleReaction(item.emoji)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(item.emoji)
+                                .font(.system(size: 11))
+                            Text("\(item.users.count)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(reacted ? AppPalette.accent : palette.secondary)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule()
+                                .fill(reacted ? AppPalette.accent.opacity(0.18) : palette.surfaceMuted)
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(reacted ? AppPalette.accent.opacity(0.55) : palette.border, lineWidth: 0.8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser)
+                    .opacity(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser ? 0.5 : 1.0)
+                    .help(reacted ? "убрать реакцию" : (myReactionCount >= RoomStore.maxReactionsPerUser ? "максимум 3 реакции" : "поставить реакцию"))
+                }
+            }
+            .padding(.top, 1)
         }
     }
 

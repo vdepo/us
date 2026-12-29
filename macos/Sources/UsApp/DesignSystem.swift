@@ -1,6 +1,20 @@
 import AppKit
 import SwiftUI
 
+enum VisualStyle: String, CaseIterable, Identifiable {
+    case liquidGlass
+    case editorial
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .liquidGlass: return "liquid glass"
+        case .editorial: return "editorial"
+        }
+    }
+}
+
 enum ThemeMode: String, CaseIterable, Identifiable {
     case dark
     case light
@@ -41,78 +55,128 @@ enum AppTypography {
 struct AppPalette {
     let colorScheme: ColorScheme
 
-    static let accent = Color(hex: 0x6373D6)
-    static let accentTop = Color(hex: 0x6B7CE0)
-    static let accentBottom = Color(hex: 0x4E5DB8)
+    static let accent = Color(hex: 0xE07A5F)
+    static let accentTop = Color(hex: 0xE88B72)
+    static let accentBottom = Color(hex: 0xC9644B)
 
     static let success = Color(hex: 0x30D158)
-    static let warning = Color(hex: 0xFF9F0A)
+    static let warning = Color(hex: 0xE8A85A)
     static let danger = Color(hex: 0xFF453A)
 
     var isDark: Bool { colorScheme == .dark }
 
     var background: Color {
-        isDark ? Color(hex: 0x0B0B0E) : Color(hex: 0xF3F4F6)
+        isDark ? Color(hex: 0x111216) : Color(hex: 0xF5F6F9)
     }
 
     var cinemaStage: Color {
-        isDark ? Color(hex: 0x050507) : Color(hex: 0x101114)
+        isDark ? Color(hex: 0x0B0C0F) : Color(hex: 0x0E0F13)
     }
 
     var foreground: Color {
-        isDark ? Color(hex: 0xECECEF) : Color(hex: 0x1C1F24)
+        isDark ? Color(hex: 0xF4F5F7) : Color(hex: 0x14161B)
     }
 
     var secondary: Color {
-        foreground.opacity(isDark ? 0.56 : 0.58)
+        foreground.opacity(isDark ? 0.54 : 0.54)
     }
 
     var tertiary: Color {
-        foreground.opacity(isDark ? 0.36 : 0.42)
+        foreground.opacity(isDark ? 0.34 : 0.40)
     }
 
     var surface: Color {
-        isDark ? Color(hex: 0x151519) : Color(hex: 0xFFFFFF)
+        isDark ? Color(hex: 0x181A20) : Color(hex: 0xFFFFFF)
     }
 
     var surfaceMuted: Color {
-        isDark ? Color(hex: 0x121216) : Color(hex: 0xECEEF2)
+        isDark ? Color.white.opacity(0.06) : Color(hex: 0x14161B).opacity(0.05)
     }
 
     var panelBackground: Color {
-        isDark ? Color(hex: 0x101014) : Color(hex: 0xECEEF2)
+        isDark ? Color(hex: 0x14161C) : Color(hex: 0xF0F2F6)
     }
 
     var cardSurface: Color {
-        isDark ? Color(hex: 0x16161B) : Color(hex: 0xFFFFFF)
+        isDark ? Color.white.opacity(0.055) : Color.white.opacity(0.84)
     }
 
     var hoverSurface: Color {
-        isDark ? Color.white.opacity(0.075) : Color(hex: 0x1C1F24).opacity(0.06)
+        isDark ? Color.white.opacity(0.075) : Color(hex: 0x14161B).opacity(0.055)
     }
 
     var accentSoft: Color {
-        AppPalette.accent.opacity(isDark ? 0.22 : 0.13)
+        Color(hex: isDark ? 0x5C8DFF : 0x326BFF).opacity(isDark ? 0.20 : 0.12)
+    }
+
+    var primaryButtonBg: Color {
+        isDark ? Color(hex: 0xF5F5F7) : Color(hex: 0x14161B)
+    }
+
+    var primaryButtonFg: Color {
+        isDark ? Color(hex: 0x111216) : Color.white
+    }
+
+    var activeSegmentBg: Color {
+        isDark ? Color.white.opacity(0.15) : Color.white.opacity(0.96)
+    }
+
+    var glassCardBg: Color {
+        isDark ? Color.white.opacity(0.055) : Color.white.opacity(0.82)
+    }
+
+    var glassControlBg: Color {
+        isDark ? Color.white.opacity(0.085) : Color(hex: 0x14161B).opacity(0.055)
+    }
+
+    var ownBubbleBg: Color {
+        isDark ? Color.white.opacity(0.16) : Color(hex: 0x14161B)
+    }
+
+    var ownBubbleFg: Color {
+        Color.white
+    }
+
+    var liquidAccentGradient: LinearGradient {
+        LinearGradient(
+            colors: isDark
+                ? [Color(hex: 0x5C8DFF), Color(hex: 0xFF8E5B)]
+                : [Color(hex: 0x326BFF), Color(hex: 0xFF7D42)],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
     }
 
     var ambientGlow: Color {
-        AppPalette.accent.opacity(isDark ? 0.16 : 0.10)
+        Color.white.opacity(isDark ? 0.06 : 0.04)
     }
 
     var inputBackground: Color {
-        isDark ? Color(hex: 0x16161B).opacity(0.92) : Color.white.opacity(0.90)
+        isDark ? Color.white.opacity(0.06) : Color.white.opacity(0.88)
     }
 
     var otherBubble: Color {
-        isDark ? Color(hex: 0x19191F) : Color(hex: 0xE2E5EC)
+        isDark ? Color.white.opacity(0.08) : Color(hex: 0x14161B).opacity(0.065)
     }
 
     var border: Color {
-        isDark ? Color.white.opacity(0.095) : Color(hex: 0x1C1F24).opacity(0.09)
+        isDark ? Color.white.opacity(0.10) : Color(hex: 0x14161B).opacity(0.085)
+    }
+
+    var specularBorder: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color.white.opacity(isDark ? 0.20 : 0.72),
+                Color.white.opacity(isDark ? 0.07 : 0.16),
+                Color.white.opacity(isDark ? 0.03 : 0.06)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
     var divider: Color {
-        isDark ? Color.white.opacity(0.065) : Color(hex: 0x1C1F24).opacity(0.08)
+        isDark ? Color.white.opacity(0.07) : Color(hex: 0x1C1F24).opacity(0.08)
     }
 
     var shadow: Color {
@@ -120,15 +184,15 @@ struct AppPalette {
     }
 
     var glassTint: Color {
-        isDark ? Color(hex: 0x16161B).opacity(0.42) : Color(hex: 0xF3F4F6).opacity(0.48)
+        isDark ? Color(hex: 0x18181B).opacity(0.46) : Color(hex: 0xF3F4F6).opacity(0.50)
     }
 
     var hudPillBackground: Color {
-        isDark ? Color(hex: 0x121216).opacity(0.76) : Color.white.opacity(0.82)
+        isDark ? Color(hex: 0x141417).opacity(0.78) : Color.white.opacity(0.84)
     }
 
     var toastTint: Color {
-        isDark ? Color(hex: 0x111115).opacity(0.84) : Color(hex: 0xF8F9FB).opacity(0.90)
+        isDark ? Color(hex: 0x121215).opacity(0.86) : Color(hex: 0xF8F9FB).opacity(0.90)
     }
 
     var toastBorder: Color {
@@ -164,23 +228,26 @@ struct AdaptiveGlassSurface<S: InsettableShape>: ViewModifier {
         if #available(macOS 26.0, *) {
             content
                 .glassEffect(.regular.tint(palette.glassTint), in: shape)
+                .overlay(
+                    shape.strokeBorder(palette.specularBorder, lineWidth: 0.75)
+                )
         } else {
             content
                 .background(.ultraThinMaterial, in: shape)
                 .background(palette.surface.opacity(prominent ? 0.82 : 0.68), in: shape)
                 .overlay(
-                    shape.strokeBorder(palette.border, lineWidth: 0.85)
+                    shape.strokeBorder(palette.specularBorder, lineWidth: 0.85)
                 )
-                .shadow(color: palette.shadow, radius: prominent ? 10 : 6, x: 0, y: 2)
+                .shadow(color: palette.shadow, radius: prominent ? 12 : 6, x: 0, y: 3)
         }
         #else
         content
             .background(.ultraThinMaterial, in: shape)
             .background(palette.surface.opacity(prominent ? 0.82 : 0.68), in: shape)
             .overlay(
-                shape.strokeBorder(palette.border, lineWidth: 0.85)
+                shape.strokeBorder(palette.specularBorder, lineWidth: 0.85)
             )
-            .shadow(color: palette.shadow, radius: prominent ? 10 : 6, x: 0, y: 2)
+            .shadow(color: palette.shadow, radius: prominent ? 12 : 6, x: 0, y: 3)
         #endif
     }
 }
@@ -235,6 +302,109 @@ extension View {
 
     func subtleHoverBackground(cornerRadius: CGFloat = 8) -> some View {
         modifier(SubtleHoverBackground(cornerRadius: cornerRadius))
+    }
+}
+
+struct LiquidArtAuraView: View {
+    let isDark: Bool
+    @State private var drift = false
+
+    var body: some View {
+        ZStack {
+            // Cobalt liquid lobe
+            Ellipse()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color(hex: 0x3872FF).opacity(isDark ? 0.42 : 0.72),
+                            Color(hex: 0x3872FF).opacity(isDark ? 0.12 : 0.22),
+                            Color.clear
+                        ],
+                        center: .center,
+                        startRadius: 8,
+                        endRadius: 110
+                    )
+                )
+                .frame(width: 210, height: 150)
+                .offset(x: drift ? -24 : -42, y: drift ? -12 : 4)
+
+            // Tangerine liquid lobe
+            Ellipse()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color(hex: 0xFF7E42).opacity(isDark ? 0.36 : 0.68),
+                            Color(hex: 0xFFA866).opacity(isDark ? 0.10 : 0.22),
+                            Color.clear
+                        ],
+                        center: .center,
+                        startRadius: 8,
+                        endRadius: 105
+                    )
+                )
+                .frame(width: 200, height: 145)
+                .offset(x: drift ? 38 : 22, y: drift ? 8 : -8)
+
+            // Soft white optical core
+            Circle()
+                .fill(Color.white.opacity(isDark ? 0.08 : 0.55))
+                .frame(width: 96, height: 96)
+        }
+        .blur(radius: 28)
+        .allowsHitTesting(false)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 7.5).repeatForever(autoreverses: true)) {
+                drift = true
+            }
+        }
+    }
+}
+
+struct PartnerStickerBadge: View {
+    let user: UserProfile
+    let isPartner: Bool
+    let angle: Double
+    let isDark: Bool
+
+    @State private var isHovered = false
+
+    private var tintBg: Color {
+        if isDark {
+            return isPartner ? Color(hex: 0x2A232B) : Color(hex: 0x262520)
+        }
+        return isPartner ? Color(hex: 0xFFE8EC) : Color(hex: 0xFFF6D6)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            AvatarView(avatar: user.avatar, name: user.name, size: 20, showPulse: false)
+            Text(user.name)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(isDark ? Color.white.opacity(0.92) : Color(hex: 0x1A1A1A))
+                .lineLimit(1)
+            if isPartner {
+                Circle()
+                    .fill(AppPalette.success)
+                    .frame(width: 6, height: 6)
+            }
+        }
+        .padding(.leading, 5)
+        .padding(.trailing, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(tintBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.white.opacity(isDark ? 0.24 : 0.96), lineWidth: isDark ? 1.5 : 2.5)
+                )
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.34 : 0.12), radius: isHovered ? 12 : 7, x: 0, y: isHovered ? 6 : 3)
+        .rotationEffect(.degrees(isHovered ? 0 : angle))
+        .scaleEffect(isHovered ? 1.05 : 1.0)
+        .offset(y: isHovered ? -2 : 0)
+        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isHovered)
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -296,13 +466,20 @@ struct WindowFullscreenObserver: NSViewRepresentable {
     final class Coordinator {
         var onChange: (Bool) -> Void
         private weak var observedWindow: NSWindow?
-        private var tokens: [NSObjectProtocol] = []
+        private nonisolated(unsafe) var tokens: [NSObjectProtocol] = []
         private var currentMiniMode: Bool = false
         private var savedNormalFrame: NSRect?
         private var savedMiniFrame: NSRect?
 
         init(onChange: @escaping (Bool) -> Void) {
             self.onChange = onChange
+        }
+
+        deinit {
+            let nc = NotificationCenter.default
+            for token in tokens {
+                nc.removeObserver(token)
+            }
         }
 
         func attach(to window: NSWindow?) {
@@ -544,28 +721,45 @@ struct AvatarView: View {
     let avatar: String
     let name: String
     var size: CGFloat = 28
+    var showPulse: Bool = false
+
+    @State private var pulseActive = false
 
     var body: some View {
-        Group {
-            if let img = Self.decodeDataURL(avatar) {
-                Image(nsImage: img)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ZStack {
-                    Circle()
-                        .fill(backgroundColor.gradient)
-                    Text(displaySymbol)
-                        .font(.system(size: size * 0.50, weight: .semibold))
-                        .foregroundStyle(.white)
+        ZStack {
+            if showPulse {
+                Circle()
+                    .stroke(AppPalette.accent.opacity(pulseActive ? 0.0 : 0.65), lineWidth: 1.5)
+                    .frame(width: size + 6, height: size + 6)
+                    .scaleEffect(pulseActive ? 1.24 : 0.96)
+                    .animation(.easeOut(duration: 1.8).repeatForever(autoreverses: false), value: pulseActive)
+                    .onAppear { pulseActive = true }
+            }
+
+            Group {
+                if let img = Self.decodeDataURL(avatar) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(backgroundColor.gradient)
+                        Text(displaySymbol)
+                            .font(.system(size: size * 0.50, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
                 }
             }
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+            .overlay(
+                Circle().stroke(
+                    showPulse ? AppPalette.accent.opacity(0.85) : Color.white.opacity(0.22),
+                    lineWidth: showPulse ? 1.25 : 0.85
+                )
+            )
         }
-        .frame(width: size, height: size)
-        .clipShape(Circle())
-        .overlay(
-            Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.85)
-        )
     }
 
     private var backgroundColor: Color {
@@ -585,14 +779,28 @@ struct AvatarView: View {
         return first.map { String($0).uppercased() } ?? "?"
     }
 
+    private static let decodedImageCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
     private static func decodeDataURL(_ raw: String) -> NSImage? {
         guard raw.hasPrefix("data:image/"),
               let comma = raw.firstIndex(of: ",") else {
             return nil
         }
+        let key = raw as NSString
+        if let cached = decodedImageCache.object(forKey: key) {
+            return cached
+        }
         let b64 = String(raw[raw.index(after: comma)...])
-        guard let data = Data(base64Encoded: b64) else { return nil }
-        return NSImage(data: data)
+        guard let data = Data(base64Encoded: b64),
+              let image = NSImage(data: data) else {
+            return nil
+        }
+        decodedImageCache.setObject(image, forKey: key)
+        return image
     }
 
     private static func colorForName(_ name: String) -> Color {

@@ -28,10 +28,20 @@ Lightweight self-hosted watch-together app for two — native macOS client (`Swi
 
 ### Требования
 
-- **Клиент:** macOS 15+ (Apple Silicon)
-- **Сервер:** Docker или Go 1.24+ (Linux / macOS / Windows)
+- **Клиент:** macOS 15+ (Apple Silicon), Windows или Linux (Tauri v2, `desktop/`)
+- **Сервер:** бесплатный деплой на Render, либо Docker / Go 1.24+ (Linux / macOS / Windows)
 
-### Быстрый старт
+### Бесплатный запуск за 2 минуты (без VPS)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/vdepo/us)
+
+1. Нажми **Deploy to Render** — сервер соберётся из `server/Dockerfile` на бесплатном тарифе, `ROOM_SECRET` сгенерируется автоматически (посмотреть его можно во вкладке **Environment**).
+2. Скопируй выданный адрес (`https://....onrender.com`) и `ROOM_SECRET` в настройки `us` (macOS, Windows или Linux).
+3. Нажми **Скопировать приглашение** (`us://...`) и отправь партнёру — ему достаточно вставить ссылку в настройках.
+
+> На бесплатном тарифе Render сервер засыпает после 15 минут простоя (первое подключение занимает ~30–50 сек); во время просмотра активный WebSocket держит его онлайн.
+
+### Быстрый старт (self-hosted)
 
 **Сервер (Docker Compose):**
 ```bash
@@ -54,7 +64,7 @@ PORT=8765 ROOM_SECRET=your-secret ./bin/us-server
 
 - [x] **Спецификация протокола:** единый HTTP/WS контракт ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)).
 - [x] **CI и авто-релизы:** GitHub Actions (`ubuntu-latest`, `macos-latest`, `windows-latest`) для тестов и сборки артефактов.
-- [ ] **Клиент под Windows и Linux:** тонкая WebView-оболочка поверх [`docs/PROTOCOL.md`](docs/PROTOCOL.md) без переписывания серверной логики.
+- [x] **Клиент под Windows и Linux:** Tauri v2 (`desktop/`) поверх [`docs/PROTOCOL.md`](docs/PROTOCOL.md) с общим JS-мостом `shared/direct_site_bridge.js`.
 - [ ] **Демо-гиф и доп. скриншоты** (мини-окно, очередь, редактор оверлеев).
 
 ### Баг-репорты и связь
@@ -80,10 +90,20 @@ PORT=8765 ROOM_SECRET=your-secret ./bin/us-server
 
 ## Requirements
 
-- **Client:** macOS 15+ (Apple Silicon)
-- **Server:** Docker or Go 1.24+ (Linux / macOS / Windows)
+- **Client:** macOS 15+ (Apple Silicon), Windows, or Linux (Tauri v2, `desktop/`)
+- **Server:** free Render deploy, or Docker / Go 1.24+ (Linux / macOS / Windows)
 
-## Quick Start
+## Free 2-Minute Deploy (No VPS)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/vdepo/us)
+
+1. Click **Deploy to Render** — the server builds from `server/Dockerfile` on the free tier and auto-generates `ROOM_SECRET` (visible under **Environment**).
+2. Paste your `https://....onrender.com` URL and `ROOM_SECRET` into the `us` app (macOS, Windows, or Linux).
+3. Click **Copy invite** (`us://...`) and send it to your partner to paste in Settings.
+
+> On Render's free tier, the service spins down after 15 minutes of inactivity (~30–50 s cold start); an active WebSocket keeps it awake while watching.
+
+## Quick Start (Self-Hosted)
 
 ### 1. Run the server
 
@@ -120,7 +140,7 @@ open macos/dist/us.app
 
 - [x] **Protocol specification:** documented HTTP/WS contract in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 - [x] **CI & automated releases:** GitHub Actions matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`).
-- [ ] **Windows & Linux desktop client:** thin WebView client built on [`docs/PROTOCOL.md`](docs/PROTOCOL.md) sharing the same Go server.
+- [x] **Windows & Linux desktop client:** Tauri v2 client (`desktop/`) built on [`docs/PROTOCOL.md`](docs/PROTOCOL.md) sharing `shared/direct_site_bridge.js`.
 - [ ] **Demo GIF & extra screenshots** (mini-window, queue, overlay editor).
 
 ## Bug Reports & Contact

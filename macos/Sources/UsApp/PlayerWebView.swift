@@ -35,6 +35,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     var onProgress: ((Double, Double, Bool, String?) -> Void)?
     var onSyncStatus: ((SyncStatus, Double) -> Void)?
     var onMuteChanged: ((Bool) -> Void)?
+    var onWebContentProcessTerminated: (() -> Void)?
     private(set) var isWebInputFocused: Bool = false
 
     private var mode: Mode = .serverPlayer
@@ -53,7 +54,13 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         }
         switch mode {
         case .directSite:
-            return directReady && currentDirectURL == directURL(for: media)
+            guard directReady, currentDirectURL == directURL(for: media) else {
+                return false
+            }
+            if !media.videoId.isEmpty, let activeURL = webView?.url?.absoluteString {
+                return activeURL.contains(media.videoId)
+            }
+            return true
         case .serverPlayer:
             return apiReady
         }
@@ -267,6 +274,14 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         }
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        apiReady = false
+        directReady = false
+        isWebInputFocused = false
+        onVideoHookedChange?(false)
+        onWebContentProcessTerminated?()
+    }
+
     private func directURL(for media: MediaSource) -> URL? {
         switch media.provider {
         case .youtube:
@@ -409,5 +424,10 @@ struct PlayerWebView: NSViewRepresentable {
         if let playerURL {
             bridge.configureServerPlayerURL(playerURL)
         }
+    }
+
+    static func dismantleNSView(_ webView: WKWebView, coordinator: ()) {
+        webView.navigationDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "usPlayer")
     }
 }

@@ -730,9 +730,15 @@ func (h *Hub) handleQueuePlayNext(c *Client, msg IncomingMessage) {
 			h.mu.Unlock()
 			return
 		}
-		if msg.Seq > 0 && msg.Seq < h.mediaSeq {
-			h.mu.Unlock()
-			return
+		if msg.Seq > 0 {
+			if c != h.lastMutator && msg.Seq < h.mediaSeq {
+				h.mu.Unlock()
+				return
+			}
+			if c == h.lastMutator && msg.Seq < h.lastMutatorBaseSeq {
+				h.mu.Unlock()
+				return
+			}
 		}
 	}
 

@@ -328,13 +328,19 @@ input:focus {
   font-size: 12px;
 }
 
-.login-row, .modal-actions {
+.login-row, .invite-row, .modal-actions {
   display: flex;
   gap: 8px;
   justify-content: flex-end;
 }
 
-.login-row {
+.login-row, .invite-row {
   justify-content: flex-start;
   padding-top: 4px;
+}
+
+.invite-status {
+  min-height: 14px;
+  font-size: 11px;
+  color: var(--muted);
 }

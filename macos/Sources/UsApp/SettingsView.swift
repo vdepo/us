@@ -34,6 +34,7 @@ struct SettingsView: View {
     @State private var youtubeSignedIn: Bool = false
     @State private var activeLoginProvider: AccountProvider?
     @State private var showClearConfirm: Bool = false
+    @State private var inviteFeedback: String? = nil
 
     private var palette: AppPalette {
         AppPalette(colorScheme: colorScheme)
@@ -47,33 +48,115 @@ struct SettingsView: View {
         AvatarStyleHelper.parse(avatar).symbol
     }
 
+    private var trimmedAddress: String {
+        address.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isAddressValid: Bool {
+        trimmedAddress.isEmpty || ServerEndpoint.parse(address: trimmedAddress, secret: secret) != nil
+    }
+
+    private var connectionStatusColor: Color {
+        switch store.connectionState {
+        case .connected: return AppPalette.success
+        case .connecting: return AppPalette.warning
+        case .disconnected: return palette.secondary
+        case .error: return AppPalette.danger
+        }
+    }
+
+    private var inviteControlsRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    let raw = NSPasteboard.general.string(forType: .string) ?? ""
+                    if let invite = ServerEndpoint.parseInvite(raw) {
+                        address = invite.address
+                        secret = invite.secret
+                        inviteFeedback = "приглашение вставлено"
+                    } else {
+                        inviteFeedback = "в буфере нет us:// ссылки"
+                    }
+                } label: {
+                    Label("вставить приглашение", systemImage: "doc.on.clipboard")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.foreground)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.surfaceMuted, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    if let invite = ServerEndpoint.parse(address: trimmedAddress, secret: secret)?.inviteURLString {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(invite, forType: .string)
+                        inviteFeedback = "приглашение скопировано"
+                    } else {
+                        inviteFeedback = "сначала укажи адрес сервера"
+                    }
+                } label: {
+                    Label("скопировать приглашение", systemImage: "link")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.foreground)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.surfaceMuted, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmedAddress.isEmpty || !isAddressValid)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 2)
+
+            if let inviteFeedback {
+                Text(inviteFeedback)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.secondary)
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack {
                         Text("настройки")
-                            .font(AppTypography.sheetTitle)
+                            .font(.system(size: 19, weight: .semibold, design: .rounded))
                             .foregroundStyle(palette.foreground)
                         Spacer()
 
-                        HStack(spacing: 3) {
+                        HStack(spacing: 2) {
                             ForEach(SettingsTab.allCases) { tab in
                                 let isSelected = activeTab == tab
                                 Button {
                                     recordingAction = nil
-                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                                         activeTab = tab
                                     }
                                 } label: {
                                     Text(tab.label)
                                         .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                                        .foregroundStyle(isSelected ? Color.white : palette.foreground.opacity(0.8))
+                                        .foregroundStyle(isSelected ? palette.foreground : palette.secondary)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 5)
                                         .background(
-                                            Capsule()
-                                                .fill(isSelected ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(Color.clear))
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(isSelected ? palette.activeSegmentBg : Color.clear)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        .strokeBorder(isSelected ? AnyShapeStyle(palette.specularBorder) : AnyShapeStyle(Color.clear), lineWidth: 0.7)
+                                                )
                                         )
                                 }
                                 .buttonStyle(.plain)
@@ -81,9 +164,12 @@ struct SettingsView: View {
                         }
                         .padding(3)
                         .background(
-                            Capsule()
-                                .fill(palette.surfaceMuted)
-                                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.glassCardBg)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.75)
+                                )
                         )
                     }
 
@@ -91,63 +177,151 @@ struct SettingsView: View {
                         shortcutsSettingsSection
                     } else {
 
-                    // Theme selector
-                    VStack(alignment: .leading, spacing: 8) {
-                        sectionLabel("тема")
-                        HStack(spacing: 4) {
-                            ForEach(ThemeMode.allCases) { mode in
-                                let isSelected = store.themeMode == mode
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        store.themeMode = mode
+                    // Appearance card (Theme + Visual Style)
+                    settingsCard("внешний вид") {
+                        HStack(spacing: 12) {
+                            Text("тема")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.foreground.opacity(0.9))
+                            Spacer()
+                            HStack(spacing: 2) {
+                                ForEach(ThemeMode.allCases) { mode in
+                                    let isSelected = store.themeMode == mode
+                                    Button {
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                            store.themeMode = mode
+                                        }
+                                    } label: {
+                                        Text(mode.label)
+                                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                            .foregroundStyle(isSelected ? palette.foreground : palette.secondary)
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(isSelected ? palette.activeSegmentBg : Color.clear)
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                            .strokeBorder(isSelected ? AnyShapeStyle(palette.specularBorder) : AnyShapeStyle(Color.clear), lineWidth: 0.7)
+                                                    )
+                                            )
                                     }
-                                } label: {
-                                    Text(mode.label)
-                                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                                        .foregroundStyle(isSelected ? Color.white : palette.foreground.opacity(0.8))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            Capsule()
-                                                .fill(isSelected ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(Color.clear))
-                                        )
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
+                            .padding(3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Color.black.opacity(palette.isDark ? 0.28 : 0.05))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .strokeBorder(palette.border, lineWidth: 0.65)
+                                    )
+                            )
                         }
-                        .padding(3)
-                        .background(
-                            Capsule()
-                                .fill(palette.surfaceMuted)
-                                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
-                        )
+
+                        Divider().opacity(0.35)
+
+                        HStack(spacing: 12) {
+                            Text("стиль")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.foreground.opacity(0.9))
+                            Spacer()
+                            HStack(spacing: 2) {
+                                ForEach(VisualStyle.allCases) { style in
+                                    let isSelected = store.visualStyle == style
+                                    Button {
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                            store.visualStyle = style
+                                        }
+                                    } label: {
+                                        Text(style.label)
+                                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                            .foregroundStyle(isSelected ? palette.foreground : palette.secondary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(isSelected ? palette.activeSegmentBg : Color.clear)
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                            .strokeBorder(isSelected ? AnyShapeStyle(palette.specularBorder) : AnyShapeStyle(Color.clear), lineWidth: 0.7)
+                                                    )
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Color.black.opacity(palette.isDark ? 0.28 : 0.05))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .strokeBorder(palette.border, lineWidth: 0.65)
+                                    )
+                            )
+                        }
                     }
 
-                    // Server settings
-                    VStack(alignment: .leading, spacing: 10) {
-                        sectionLabel("сервер (tailscale ip:порт)")
+                    // Server settings card
+                    settingsCard("подключение") {
+                        HStack(spacing: 6) {
+                            Text("сервер (https://... или host:порт)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.secondary)
+                            Spacer()
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(connectionStatusColor)
+                                    .frame(width: 6, height: 6)
+                                    .shadow(color: connectionStatusColor.opacity(0.6), radius: 3)
+                                Text(store.connectionState.label)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(palette.secondary)
+                            }
+                        }
                         styledField {
-                            TextField("100.x.y.z:8765", text: $address)
+                            TextField("https://us.onrender.com или host:8765", text: $address)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 13))
+                                .onChange(of: address) { _, newValue in
+                                    if newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("us://"),
+                                       let invite = ServerEndpoint.parseInvite(newValue) {
+                                        address = invite.address
+                                        if !invite.secret.isEmpty {
+                                            secret = invite.secret
+                                        }
+                                        inviteFeedback = "приглашение распознано"
+                                    }
+                                }
                         }
 
-                        sectionLabel("секрет комнаты (необязательно)")
+                        if !isAddressValid {
+                            Text("неверный формат — укажи ip:порт, https://адрес или us://ссылку")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(AppPalette.danger)
+                        }
+
+                        Text("секрет комнаты (необязательно)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.secondary)
+                            .padding(.top, 2)
                         styledField {
                             SecureField("оставь пустым если не задан", text: $secret)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 13))
                         }
+
+                        inviteControlsRow
                     }
 
-                    // Profile settings
-                    VStack(alignment: .leading, spacing: 10) {
-                        sectionLabel("профиль")
-
-                        HStack(alignment: .top, spacing: 12) {
+                    // Profile settings card
+                    settingsCard("профиль") {
+                        HStack(alignment: .top, spacing: 14) {
                             AvatarView(avatar: avatar, name: nickname, size: 52)
 
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 9) {
                                 styledField {
                                     TextField("ник", text: $nickname)
                                         .textFieldStyle(.plain)
@@ -165,11 +339,11 @@ struct SettingsView: View {
                                                 .frame(width: 26, height: 26)
                                                 .background(
                                                     Circle()
-                                                        .fill(selected ? AppPalette.accent.opacity(0.22) : Color.clear)
+                                                        .fill(selected ? palette.activeSegmentBg : Color.clear)
                                                 )
                                                 .overlay(
                                                     Circle()
-                                                        .strokeBorder(selected ? AppPalette.accent : Color.clear, lineWidth: 1.2)
+                                                        .strokeBorder(selected ? AnyShapeStyle(palette.specularBorder) : AnyShapeStyle(Color.clear), lineWidth: 1)
                                                 )
                                         }
                                         .buttonStyle(.plain)
@@ -180,13 +354,16 @@ struct SettingsView: View {
                                     } label: {
                                         Text("фото...")
                                             .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(palette.foreground)
+                                            .foregroundStyle(palette.foreground.opacity(0.9))
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 5)
                                             .background(
-                                                Capsule()
-                                                    .fill(palette.surfaceMuted)
-                                                    .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .fill(palette.glassControlBg)
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .strokeBorder(palette.specularBorder, lineWidth: 0.7)
+                                                    )
                                             )
                                     }
                                     .buttonStyle(.plain)
@@ -209,19 +386,22 @@ struct SettingsView: View {
                                             } label: {
                                                 Circle()
                                                     .fill(swatch.gradient)
-                                                    .frame(width: 18, height: 18)
+                                                    .frame(width: 17, height: 17)
                                                     .overlay(
                                                         Circle()
                                                             .strokeBorder(selected ? Color.white : Color.clear, lineWidth: 1.8)
                                                     )
-                                                    .shadow(color: selected ? swatch.opacity(0.6) : .clear, radius: 3)
+                                                    .shadow(color: selected ? swatch.opacity(0.55) : .clear, radius: 3)
                                             }
                                             .buttonStyle(.plain)
                                         }
 
+                                        Spacer(minLength: 4)
+
                                         ColorPicker("", selection: $customBgColor, supportsOpacity: false)
                                             .labelsHidden()
-                                            .frame(width: 22, height: 22)
+                                            .scaleEffect(0.88)
+                                            .frame(width: 24, height: 20)
                                             .help("выбрать свой цвет фона")
                                             .onChange(of: customBgColor) { _, newColor in
                                                 if let hex = AvatarStyleHelper.hexString(from: newColor) {
@@ -231,7 +411,7 @@ struct SettingsView: View {
                                                 }
                                             }
                                     }
-                                    .padding(.top, 2)
+                                    .padding(.top, 1)
                                 }
                             }
                         }
@@ -272,11 +452,18 @@ struct SettingsView: View {
                                 dismiss()
                             } label: {
                                 Text("настроить")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.foreground.opacity(0.92))
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 5)
-                                    .background(Capsule().fill(AppPalette.accentGradient))
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(palette.glassControlBg)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .strokeBorder(palette.specularBorder, lineWidth: 0.7)
+                                            )
+                                    )
                             }
                             .buttonStyle(.plain)
                         }
@@ -388,14 +575,17 @@ struct SettingsView: View {
                     dismiss()
                 } label: {
                     Text("отмена")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(palette.foreground.opacity(0.85))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
                         .background(
-                            Capsule()
-                                .fill(palette.surfaceMuted)
-                                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(palette.glassControlBg)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.75)
+                                )
                         )
                 }
                 .buttonStyle(.plain)
@@ -411,21 +601,24 @@ struct SettingsView: View {
                     dismiss()
                 } label: {
                     Text("сохранить")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.primaryButtonFg)
+                        .padding(.horizontal, 18)
                         .padding(.vertical, 7)
                         .background(
-                            Capsule()
-                                .fill(AppPalette.accentGradient)
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(palette.primaryButtonBg)
                         )
+                        .shadow(color: Color.black.opacity(palette.isDark ? 0.28 : 0.10), radius: 6, y: 2)
                 }
                 .buttonStyle(.plain)
+                .disabled(!isAddressValid)
+                .opacity(isAddressValid ? 1.0 : 0.45)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
-            .background(palette.background)
+            .background(.ultraThinMaterial)
         }
         .background(
             ShortcutCaptureOverlay(
@@ -441,8 +634,23 @@ struct SettingsView: View {
                 }
             )
         )
-        .frame(width: 460, height: 610)
-        .background(palette.background)
+        .frame(width: 470, height: 620)
+        .background {
+            ZStack {
+                palette.background
+                Rectangle().fill(.ultraThinMaterial).opacity(palette.isDark ? 0.55 : 0.85)
+                RadialGradient(
+                    colors: [
+                        Color.white.opacity(palette.isDark ? 0.065 : 0.35),
+                        Color.clear
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.0),
+                    startRadius: 10,
+                    endRadius: 340
+                )
+            }
+            .ignoresSafeArea()
+        }
         .foregroundStyle(palette.foreground)
         .confirmationDialog(
             "очистить плеер?",
@@ -526,17 +734,17 @@ struct SettingsView: View {
                 activeLoginProvider = provider
             } label: {
                 Text(isSignedIn ? "открыть" : "войти")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(isSignedIn ? palette.foreground : .white)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.foreground.opacity(0.92))
                     .padding(.horizontal, 11)
                     .padding(.vertical, 5)
                     .background(
-                        Capsule()
-                            .fill(isSignedIn ? AnyShapeStyle(palette.surfaceMuted) : AnyShapeStyle(AppPalette.accentGradient))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(isSignedIn ? palette.border : Color.clear, lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(palette.glassControlBg)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(palette.specularBorder, lineWidth: 0.7)
+                            )
                     )
             }
             .buttonStyle(.plain)
@@ -544,13 +752,31 @@ struct SettingsView: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(palette.inputBackground)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(palette.glassCardBg)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(palette.border, lineWidth: 0.85)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(palette.border, lineWidth: 0.75)
                 )
         )
+    }
+
+    private func settingsCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionLabel(title)
+            VStack(alignment: .leading, spacing: 10) {
+                content()
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(palette.glassCardBg)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(palette.specularBorder, lineWidth: 0.75)
+                    )
+            )
+        }
     }
 
     private func refreshAccountStatuses() async {

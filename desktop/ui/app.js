@@ -27,15 +27,71 @@
     localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
   }
 
+  function isLocalHost(host) {
+    const h = (host || "").toLowerCase();
+    if (!h) return true;
+    if (h === "localhost" || h.endsWith(".local") || h.includes(":")) return true;
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;
+    return false;
+  }
+
+  function parseInviteLink(raw) {
+    const trimmed = (raw || "").trim();
+    if (!/^(us|https?|wss?):\/\//i.test(trimmed)) return null;
+    try {
+      const normalized = trimmed.replace(/^us:\/\//i, "http://").replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+      const u = new URL(normalized);
+      if (!u.hostname) return null;
+      const secret = (u.searchParams.get("secret") || "").trim();
+      const explicitScheme = (u.searchParams.get("scheme") || "").toLowerCase();
+      let scheme;
+      if (/^(https|wss):\/\//i.test(trimmed)) {
+        scheme = "https";
+      } else if (/^(http|ws):\/\//i.test(trimmed)) {
+        scheme = "http";
+      } else if (explicitScheme === "http" || explicitScheme === "https") {
+        scheme = explicitScheme;
+      } else if (!u.port && !isLocalHost(u.hostname)) {
+        scheme = "https";
+      } else {
+        scheme = "http";
+      }
+      const address = scheme === "https" ? `https://${u.host}` : u.host;
+      return { address, secret };
+    } catch (_) {
+      return null;
+    }
+  }
+
   function parseEndpoint(rawAddress, rawSecret) {
     let addr = (rawAddress || "").trim();
+    let secret = (rawSecret || "").trim();
     if (!addr) return null;
-    if (!/^https?:\/\//i.test(addr)) addr = "http://" + addr;
+
+    if (/^us:\/\//i.test(addr)) {
+      const inv = parseInviteLink(addr);
+      if (!inv) return null;
+      addr = inv.address;
+      if (!secret) secret = inv.secret;
+    }
+
+    if (/^wss:\/\//i.test(addr)) {
+      addr = "https://" + addr.slice(6);
+    } else if (/^ws:\/\//i.test(addr)) {
+      addr = "http://" + addr.slice(5);
+    } else if (!/^https?:\/\//i.test(addr)) {
+      const authority = addr.split("/")[0];
+      const hasPort = (authority.includes(":") && !authority.startsWith("[")) || authority.includes("]:");
+      const hostOnly = authority.split(":")[0];
+      const proto = hasPort || isLocalHost(hostOnly) || !hostOnly.includes(".") ? "http://" : "https://";
+      addr = proto + addr;
+    }
+
     try {
       const u = new URL(addr);
+      if (!u.hostname) return null;
       const httpBase = `${u.protocol}//${u.host}`;
       const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
-      const secret = (rawSecret || "").trim();
       const wsUrl = new URL(`${wsProto}//${u.host}/ws`);
       if (secret) wsUrl.searchParams.set("secret", secret);
       return {
@@ -47,6 +103,19 @@
     } catch (_) {
       return null;
     }
+  }
+
+  function buildInviteLink(rawAddress, rawSecret) {
+    const ep = parseEndpoint(rawAddress, rawSecret);
+    if (!ep) return null;
+    const u = new URL(ep.httpBase);
+    const params = new URLSearchParams();
+    if (ep.secret) params.set("secret", ep.secret);
+    const isHTTPS = u.protocol === "https:";
+    const inferredHTTPS = !u.port && !isLocalHost(u.hostname);
+    if (isHTTPS !== inferredHTTPS) params.set("scheme", isHTTPS ? "https" : "http");
+    const qs = params.toString();
+    return `us://${u.host}${qs ? "?" + qs : ""}`;
   }
 
   const state = {
@@ -480,10 +549,24 @@
     });
   });
 
+  function setInviteStatus(text) {
+    const el = $("invite-status");
+    if (el) el.textContent = text || "";
+  }
+
+  function applyInviteInput(raw) {
+    const inv = parseInviteLink(raw);
+    if (!inv) return false;
+    $("cfg-server").value = inv.address;
+    if (inv.secret) $("cfg-secret").value = inv.secret;
+    return true;
+  }
+
   function openSettings() {
     $("cfg-server").value = state.cfg.server;
     $("cfg-secret").value = state.cfg.secret;
     $("cfg-name").value = state.cfg.name;
+    setInviteStatus("");
     state.modalOpen = true;
     settingsModal.classList.remove("hidden");
     syncPlayerBounds();
@@ -498,10 +581,60 @@
   $("settings-btn").addEventListener("click", openSettings);
   $("settings-cancel").addEventListener("click", closeSettings);
 
+  $("cfg-server").addEventListener("input", () => {
+    const val = $("cfg-server").value.trim();
+    if (/^us:\/\//i.test(val) && applyInviteInput(val)) {
+      setInviteStatus("приглашение распознано");
+    }
+  });
+
+  $("paste-invite-btn").addEventListener("click", async () => {
+    let text = "";
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        text = await navigator.clipboard.readText();
+      }
+    } catch (_) {}
+    if (!text) {
+      text = window.prompt("Вставь ссылку-приглашение (us://...):", "") || "";
+    }
+    if (applyInviteInput(text)) {
+      setInviteStatus("приглашение вставлено");
+    } else if (text.trim()) {
+      setInviteStatus("неверный формат us:// ссылки");
+    } else {
+      setInviteStatus("буфер обмена пуст");
+    }
+  });
+
+  $("copy-invite-btn").addEventListener("click", async () => {
+    const link = buildInviteLink($("cfg-server").value, $("cfg-secret").value);
+    if (!link) {
+      setInviteStatus("сначала укажи адрес сервера");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(link);
+      setInviteStatus("приглашение скопировано");
+    } catch (_) {
+      window.prompt("Скопируй приглашение:", link);
+      setInviteStatus("приглашение готово");
+    }
+  });
+
   $("settings-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    state.cfg.server = $("cfg-server").value.trim();
-    state.cfg.secret = $("cfg-secret").value.trim();
+    let server = $("cfg-server").value.trim();
+    let secret = $("cfg-secret").value.trim();
+    if (/^us:\/\//i.test(server)) {
+      const inv = parseInviteLink(server);
+      if (inv) {
+        server = inv.address;
+        if (!secret) secret = inv.secret;
+      }
+    }
+    state.cfg.server = server;
+    state.cfg.secret = secret;
     state.cfg.name = $("cfg-name").value.trim() || "guest";
     saveConfig(state.cfg);
     closeSettings();

@@ -404,35 +404,132 @@ struct ServerEndpoint {
     let wsURL: URL
     let secret: String
 
+    private static func isLocalHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower == "localhost" || lower.hasSuffix(".local") || lower.contains(":") {
+            return true
+        }
+        let parts = lower.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4, parts.allSatisfy({ part in
+            guard let n = Int(part), n >= 0, n <= 255 else { return false }
+            return String(n) == part
+        }) {
+            return true
+        }
+        return false
+    }
+
+    static func parseInvite(_ raw: String) -> (address: String, secret: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("us://") || lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("ws://") || lower.hasPrefix("wss://") else {
+            return nil
+        }
+
+        guard let comps = URLComponents(string: trimmed), let host = comps.host, !host.isEmpty else {
+            return nil
+        }
+        let querySecret = comps.queryItems?.first(where: { $0.name == "secret" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let explicitScheme = comps.queryItems?.first(where: { $0.name == "scheme" })?.value?.lowercased()
+
+        let scheme: String
+        if lower.hasPrefix("https://") || lower.hasPrefix("wss://") {
+            scheme = "https"
+        } else if lower.hasPrefix("http://") || lower.hasPrefix("ws://") {
+            scheme = "http"
+        } else if explicitScheme == "http" || explicitScheme == "https" {
+            scheme = explicitScheme!
+        } else if comps.port == nil && !isLocalHost(host) {
+            scheme = "https"
+        } else {
+            scheme = "http"
+        }
+
+        let hostPart = host.contains(":") ? "[\(host)]" : host
+        let hostWithPort = comps.port.map { "\(hostPart):\($0)" } ?? hostPart
+        let address = (scheme == "https") ? "https://\(hostWithPort)" : hostWithPort
+        return (address: address, secret: querySecret)
+    }
+
     static func parse(address: String, secret: String) -> ServerEndpoint? {
-        let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        var raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
 
+        if raw.lowercased().hasPrefix("us://") {
+            guard let invite = parseInvite(raw) else { return nil }
+            raw = invite.address
+            if effectiveSecret.isEmpty {
+                effectiveSecret = invite.secret
+            }
+        }
+
+        let lower = raw.lowercased()
         let withScheme: String
-        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
-            withScheme = raw
+        if lower.hasPrefix("https://") {
+            withScheme = "https://" + raw.dropFirst(8)
+        } else if lower.hasPrefix("http://") {
+            withScheme = "http://" + raw.dropFirst(7)
+        } else if lower.hasPrefix("wss://") {
+            withScheme = "https://" + raw.dropFirst(6)
+        } else if lower.hasPrefix("ws://") {
+            withScheme = "http://" + raw.dropFirst(5)
         } else {
-            withScheme = "http://\(raw)"
+            let authority = raw.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+            let hasPort = authority.contains(":") && !authority.hasPrefix("[") || authority.contains("]:")
+            let hostOnly = authority.split(separator: ":", maxSplits: 1).first.map(String.init) ?? authority
+            if hasPort || isLocalHost(hostOnly) || !hostOnly.contains(".") {
+                withScheme = "http://\(raw)"
+            } else {
+                withScheme = "https://\(raw)"
+            }
         }
 
-        guard let httpURL = URL(string: withScheme), httpURL.host != nil else {
+        guard let parsed = URLComponents(string: withScheme),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = parsed.host, !host.isEmpty else {
             return nil
         }
 
-        guard var wsComps = URLComponents(url: httpURL, resolvingAgainstBaseURL: false) else {
-            return nil
-        }
-        wsComps.scheme = (httpURL.scheme == "https") ? "wss" : "ws"
+        var baseComps = URLComponents()
+        baseComps.scheme = scheme
+        baseComps.host = host
+        baseComps.port = parsed.port
+
+        var wsComps = baseComps
+        wsComps.scheme = (scheme == "https") ? "wss" : "ws"
         wsComps.path = "/ws"
-        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSecret.isEmpty {
-            wsComps.queryItems = [URLQueryItem(name: "secret", value: trimmedSecret)]
-        } else {
-            wsComps.queryItems = nil
+        if !effectiveSecret.isEmpty {
+            wsComps.queryItems = [URLQueryItem(name: "secret", value: effectiveSecret)]
         }
 
-        guard let wsURL = wsComps.url else { return nil }
-        return ServerEndpoint(httpBaseURL: httpURL, wsURL: wsURL, secret: trimmedSecret)
+        guard let httpURL = baseComps.url, let wsURL = wsComps.url else { return nil }
+        return ServerEndpoint(httpBaseURL: httpURL, wsURL: wsURL, secret: effectiveSecret)
+    }
+
+    var inviteURLString: String? {
+        guard let comps = URLComponents(url: httpBaseURL, resolvingAgainstBaseURL: false),
+              let host = comps.host, !host.isEmpty else {
+            return nil
+        }
+        var invite = URLComponents()
+        invite.scheme = "us"
+        invite.host = host
+        invite.port = comps.port
+        var items: [URLQueryItem] = []
+        if !secret.isEmpty {
+            items.append(URLQueryItem(name: "secret", value: secret))
+        }
+        let isHTTPS = (comps.scheme?.lowercased() == "https")
+        let inferredHTTPS = (comps.port == nil && !Self.isLocalHost(host))
+        if isHTTPS != inferredHTTPS {
+            items.append(URLQueryItem(name: "scheme", value: isHTTPS ? "https" : "http"))
+        }
+        invite.queryItems = items.isEmpty ? nil : items
+        return invite.string
     }
 
     var playerURL: URL {

@@ -9,11 +9,13 @@ struct ContentView: View {
     @State private var showReactionsEditorPopover: Bool = false
     @State private var isHUDVisible: Bool = true
     @State private var hudHideTask: Task<Void, Never>?
+    @State private var lastHUDActivityDate: Date = .distantPast
     @State private var isTopBarHovered: Bool = false
     @State private var isFullscreenHUDHovered: Bool = false
     @State private var isFullscreenExitHovered: Bool = false
     @State private var isReactionBarHovered: Bool = false
-    @State private var isMiniControlsHovered: Bool = false
+    @State private var isMiniTopHovered: Bool = false
+    @State private var isMiniReactionsHovered: Bool = false
     @FocusState private var isURLFieldFocused: Bool
 
     private var palette: AppPalette {
@@ -26,7 +28,8 @@ struct ContentView: View {
             || isFullscreenHUDHovered
             || isFullscreenExitHovered
             || isReactionBarHovered
-            || isMiniControlsHovered
+            || isMiniTopHovered
+            || isMiniReactionsHovered
             || showHistoryPopover
             || showQueuePopover
             || showReactionsEditorPopover
@@ -45,9 +48,11 @@ struct ContentView: View {
                 SideChatPanelView(store: store, isFullscreen: store.isWindowFullscreen)
                     .transition(.move(edge: .leading))
 
-                Rectangle()
-                    .fill(palette.divider)
-                    .frame(width: 1)
+                if store.visualStyle == .editorial {
+                    Rectangle()
+                        .fill(palette.divider)
+                        .frame(width: 1)
+                }
             }
 
             ZStack {
@@ -198,9 +203,11 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if !store.isMiniMode && store.isChatVisible && store.fullscreenChatSide == .trailing {
-                Rectangle()
-                    .fill(palette.divider)
-                    .frame(width: 1)
+                if store.visualStyle == .editorial {
+                    Rectangle()
+                        .fill(palette.divider)
+                        .frame(width: 1)
+                }
 
                 SideChatPanelView(store: store, isFullscreen: store.isWindowFullscreen)
                     .transition(.move(edge: .trailing))
@@ -253,7 +260,10 @@ struct ContentView: View {
                 }
             }
         }
-        .onChange(of: showHistoryPopover) { _, _ in
+        .onChange(of: showHistoryPopover) { _, isOpen in
+            if isOpen {
+                store.flushPendingWatchHistory(forcePersist: false)
+            }
             scheduleHUDHideIfNeeded()
         }
         .onChange(of: showQueuePopover) { _, _ in
@@ -455,7 +465,20 @@ struct ContentView: View {
     }
 
     private var miniModeOverlay: some View {
-        VStack(spacing: 0) {
+        let playPauseHint: String = {
+            if let key = store.shortcut(for: .playPause)?.displayString {
+                return "пауза / воспроизвести (\(key))"
+            }
+            return "пауза / воспроизвести"
+        }()
+        let muteHint: String = {
+            if let key = store.shortcut(for: .toggleMute)?.displayString {
+                return store.isPlayerMuted ? "включить звук (\(key))" : "выключить звук (\(key))"
+            }
+            return store.isPlayerMuted ? "включить звук" : "выключить звук"
+        }()
+
+        return VStack(spacing: 0) {
             ZStack {
                 WindowDragArea()
 
@@ -465,14 +488,42 @@ struct ContentView: View {
                         .frame(width: 6, height: 6)
                         .shadow(color: statusColor.opacity(0.6), radius: 2)
 
-                    if let indicator = store.syncIndicator {
-                        Text(indicator.text)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .lineLimit(1)
-                    }
+                    MiniSyncLabelView(store: store)
 
                     Spacer(minLength: 4)
+
+                    if store.unreadCount > 0 {
+                        Button {
+                            store.toggleMiniMode()
+                            store.setChatVisible(true)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "bubble.left.fill")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text("\(min(store.unreadCount, 99))")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(AppPalette.accentGradient))
+                        }
+                        .buttonStyle(.plain)
+                        .help("непрочитанные в чате — развернуть")
+                    }
+
+                    Button {
+                        store.toggleMuteFromHotkey()
+                        registerHUDActivity()
+                    } label: {
+                        Image(systemName: store.isPlayerMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(store.isPlayerMuted ? AppPalette.warning : .white.opacity(0.92))
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.black.opacity(0.55)))
+                    }
+                    .buttonStyle(.plain)
+                    .help(muteHint)
 
                     Button {
                         store.togglePlayPauseFromHotkey()
@@ -485,7 +536,7 @@ struct ContentView: View {
                             .background(Circle().fill(Color.black.opacity(0.55)))
                     }
                     .buttonStyle(.plain)
-                    .help("пауза / воспроизвести (Space)")
+                    .help(playPauseHint)
 
                     Button {
                         store.toggleMiniMode()
@@ -515,7 +566,7 @@ struct ContentView: View {
             .allowsHitTesting(effectiveHUDVisible)
             .animation(.easeInOut(duration: 0.22), value: effectiveHUDVisible)
             .onHover { hovering in
-                isMiniControlsHovered = hovering
+                isMiniTopHovered = hovering
                 if hovering {
                     registerHUDActivity()
                 } else {
@@ -550,7 +601,7 @@ struct ContentView: View {
                 .allowsHitTesting(effectiveHUDVisible)
                 .animation(.easeInOut(duration: 0.22), value: effectiveHUDVisible)
                 .onHover { hovering in
-                    isMiniControlsHovered = hovering
+                    isMiniReactionsHovered = hovering
                     if hovering {
                         registerHUDActivity()
                     } else {
@@ -562,12 +613,17 @@ struct ContentView: View {
     }
 
     private func registerHUDActivity() {
-        hudHideTask?.cancel()
+        let now = Date()
         if !isHUDVisible {
+            lastHUDActivityDate = now
             withAnimation(.easeOut(duration: 0.18)) {
                 isHUDVisible = true
             }
+            scheduleHUDHideIfNeeded()
+            return
         }
+        guard now.timeIntervalSince(lastHUDActivityDate) >= 0.6 else { return }
+        lastHUDActivityDate = now
         scheduleHUDHideIfNeeded()
     }
 
@@ -591,13 +647,9 @@ struct ContentView: View {
             if isLeading {
                 fullscreenExitButton
                 fullscreenChatToggleButton
-                if let indicator = store.syncIndicator {
-                    syncStatusPill(text: indicator.text, tone: indicator.tone, isActive: indicator.isActive)
-                }
+                SyncStatusPillView(store: store, palette: palette, isVisible: visible)
             } else {
-                if let indicator = store.syncIndicator {
-                    syncStatusPill(text: indicator.text, tone: indicator.tone, isActive: indicator.isActive)
-                }
+                SyncStatusPillView(store: store, palette: palette, isVisible: visible)
                 fullscreenChatToggleButton
                 fullscreenExitButton
             }
@@ -622,12 +674,12 @@ struct ContentView: View {
         let visible = effectiveHUDVisible
 
         return HStack(spacing: 8) {
-            if let indicator = store.syncIndicator, !chatOnLeading {
-                syncStatusPill(text: indicator.text, tone: indicator.tone, isActive: indicator.isActive)
+            if !chatOnLeading {
+                SyncStatusPillView(store: store, palette: palette, isVisible: visible)
             }
             fullscreenExitButton
-            if let indicator = store.syncIndicator, chatOnLeading {
-                syncStatusPill(text: indicator.text, tone: indicator.tone, isActive: indicator.isActive)
+            if chatOnLeading {
+                SyncStatusPillView(store: store, palette: palette, isVisible: visible)
             }
         }
         .padding(.top, 38)
@@ -735,55 +787,17 @@ struct ContentView: View {
                             .lineLimit(1)
                     }
 
-                    Button {
-                        showHistoryPopover.toggle()
-                    } label: {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(store.watchHistory.isEmpty ? palette.secondary.opacity(0.55) : palette.secondary)
-                            .frame(width: 24, height: 24)
-                            .subtleHoverBackground(cornerRadius: 12)
-                    }
-                    .buttonStyle(.plain)
-                    .help("история просмотров")
-                    .popover(isPresented: $showHistoryPopover, arrowEdge: .bottom) {
-                        WatchHistoryPopoverView(
-                            store: store,
-                            isPresented: $showHistoryPopover,
-                            palette: palette
-                        )
-                    }
+                    WatchHistoryButtonView(
+                        store: store,
+                        showHistoryPopover: $showHistoryPopover,
+                        palette: palette
+                    )
 
-                    Button {
-                        showQueuePopover.toggle()
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "list.bullet")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(store.queue.isEmpty ? palette.secondary.opacity(0.55) : AppPalette.accent)
-                                .frame(width: 24, height: 24)
-                                .subtleHoverBackground(cornerRadius: 12)
-
-                            if !store.queue.isEmpty {
-                                Text("\(min(store.queue.count, 99))")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 3.5)
-                                    .padding(.vertical, 0.5)
-                                    .background(Capsule().fill(AppPalette.accent))
-                                    .offset(x: 4, y: -2)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .help("очередь видео (\(store.queue.count))")
-                    .popover(isPresented: $showQueuePopover, arrowEdge: .bottom) {
-                        QueuePopoverView(
-                            store: store,
-                            isPresented: $showQueuePopover,
-                            palette: palette
-                        )
-                    }
+                    QueueButtonView(
+                        store: store,
+                        showQueuePopover: $showQueuePopover,
+                        palette: palette
+                    )
 
                     Button {
                         store.addURLToQueue()
@@ -828,9 +842,7 @@ struct ContentView: View {
                 .adaptiveGlassCapsule()
 
                 // Compact sync status indicator (live drift / reconnect / synced)
-                if let indicator = store.syncIndicator {
-                    syncStatusPill(text: indicator.text, tone: indicator.tone, isActive: indicator.isActive)
-                }
+                SyncStatusPillView(store: store, palette: palette, isVisible: effectiveHUDVisible)
 
                 // Connection status + avatars pill
                 HStack(spacing: 7) {
@@ -839,7 +851,7 @@ struct ContentView: View {
                         .frame(width: 7, height: 7)
                         .shadow(color: statusColor.opacity(0.55), radius: 3)
 
-                    if store.syncIndicator == nil {
+                    if !store.hasActiveMedia {
                         Text(store.connectionState.label)
                             .font(AppTypography.caption)
                             .foregroundStyle(palette.secondary)
@@ -852,7 +864,7 @@ struct ContentView: View {
                                     .help(u.name)
                             }
                         }
-                        .padding(.leading, store.syncIndicator == nil ? 2 : 0)
+                        .padding(.leading, store.hasActiveMedia ? 0 : 2)
                     }
 
                     if case .error = store.connectionState {
@@ -904,8 +916,13 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule()
-                .keyboardShortcut("k", modifiers: .command)
-                .help(store.isChatExpanded ? "скрыть чат (⌘K)" : "открыть чат (⌘K)")
+                .help({
+                    let base = store.isChatExpanded ? "скрыть чат" : "открыть чат"
+                    if let key = store.shortcut(for: .toggleChat)?.displayString {
+                        return "\(base) (\(key))"
+                    }
+                    return base
+                }())
 
                 // Floating mini-window button (always-on-top)
                 Button {
@@ -954,39 +971,6 @@ struct ContentView: View {
         .frame(height: 54)
     }
 
-    private func syncStatusPill(text: String, tone: CinemaToastTone, isActive: Bool) -> some View {
-        let dotColor: Color = switch tone {
-        case .success: AppPalette.success
-        case .warning: AppPalette.warning
-        case .accent: AppPalette.accent
-        case .neutral: palette.secondary
-        }
-
-        return HStack(spacing: 6) {
-            if isActive {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.72)
-                    .tint(dotColor)
-                    .frame(width: 11, height: 11)
-            } else {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 6.5, height: 6.5)
-                    .shadow(color: dotColor.opacity(0.6), radius: 3)
-            }
-
-            Text(text)
-                .font(AppTypography.caption)
-                .foregroundStyle(palette.foreground.opacity(0.9))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .adaptiveGlassCapsule(prominent: true)
-        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-    }
-
     private var statusColor: Color {
         switch store.connectionState {
         case .connected: return AppPalette.success
@@ -996,17 +980,174 @@ struct ContentView: View {
     }
 }
 
+private struct SyncStatusPillView: View {
+    let store: RoomStore
+    let palette: AppPalette
+    let isVisible: Bool
+
+    private var partner: UserProfile? {
+        store.users.first(where: { $0.id != store.userId })
+    }
+
+    var body: some View {
+        if let indicator = store.syncIndicator {
+            let dotColor: Color = switch indicator.tone {
+            case .success: AppPalette.success
+            case .warning: AppPalette.warning
+            case .accent: AppPalette.accent
+            case .neutral: palette.secondary
+            }
+            let driftHelp: String = {
+                let raw = store.latestRawDriftSeconds
+                let sign = raw >= 0 ? "+" : "-"
+                let formatted = String(format: "%@%.2fс", sign, abs(raw))
+                return "отклонение \(formatted) · нажми для синхронизации"
+            }()
+
+            Button {
+                store.forceResyncNow()
+            } label: {
+                HStack(spacing: 7) {
+                    if indicator.isActive && isVisible {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.72)
+                            .tint(dotColor)
+                            .frame(width: 11, height: 11)
+                    } else {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 6.5, height: 6.5)
+                            .shadow(color: dotColor.opacity(0.6), radius: 3)
+                    }
+
+                    Text(indicator.text)
+                        .font(AppTypography.monoMicro)
+                        .foregroundStyle(palette.foreground.opacity(0.92))
+                        .lineLimit(1)
+
+                    if let partner {
+                        AvatarView(
+                            avatar: partner.avatar,
+                            name: partner.name,
+                            size: 18,
+                            showPulse: true
+                        )
+                    }
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, partner == nil ? 10 : 5)
+                .padding(.vertical, 5)
+                .adaptiveGlassCapsule(prominent: true)
+            }
+            .buttonStyle(.plain)
+            .help(driftHelp)
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+        }
+    }
+}
+
+private struct MiniSyncLabelView: View {
+    let store: RoomStore
+
+    var body: some View {
+        if let indicator = store.syncIndicator {
+            Button {
+                store.forceResyncNow()
+            } label: {
+                Text(indicator.text)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .help("нажми для синхронизации")
+        }
+    }
+}
+
+private struct WatchHistoryButtonView: View {
+    @Bindable var store: RoomStore
+    @Binding var showHistoryPopover: Bool
+    let palette: AppPalette
+
+    var body: some View {
+        Button {
+            showHistoryPopover.toggle()
+        } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(store.watchHistory.isEmpty ? palette.secondary.opacity(0.55) : palette.secondary)
+                .frame(width: 24, height: 24)
+                .subtleHoverBackground(cornerRadius: 12)
+        }
+        .buttonStyle(.plain)
+        .help("история просмотров")
+        .popover(isPresented: $showHistoryPopover, arrowEdge: .bottom) {
+            WatchHistoryPopoverView(
+                store: store,
+                isPresented: $showHistoryPopover,
+                palette: palette
+            )
+        }
+    }
+}
+
+private struct QueueButtonView: View {
+    @Bindable var store: RoomStore
+    @Binding var showQueuePopover: Bool
+    let palette: AppPalette
+
+    var body: some View {
+        Button {
+            showQueuePopover.toggle()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(store.queue.isEmpty ? palette.secondary.opacity(0.55) : AppPalette.accent)
+                    .frame(width: 24, height: 24)
+                    .subtleHoverBackground(cornerRadius: 12)
+
+                if !store.queue.isEmpty {
+                    Text("\(min(store.queue.count, 99))")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 3.5)
+                        .padding(.vertical, 0.5)
+                        .background(Capsule().fill(AppPalette.accent))
+                        .offset(x: 4, y: -2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help("очередь видео (\(store.queue.count))")
+        .popover(isPresented: $showQueuePopover, arrowEdge: .bottom) {
+            QueuePopoverView(
+                store: store,
+                isPresented: $showQueuePopover,
+                palette: palette
+            )
+        }
+    }
+}
+
 private struct EmptyCinemaView: View {
     @Bindable var store: RoomStore
     let palette: AppPalette
     @State private var didCopyInvite: Bool = false
+    @State private var clipboardVideoURL: String? = nil
 
     private var recentItems: [WatchHistoryItem] {
-        Array(store.watchHistory.prefix(3))
+        Array(store.watchHistory.prefix(4))
     }
 
     private var canSubmit: Bool {
         !store.urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var isLiquidGlass: Bool {
+        store.visualStyle == .liquidGlass
     }
 
     private var connectionDotColor: Color {
@@ -1021,115 +1162,100 @@ private struct EmptyCinemaView: View {
         ZStack {
             palette.background
 
-            // Subtle cinema ambient glow
-            RadialGradient(
-                colors: [
-                    palette.ambientGlow,
-                    AppPalette.accent.opacity(palette.isDark ? 0.045 : 0.03),
-                    Color.clear
-                ],
-                center: .center,
-                startRadius: 24,
-                endRadius: 380
-            )
-            .allowsHitTesting(false)
-
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 22) {
-                    // Brand + live room status + 1-click invite copy
-                    VStack(spacing: 12) {
-                        Text("us")
-                            .font(AppTypography.lobbyTitle)
-                            .tracking(1.4)
-                            .foregroundStyle(palette.foreground)
+                VStack(spacing: 24) {
+                    // Hero with Liquid Art iridescent aura + tactile die-cut partner stickers
+                    ZStack {
+                        if isLiquidGlass {
+                            LiquidArtAuraView(isDark: palette.isDark)
+                                .offset(y: 12)
+                        }
 
-                        HStack(spacing: 8) {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(connectionDotColor)
-                                    .frame(width: 7, height: 7)
-                                    .shadow(color: connectionDotColor.opacity(0.6), radius: 3)
-
-                                Text(connectionSummary)
-                                    .font(AppTypography.caption)
-                                    .foregroundStyle(palette.secondary)
-
-                                if case .error = store.connectionState {
-                                    Button {
-                                        store.connect()
-                                    } label: {
-                                        Image(systemName: "arrow.clockwise")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundStyle(AppPalette.accent)
+                        VStack(spacing: 12) {
+                            // Tactile die-cut sticker badges for online participants
+                            if !store.users.isEmpty {
+                                HStack(spacing: 10) {
+                                    ForEach(Array(store.users.prefix(4).enumerated()), id: \.element.id) { idx, user in
+                                        PartnerStickerBadge(
+                                            user: user,
+                                            isPartner: user.id != store.userId,
+                                            angle: idx.isMultiple(of: 2) ? -4.0 : 3.5,
+                                            isDark: palette.isDark
+                                        )
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("переподключиться")
                                 }
+                                .padding(.bottom, 2)
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .adaptiveGlassCapsule()
 
-                            Button {
-                                copyInvite()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: didCopyInvite ? "checkmark" : "link")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(didCopyInvite ? AppPalette.success : AppPalette.accent)
-                                    Text(didCopyInvite ? "скопировано" : "инвайт")
+                            Text("us")
+                                .font(.system(size: 54, weight: .regular, design: .serif))
+                                .italic()
+                                .foregroundStyle(palette.foreground)
+                                .lineLimit(1)
+
+                            Text("Смотрим вместе")
+                                .font(.system(size: 20, weight: .semibold, design: .rounded))
+                                .tracking(-0.3)
+                                .foregroundStyle(palette.foreground)
+
+                            // Status + 1-click invite pill
+                            HStack(spacing: 8) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(connectionDotColor)
+                                        .frame(width: 6.5, height: 6.5)
+                                        .shadow(color: connectionDotColor.opacity(0.6), radius: 3)
+
+                                    Text(connectionSummary)
                                         .font(AppTypography.caption)
-                                        .foregroundStyle(palette.foreground.opacity(0.9))
+                                        .foregroundStyle(palette.secondary)
+
+                                    if case .error = store.connectionState {
+                                        Button {
+                                            store.connect()
+                                        } label: {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(palette.foreground)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("переподключиться")
+                                    }
                                 }
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 5)
-                            }
-                            .buttonStyle(.plain)
-                            .adaptiveGlassCapsule()
-                            .help("скопировать адрес комнаты в 1 клик")
-                        }
+                                .adaptiveGlassCapsule()
 
-                        // Online participant pills
-                        if !store.users.isEmpty {
-                            HStack(spacing: 6) {
-                                ForEach(store.users.prefix(5)) { user in
-                                    HStack(spacing: 6) {
-                                        AvatarView(avatar: user.avatar, name: user.name, size: 19)
-                                        Text(user.name)
-                                            .font(AppTypography.micro)
-                                            .foregroundStyle(palette.foreground.opacity(0.88))
-                                            .lineLimit(1)
+                                Button {
+                                    copyInvite()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: didCopyInvite ? "checkmark" : "link")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(didCopyInvite ? AppPalette.success : palette.secondary)
+                                        Text(didCopyInvite ? "скопировано" : "инвайт")
+                                            .font(AppTypography.caption)
+                                            .foregroundStyle(palette.foreground.opacity(0.9))
                                     }
-                                    .padding(.leading, 4)
-                                    .padding(.trailing, 9)
-                                    .padding(.vertical, 3.5)
-                                    .background(
-                                        Capsule()
-                                            .fill(palette.cardSurface.opacity(palette.isDark ? 0.78 : 0.90))
-                                            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
-                                    )
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5)
                                 }
-
-                                if store.users.count > 5 {
-                                    Text("+\(store.users.count - 5)")
-                                        .font(AppTypography.micro)
-                                        .foregroundStyle(palette.secondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(Capsule().fill(palette.hoverSurface))
-                                }
+                                .buttonStyle(.plain)
+                                .adaptiveGlassCapsule()
+                                .help("скопировать адрес комнаты в 1 клик")
                             }
+                            .padding(.top, 2)
                         }
                     }
 
-                    // Prominent URL input + clipboard paste card
+                    // Airy URL pill + compact clipboard strip
                     VStack(spacing: 10) {
                         HStack(spacing: 10) {
-                            Image(systemName: "play.rectangle.fill")
-                                .font(.system(size: 15))
-                                .foregroundStyle(canSubmit ? AppPalette.accent : palette.secondary)
+                            Text("⌘")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(palette.tertiary)
 
-                            TextField("вставь ссылку на youtube, vk видео или .mp4/.m3u8...", text: $store.urlInput)
+                            TextField("вставить ссылку на youtube, vk видео или .mp4/.m3u8...", text: $store.urlInput)
                                 .textFieldStyle(.plain)
                                 .font(AppTypography.body)
                                 .foregroundStyle(palette.foreground)
@@ -1138,44 +1264,24 @@ private struct EmptyCinemaView: View {
                                 }
 
                             Button {
-                                pasteFromClipboard()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "doc.on.clipboard")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                    Text("из буфера")
-                                        .font(AppTypography.control)
-                                }
-                                .foregroundStyle(palette.foreground.opacity(0.9))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule()
-                                        .fill(palette.hoverSurface)
-                                        .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .help("вставить ссылку из буфера и открыть")
-
-                            Button {
                                 store.submitVideoURL()
                             } label: {
                                 Group {
                                     if store.isResolvingURL {
                                         ProgressView()
                                             .controlSize(.mini)
-                                            .tint(.white)
+                                            .tint(palette.primaryButtonFg)
                                     } else {
-                                        Image(systemName: "arrow.right")
-                                            .font(.system(size: 12, weight: .bold))
-                                            .foregroundStyle(.white)
+                                        Text("открыть →")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(palette.primaryButtonFg)
                                     }
                                 }
-                                .frame(width: 30, height: 30)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
                                 .background(
-                                    Circle()
-                                        .fill(canSubmit ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(palette.secondary.opacity(0.24)))
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(canSubmit ? palette.primaryButtonBg : palette.glassControlBg)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -1183,105 +1289,386 @@ private struct EmptyCinemaView: View {
                             .help("открыть видео")
                         }
                         .padding(.leading, 14)
-                        .padding(.trailing, 7)
-                        .padding(.vertical, 7)
-                        .adaptiveGlass(cornerRadius: 16, prominent: true)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 6)
+                        .modifier(LobbySurfaceModifier(isLiquidGlass: isLiquidGlass, cornerRadius: 16, palette: palette))
 
                         if let err = store.urlError {
                             Text(err)
                                 .font(AppTypography.caption)
                                 .foregroundStyle(AppPalette.danger)
                         }
+
+                        // Compact smart clipboard strip ("буфер · url · открыть вместе ↵")
+                        if let clipURL = clipboardVideoURL {
+                            HStack(spacing: 10) {
+                                clipboardThumbnail(for: clipURL)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text("буфер")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(palette.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .fill(palette.glassCardBg)
+                                            )
+                                        Text(clipboardDisplayHost(clipURL))
+                                            .font(AppTypography.controlSemibold)
+                                            .foregroundStyle(palette.foreground)
+                                    }
+                                    Text(clipURL)
+                                        .font(AppTypography.monoMicro)
+                                        .foregroundStyle(palette.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                Button {
+                                    store.urlInput = clipURL
+                                    store.submitVideoURL()
+                                } label: {
+                                    Text("открыть вместе ↵")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(palette.primaryButtonFg)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(palette.primaryButtonBg)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.isResolvingURL)
+                            }
+                            .padding(10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(palette.surfaceMuted)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(palette.border, lineWidth: 0.75)
+                                    )
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
                     }
-                    .frame(maxWidth: 460)
+                    .frame(maxWidth: 560)
 
-                    // Compact recent cards with visual progress bar
+                    // Wide 16:9 "Продолжить просмотр" poster grid with 01/02/03 indices
                     if !recentItems.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("недавние")
-                                .font(AppTypography.sectionTitle)
-                                .foregroundStyle(palette.secondary)
-                                .padding(.horizontal, 4)
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("ПРОДОЛЖИТЬ ПРОСМОТР")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .tracking(0.8)
+                                    .foregroundStyle(palette.secondary)
+                                Spacer()
+                                Text("\(recentItems.count)")
+                                    .font(AppTypography.monoMicro)
+                                    .foregroundStyle(palette.tertiary)
+                            }
+                            .padding(.horizontal, 2)
 
-                            VStack(spacing: 7) {
-                                ForEach(recentItems) { item in
+                            LazyVGrid(
+                                columns: [
+                                    GridItem(.flexible(), spacing: 14),
+                                    GridItem(.flexible(), spacing: 14)
+                                ],
+                                spacing: 14
+                            ) {
+                                ForEach(Array(recentItems.enumerated()), id: \.element.id) { idx, item in
                                     Button {
                                         store.resumeFromHistory(item)
                                     } label: {
-                                        VStack(spacing: 8) {
-                                            HStack(spacing: 10) {
-                                                Image(systemName: "play.fill")
-                                                    .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundStyle(AppPalette.accent)
-                                                    .frame(width: 26, height: 26)
-                                                    .background(Circle().fill(palette.accentSoft))
-
-                                                VStack(alignment: .leading, spacing: 2.5) {
-                                                    Text(item.title.isEmpty ? item.media.fallbackTitle : item.title)
-                                                        .font(AppTypography.controlSemibold)
-                                                        .foregroundStyle(palette.foreground)
-                                                        .lineLimit(1)
-
-                                                    HStack(spacing: 6) {
-                                                        Text(providerShortLabel(item.media.provider))
-                                                            .font(AppTypography.micro)
-                                                            .foregroundStyle(palette.secondary)
-
-                                                        if item.lastPosition > 2 {
-                                                            Text("·")
-                                                                .foregroundStyle(palette.tertiary)
-                                                            Text(formatShortTime(item.lastPosition))
-                                                                .font(AppTypography.monoMicro)
-                                                                .foregroundStyle(palette.secondary)
-                                                        }
-                                                    }
-                                                }
-
-                                                Spacer()
-
-                                                if item.progressFraction > 0.02 {
-                                                    Text("\(Int(item.progressFraction * 100))%")
-                                                        .font(AppTypography.monoMicro)
-                                                        .foregroundStyle(palette.secondary)
-                                                }
-                                            }
-
-                                            // Visual progress bar
-                                            GeometryReader { geo in
-                                                ZStack(alignment: .leading) {
-                                                    Capsule()
-                                                        .fill(palette.hoverSurface)
-                                                    Capsule()
-                                                        .fill(AppPalette.accentGradient)
-                                                        .frame(width: max(0, geo.size.width * min(1, max(0, item.progressFraction))))
-                                                }
-                                            }
-                                            .frame(height: 3)
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 10)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(palette.cardSurface.opacity(palette.isDark ? 0.80 : 0.92))
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                        .strokeBorder(palette.border, lineWidth: 0.8)
-                                                )
-                                        )
+                                        recentPosterCard(item, index: idx + 1)
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
                         }
-                        .frame(maxWidth: 460)
+                        .frame(maxWidth: 580)
                     }
+
+                    // Floating bottom mini-dock (Nano Banana 3 style)
+                    HStack(spacing: 4) {
+                        Button {
+                            if let raw = NSPasteboard.general.string(forType: .string)?
+                                .trimmingCharacters(in: .whitespacesAndNewlines),
+                               !raw.isEmpty {
+                                store.urlInput = raw
+                                store.submitVideoURL()
+                            }
+                        } label: {
+                            Label("из буфера", systemImage: "doc.on.clipboard")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.foreground.opacity(0.88))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .subtleHoverBackground(cornerRadius: 10)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            copyInvite()
+                        } label: {
+                            Label(didCopyInvite ? "скопировано" : "инвайт", systemImage: didCopyInvite ? "checkmark" : "link")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(didCopyInvite ? AppPalette.success : palette.foreground.opacity(0.88))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .subtleHoverBackground(cornerRadius: 10)
+                        }
+                        .buttonStyle(.plain)
+
+                        Rectangle()
+                            .fill(palette.divider)
+                            .frame(width: 1, height: 14)
+                            .padding(.horizontal, 4)
+
+                        Button {
+                            store.showSettings = true
+                        } label: {
+                            Label("настройки", systemImage: "gearshape")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.secondary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .subtleHoverBackground(cornerRadius: 10)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(5)
+                    .modifier(LobbySurfaceModifier(isLiquidGlass: isLiquidGlass, cornerRadius: 16, palette: palette))
+                    .padding(.top, 4)
                 }
-                .padding(.top, 78)
-                .padding(.bottom, 32)
+                .padding(.top, 64)
+                .padding(.bottom, 36)
                 .padding(.horizontal, 28)
                 .frame(maxWidth: .infinity)
             }
         }
+        .onAppear {
+            refreshClipboardCandidate()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshClipboardCandidate()
+        }
+    }
+
+    @ViewBuilder
+    private func recentPosterCard(_ item: WatchHistoryItem, index: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // 16:9 poster with index badge + cobalt/tangerine progress bar
+            ZStack(alignment: .bottom) {
+                Color.clear
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .overlay {
+                        if let thumbURL = youtubeThumbnailURL(for: item.media) {
+                            AsyncImage(url: thumbURL) { phase in
+                                switch phase {
+                                case .success(let image):
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                default:
+                                    posterPlaceholder(for: item.media.provider)
+                                }
+                            }
+                        } else {
+                            posterPlaceholder(for: item.media.provider)
+                        }
+                    }
+                    .overlay {
+                        LinearGradient(
+                            colors: [Color.clear, Color.black.opacity(0.50)],
+                            startPoint: .center,
+                            endPoint: .bottom
+                        )
+                    }
+                    .overlay(alignment: .topLeading) {
+                        Text(String(format: "%02d", index))
+                            .font(AppTypography.monoMicro)
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.black.opacity(0.38))
+                            )
+                            .padding(8)
+                    }
+                    .overlay {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.94))
+                            .frame(width: 34, height: 34)
+                            .background(
+                                Circle()
+                                    .fill(Color.white.opacity(0.22))
+                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.38), lineWidth: 0.8))
+                            )
+                    }
+                    .clipped()
+
+                // Cobalt-to-tangerine Liquid Art progress bar
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.22))
+                        Rectangle()
+                            .fill(palette.liquidAccentGradient)
+                            .frame(width: max(0, geo.size.width * min(1, max(0, item.progressFraction))))
+                    }
+                }
+                .frame(height: 3.5)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(palette.border, lineWidth: 0.75)
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title.isEmpty ? item.media.fallbackTitle : item.title)
+                    .font(AppTypography.controlSemibold)
+                    .foregroundStyle(palette.foreground)
+                    .lineLimit(1)
+
+                HStack(spacing: 5) {
+                    if item.lastPosition > 2 {
+                        let timeText = item.duration > 1
+                            ? "\(formatShortTime(item.lastPosition)) / \(formatShortTime(item.duration))"
+                            : formatShortTime(item.lastPosition)
+                        Text(timeText)
+                            .font(AppTypography.monoMicro)
+                            .foregroundStyle(palette.secondary)
+                    } else {
+                        Text(providerShortLabel(item.media.provider))
+                            .font(AppTypography.micro)
+                            .foregroundStyle(palette.secondary)
+                    }
+
+                    Spacer()
+
+                    if item.progressFraction > 0.02 {
+                        Text("\(Int(item.progressFraction * 100))%")
+                            .font(AppTypography.monoMicro)
+                            .foregroundStyle(palette.tertiary)
+                    }
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+        .padding(9)
+        .modifier(LobbySurfaceModifier(isLiquidGlass: isLiquidGlass, cornerRadius: 14, palette: palette))
+    }
+
+    private func posterPlaceholder(for provider: MediaProvider) -> some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(hex: 0x1A1A1E),
+                    Color(hex: 0x111114)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Text(providerShortLabel(provider))
+                .font(AppTypography.micro)
+                .foregroundStyle(Color.white.opacity(0.32))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(8)
+        }
+    }
+
+    @ViewBuilder
+    private func clipboardThumbnail(for rawURL: String) -> some View {
+        ZStack {
+            if let ytID = extractYouTubeID(from: rawURL),
+               let thumb = URL(string: "https://i.ytimg.com/vi/\(ytID)/hqdefault.jpg") {
+                AsyncImage(url: thumb) { phase in
+                    if case .success(let image) = phase {
+                        image.resizable().scaledToFill()
+                    } else {
+                        Color(hex: 0x1D1D22)
+                    }
+                }
+            } else {
+                Color(hex: 0x1D1D22)
+                Image(systemName: "play.rectangle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(AppPalette.accent)
+            }
+        }
+        .frame(width: 72, height: 42)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(palette.border, lineWidth: 0.75)
+        )
+    }
+
+    private func youtubeThumbnailURL(for media: MediaSource) -> URL? {
+        guard media.provider == .youtube, !media.videoId.isEmpty else { return nil }
+        return URL(string: "https://i.ytimg.com/vi/\(media.videoId)/hqdefault.jpg")
+    }
+
+    private func extractYouTubeID(from raw: String) -> String? {
+        guard let url = URL(string: raw), let host = url.host?.lowercased() else { return nil }
+        if host.contains("youtu.be") {
+            let id = url.pathComponents.dropFirst().first ?? ""
+            return id.count >= 8 ? id : nil
+        }
+        if host.contains("youtube.com") {
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let v = comps.queryItems?.first(where: { $0.name == "v" })?.value,
+               v.count >= 8 {
+                return v
+            }
+            let parts = url.pathComponents
+            if let idx = parts.firstIndex(where: { $0 == "shorts" || $0 == "embed" || $0 == "live" }),
+               idx + 1 < parts.count {
+                let id = parts[idx + 1]
+                return id.count >= 8 ? id : nil
+            }
+        }
+        return nil
+    }
+
+    private func clipboardDisplayHost(_ raw: String) -> String {
+        guard let url = URL(string: raw), let host = url.host?.lowercased() else { return "видео из буфера" }
+        if host.contains("youtube") || host.contains("youtu.be") { return "YouTube" }
+        if host.contains("vk.com") || host.contains("vkvideo") { return "VK Видео" }
+        return host.replacingOccurrences(of: "www.", with: "")
+    }
+
+    private func refreshClipboardCandidate() {
+        guard let raw = NSPasteboard.general.string(forType: .string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !raw.isEmpty,
+            let url = URL(string: raw),
+            let scheme = url.scheme?.lowercased(),
+            (scheme == "http" || scheme == "https"),
+            let host = url.host?.lowercased() else {
+            clipboardVideoURL = nil
+            return
+        }
+        let pathLower = url.path.lowercased()
+        let isLikelyVideo = host.contains("youtube.com")
+            || host.contains("youtu.be")
+            || host.contains("vk.com")
+            || host.contains("vkvideo.ru")
+            || host.contains("twitch.tv")
+            || host.contains("rutube.ru")
+            || pathLower.hasSuffix(".mp4")
+            || pathLower.hasSuffix(".m3u8")
+            || pathLower.hasSuffix(".webm")
+        clipboardVideoURL = isLikelyVideo ? raw : nil
     }
 
     private var connectionSummary: String {
@@ -1304,14 +1691,6 @@ private struct EmptyCinemaView: View {
         }
     }
 
-    private func pasteFromClipboard() {
-        guard let raw = NSPasteboard.general.string(forType: .string) else { return }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        store.urlInput = trimmed
-        store.submitVideoURL()
-    }
-
     private func providerShortLabel(_ provider: MediaProvider) -> String {
         switch provider {
         case .youtube: return "YouTube"
@@ -1329,6 +1708,29 @@ private struct EmptyCinemaView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+private struct LobbySurfaceModifier: ViewModifier {
+    let isLiquidGlass: Bool
+    let cornerRadius: CGFloat
+    let palette: AppPalette
+
+    func body(content: Content) -> some View {
+        if isLiquidGlass {
+            content
+                .adaptiveGlass(cornerRadius: cornerRadius, prominent: true)
+        } else {
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(palette.cardSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: 0.85)
+                        )
+                )
+        }
     }
 }
 

@@ -72,13 +72,18 @@
       <h2>Настройки</h2>
       <form id="settings-form">
         <label>
-          <span>Сервер (host:8765 или URL)</span>
-          <input id="cfg-server" type="text" placeholder="127.0.0.1:8765" required />
+          <span>Сервер (https://... или host:8765)</span>
+          <input id="cfg-server" type="text" placeholder="https://us.onrender.com или 127.0.0.1:8765" required />
         </label>
         <label>
           <span>ROOM_SECRET (если задан)</span>
           <input id="cfg-secret" type="password" placeholder="оставь пустым если не задан" />
         </label>
+        <div class="invite-row">
+          <button type="button" id="paste-invite-btn" class="btn">Вставить приглашение</button>
+          <button type="button" id="copy-invite-btn" class="btn">Скопировать приглашение</button>
+        </div>
+        <div id="invite-status" class="invite-status"></div>
         <label>
           <span>Никнейм</span>
           <input id="cfg-name" type="text" placeholder="guest" maxlength="40" required />

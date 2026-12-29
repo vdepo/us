@@ -27,6 +27,7 @@ var (
 	vkVideoPairRe = regexp.MustCompile(`(?:video|clip)(-?\d+)_(\d+)`)
 	vkEmbedHrefRe = regexp.MustCompile(`https?://(?:vkvideo\.ru|vk\.com)/video_ext\.php\?[^"'\s<>\\]+`)
 	vkHashParamRe = regexp.MustCompile(`(?:[?&]|&amp;)hash=([A-Za-z0-9_-]{8,64})`)
+	vkHTTPClient  = &http.Client{Timeout: 6 * time.Second}
 )
 
 func isVKHost(host string) bool {
@@ -124,8 +125,7 @@ func fetchVKHash(ctx context.Context, oid, id string) string {
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
 	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
 
-	client := &http.Client{Timeout: 6 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := vkHTTPClient.Do(req)
 	if err != nil {
 		return ""
 	}
@@ -282,7 +282,10 @@ func resolveMediaURLCached(ctx context.Context, raw string, cache *resolveCache)
 	if err != nil {
 		return ResolvedMedia{}, err
 	}
-	cache.set(trimmed, media, now)
+	// Do not cache VK responses that missed a hash due to transient fetch errors.
+	if media.Provider != "vk" || strings.Contains(media.EmbedURL, "hash=") {
+		cache.set(trimmed, media, now)
+	}
 	return media, nil
 }
 

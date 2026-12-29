@@ -58,6 +58,7 @@ final class RoomStore {
         static let nickname = "us.nickname"
         static let avatar = "us.avatar"
         static let themeMode = "us.themeMode"
+        static let visualStyle = "us.visualStyle"
         static let fullscreenChatSide = "us.fullscreenChatSide"
         static let watchHistory = "us.watchHistory"
         static let customVideoReactions = "us.customVideoReactions"
@@ -82,6 +83,11 @@ final class RoomStore {
     var themeMode: ThemeMode {
         didSet {
             UserDefaults.standard.set(themeMode.rawValue, forKey: Keys.themeMode)
+        }
+    }
+    var visualStyle: VisualStyle {
+        didSet {
+            UserDefaults.standard.set(visualStyle.rawValue, forKey: Keys.visualStyle)
         }
     }
     var fullscreenChatSide: FullscreenChatSide {
@@ -366,8 +372,14 @@ final class RoomStore {
     private var driftLoopTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var wakeVerifyTask: Task<Void, Never>?
+    @ObservationIgnored private var verifyConnectionTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var shouldAutoReconnect = true
+
+    @ObservationIgnored private let jsonEncoder = JSONEncoder()
+    @ObservationIgnored private let jsonDecoder = JSONDecoder()
+    @ObservationIgnored private(set) var latestRawDriftSeconds: Double = 0
+    @ObservationIgnored private var pendingProgressByKey: [String: (position: Double, duration: Double, updatedAt: Date)] = [:]
 
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private let pathMonitorQueue = DispatchQueue(label: "us.network.monitor")
@@ -417,6 +429,7 @@ final class RoomStore {
         self.nickname = d.string(forKey: Keys.nickname) ?? NSFullUserName().split(separator: " ").first.map(String.init) ?? "guest"
         self.avatar = d.string(forKey: Keys.avatar) ?? "🍿"
         self.themeMode = d.string(forKey: Keys.themeMode).flatMap(ThemeMode.init(rawValue:)) ?? .dark
+        self.visualStyle = d.string(forKey: Keys.visualStyle).flatMap(VisualStyle.init(rawValue:)) ?? .liquidGlass
         self.fullscreenChatSide = d.string(forKey: Keys.fullscreenChatSide).flatMap(FullscreenChatSide.init(rawValue:)) ?? .trailing
         if let rawHistory = d.data(forKey: Keys.watchHistory),
            let decoded = try? JSONDecoder().decode([WatchHistoryItem].self, from: rawHistory) {
@@ -472,9 +485,72 @@ final class RoomStore {
             self?.handleMuteStateChanged(muted)
         }
         playerBridge.onSyncStatus = { [weak self] status, drift in
-            self?.syncStatus = status
-            self?.lastDriftSeconds = drift
+            self?.handleSyncStatusUpdate(status: status, drift: drift)
         }
+        playerBridge.onWebContentProcessTerminated = { [weak self] in
+            self?.handleWebContentProcessTerminated()
+        }
+    }
+
+    private func handleSyncStatusUpdate(status: SyncStatus, drift: Double) {
+        let safeDrift = drift.isFinite ? drift : 0
+        latestRawDriftSeconds = safeDrift
+
+        switch status {
+        case .synced:
+            if case .synced = syncStatus {
+                return
+            }
+            syncStatus = .synced(drift: 0)
+            lastDriftSeconds = 0
+        case .catchingUp(let d, let rate):
+            let rounded = ((d.isFinite ? d : safeDrift) * 10).rounded() / 10
+            let roundedRate = (rate * 100).rounded() / 100
+            let normalized = SyncStatus.catchingUp(drift: rounded, rate: roundedRate)
+            if syncStatus != normalized {
+                syncStatus = normalized
+            }
+            if abs(lastDriftSeconds - rounded) >= 0.05 {
+                lastDriftSeconds = rounded
+            }
+        case .seeking(let d):
+            let rounded = ((d.isFinite ? d : safeDrift) * 10).rounded() / 10
+            let normalized = SyncStatus.seeking(drift: rounded)
+            if syncStatus != normalized {
+                syncStatus = normalized
+            }
+            if abs(lastDriftSeconds - rounded) >= 0.05 {
+                lastDriftSeconds = rounded
+            }
+        case .buffering:
+            if syncStatus != .buffering {
+                syncStatus = .buffering
+            }
+        case .idle:
+            if syncStatus != .idle {
+                syncStatus = .idle
+            }
+        }
+    }
+
+    private func handleWebContentProcessTerminated() {
+        guard let media = currentMedia else { return }
+        let target = expectedRoomTime()
+        syncStatus = .idle
+        playerBridge.loadMedia(media, startSeconds: target, shouldPlay: roomIsPlaying, forceReload: true)
+        pushToast(title: "плеер перезапущен", detail: "восстанавливаем воспроизведение", icon: "arrow.clockwise", tone: .warning)
+    }
+
+    func forceResyncNow() {
+        guard connectionState == .connected else {
+            connect()
+            return
+        }
+        send(OutgoingWSMessage(type: "ping", clientTime: Self.nowMillis()))
+        guard hasActiveMedia, isVideoHooked else { return }
+        let expected = expectedRoomTime()
+        playerBridge.syncDrift(expectedTime: expected, shouldPlay: roomIsPlaying, forceStateSync: true)
+        pushToast(title: "синхронизируем", detail: Self.formatMediaTimestamp(expected), icon: "arrow.triangle.2.circlepath", tone: .accent, duration: 2.0)
     }
 
     func start() {
@@ -485,21 +561,30 @@ final class RoomStore {
     }
 
     func stop() {
-        persistWatchHistory(force: true)
+        flushPendingWatchHistory(forcePersist: true)
         shouldAutoReconnect = false
         stopSystemMonitors()
         driftLoopTask?.cancel()
         driftLoopTask = nil
         wakeVerifyTask?.cancel()
         wakeVerifyTask = nil
+        verifyConnectionTask?.cancel()
+        verifyConnectionTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         disconnectCurrent()
     }
 
     func saveSettings(address: String, secret: String, nickname: String, avatar: String) {
-        let cleanAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleanAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleanSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanAddress.lowercased().hasPrefix("us://"),
+           let invite = ServerEndpoint.parseInvite(cleanAddress) {
+            cleanAddress = invite.address
+            if cleanSecret.isEmpty {
+                cleanSecret = invite.secret
+            }
+        }
         let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let serverChanged = (cleanAddress != self.serverAddress) || (cleanSecret != self.roomSecret)
@@ -561,6 +646,8 @@ final class RoomStore {
         receiveLoopTask = nil
         pingLoopTask?.cancel()
         pingLoopTask = nil
+        verifyConnectionTask?.cancel()
+        verifyConnectionTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
     }
@@ -701,6 +788,9 @@ final class RoomStore {
         guard shouldAutoReconnect else { return }
 
         if !satisfied {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            disconnectCurrent()
             if connectionState != .disconnected {
                 connectionState = .error("нет сети")
             }
@@ -735,10 +825,11 @@ final class RoomStore {
     }
 
     private func verifyConnectionOrReconnect(task: URLSessionWebSocketTask) {
-        Task { [weak self] in
+        verifyConnectionTask?.cancel()
+        verifyConnectionTask = Task { [weak self] in
             guard let self else { return }
             let alive = await self.sendNativePing(task: task, timeout: 4.0)
-            guard self.shouldAutoReconnect, self.wsTask === task else { return }
+            guard !Task.isCancelled, self.shouldAutoReconnect, self.wsTask === task else { return }
             if !alive {
                 self.reconnectAttempt = 0
                 self.reconnectAttemptCount = 0
@@ -853,7 +944,7 @@ final class RoomStore {
     }
 
     private func handleIncoming(data: Data) {
-        guard let msg = try? JSONDecoder().decode(IncomingWSMessage.self, from: data) else {
+        guard let msg = try? jsonDecoder.decode(IncomingWSMessage.self, from: data) else {
             return
         }
 
@@ -950,6 +1041,7 @@ final class RoomStore {
             self.currentSourceURL = ""
             self.urlInput = ""
             self.urlError = nil
+            flushPendingWatchHistory(forcePersist: true)
             setRoomAnchor(time: 0, playing: false)
             syncStatus = .idle
             lastDriftSeconds = 0
@@ -976,13 +1068,13 @@ final class RoomStore {
                 }
                 let targetTime = compensatedTime(
                     baseTime: msg.time ?? 0,
-                    playing: action == "play",
+                    playing: nextPlaying,
                     updatedAtMs: msg.updatedAt,
                     serverTimeMs: msg.serverTime
                 )
                 setRoomAnchor(time: targetTime, playing: nextPlaying)
                 playerBridge.applyPlayback(action: action, time: targetTime)
-                updateCurrentMediaProgress(time: targetTime, duration: 0, ended: false, title: nil)
+                updateCurrentMediaProgress(time: targetTime, duration: 0, ended: false, title: nil, forceFlush: action != "play")
                 recordSyncEvent(senderId: msg.senderId, kind: kind, mediaTime: targetTime, isLocal: false)
             }
 
@@ -1386,7 +1478,38 @@ final class RoomStore {
         persistWatchHistory(force: true)
     }
 
-    private func updateCurrentMediaProgress(time: Double, duration: Double, ended: Bool, title: String?) {
+    func flushPendingWatchHistory(forcePersist: Bool = false) {
+        guard !pendingProgressByKey.isEmpty else {
+            if forcePersist {
+                persistWatchHistory(force: true)
+            }
+            return
+        }
+        var didChange = false
+        for (key, pending) in pendingProgressByKey {
+            guard let idx = watchHistory.firstIndex(where: { $0.id == key }) else { continue }
+            var item = watchHistory[idx]
+            if pending.duration > 1 {
+                item.duration = pending.duration
+            }
+            item.lastPosition = pending.position
+            item.updatedAt = pending.updatedAt
+            watchHistory[idx] = item
+            didChange = true
+        }
+        pendingProgressByKey.removeAll()
+        if didChange || forcePersist {
+            persistWatchHistory(force: forcePersist)
+        }
+    }
+
+    private func updateCurrentMediaProgress(
+        time: Double,
+        duration: Double,
+        ended: Bool,
+        title: String?,
+        forceFlush: Bool = false
+    ) {
         guard let media = currentMedia else { return }
         let key = media.historyKey
         if !watchHistory.contains(where: { $0.id == key }) {
@@ -1394,36 +1517,49 @@ final class RoomStore {
         }
         guard let idx = watchHistory.firstIndex(where: { $0.id == key }) else { return }
 
-        var item = watchHistory[idx]
-        var shouldForceSave = false
-
-        if let cleaned = cleanPageTitle(title, provider: media.provider), !cleaned.isEmpty {
-            if item.title != cleaned {
-                item.title = cleaned
-                shouldForceSave = true
-            }
-        }
+        let existing = watchHistory[idx]
+        var nextDuration = existing.duration
         if duration > 1 {
-            item.duration = duration
+            nextDuration = duration
         }
+        var nextPosition = existing.lastPosition
         if time > 0 || ended {
-            item.lastPosition = ended && item.duration > 0 ? item.duration : max(0, time)
+            nextPosition = ended && nextDuration > 0 ? nextDuration : max(0, time)
         }
-        let autoWatched = ended || (item.duration >= 30 && (item.lastPosition / item.duration) >= 0.90)
-        if autoWatched && !item.isWatched {
-            item.isWatched = true
-            shouldForceSave = true
-        }
+
+        let cleanedTitle = cleanPageTitle(title, provider: media.provider)
+        let titleChanged = (cleanedTitle != nil && !cleanedTitle!.isEmpty && existing.title != cleanedTitle!)
+        let autoWatched = ended || (nextDuration >= 30 && (nextPosition / nextDuration) >= 0.90)
+        let watchedFlipped = autoWatched && !existing.isWatched
+
         if ended {
-            setRoomAnchor(time: item.lastPosition, playing: false)
+            setRoomAnchor(time: nextPosition, playing: false)
             if !queue.isEmpty {
                 playNextInQueue(autoTriggered: true)
             }
         }
-        item.updatedAt = Date()
-        watchHistory[idx] = item
 
-        persistWatchHistory(force: shouldForceSave || ended)
+        let now = Date()
+        let dueForPeriodicFlush = now.timeIntervalSince(lastHistorySaveAt) >= 25.0
+        let shouldCommitNow = forceFlush || titleChanged || watchedFlipped || ended || dueForPeriodicFlush
+
+        if shouldCommitNow {
+            var item = existing
+            if let cleanedTitle, !cleanedTitle.isEmpty {
+                item.title = cleanedTitle
+            }
+            item.duration = nextDuration
+            item.lastPosition = nextPosition
+            if autoWatched {
+                item.isWatched = true
+            }
+            item.updatedAt = now
+            watchHistory[idx] = item
+            pendingProgressByKey.removeValue(forKey: key)
+            persistWatchHistory(force: true)
+        } else {
+            pendingProgressByKey[key] = (position: nextPosition, duration: nextDuration, updatedAt: now)
+        }
     }
 
     private func cleanPageTitle(_ raw: String?, provider: MediaProvider) -> String? {
@@ -1440,11 +1576,11 @@ final class RoomStore {
 
     private func persistWatchHistory(force: Bool) {
         let now = Date()
-        if !force && now.timeIntervalSince(lastHistorySaveAt) < 4.0 {
+        if !force && now.timeIntervalSince(lastHistorySaveAt) < 25.0 {
             return
         }
         lastHistorySaveAt = now
-        if let data = try? JSONEncoder().encode(watchHistory) {
+        if let data = try? jsonEncoder.encode(watchHistory) {
             UserDefaults.standard.set(data, forKey: Keys.watchHistory)
         }
     }
@@ -1496,7 +1632,7 @@ final class RoomStore {
             kind = .seek
         }
         setRoomAnchor(time: cleanTime, playing: nextPlaying)
-        updateCurrentMediaProgress(time: cleanTime, duration: 0, ended: false, title: nil)
+        updateCurrentMediaProgress(time: cleanTime, duration: 0, ended: false, title: nil, forceFlush: action != "play")
         send(OutgoingWSMessage(
             type: "playback",
             action: action,
@@ -1526,11 +1662,19 @@ final class RoomStore {
     }
 
     private func send(_ payload: OutgoingWSMessage) {
-        guard let wsTask,
-              let data = try? JSONEncoder().encode(payload),
+        guard let currentTask = wsTask,
+              let data = try? jsonEncoder.encode(payload),
               let text = String(data: data, encoding: .utf8) else {
             return
         }
-        wsTask.send(.string(text)) { _ in }
+        currentTask.send(.string(text)) { [weak self] error in
+            guard error != nil else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.wsTask === currentTask else { return }
+                self.disconnectCurrent()
+                self.connectionState = .error("нет связи")
+                self.scheduleReconnect()
+            }
+        }
     }
 }

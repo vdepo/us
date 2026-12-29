@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: us-server
+    runtime: docker
+    rootDir: server
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ROOM_SECRET
+        generateValue: true

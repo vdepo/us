@@ -24,6 +24,8 @@
   let rateResetTimer = null;
   let seekDebounceTimer = null;
   let pauseDebounceTimer = null;
+  let scanDebounceTimer = null;
+  let lastSlowScanAt = 0;
   let lastLocalEmit = null;
   let pendingInit = null;
   let pendingPlayback = null;
@@ -149,26 +151,51 @@
     return !!(p && p.classList.contains('ad-showing'));
   }
 
-  function collectDeep(selector) {
+  function pruneTracked() {
+    trackedVideos.forEach(v => {
+      if (!v || !v.isConnected) trackedVideos.delete(v);
+    });
+    trackedShadowRoots.forEach(sr => {
+      if (!sr || (sr.host && !sr.host.isConnected)) trackedShadowRoots.delete(sr);
+    });
+  }
+
+  function collectDeep(selector, allowFullFallback) {
     const results = new Set();
     const visited = new Set();
-    function walk(root) {
+    function queryRoot(root) {
       if (!root || visited.has(root)) return;
       visited.add(root);
       try {
         root.querySelectorAll(selector).forEach(el => results.add(el));
-        root.querySelectorAll('*').forEach(el => {
-          if (el.shadowRoot) walk(el.shadowRoot);
-        });
       } catch (_) {}
     }
-    if (document) walk(document);
-    trackedShadowRoots.forEach(sr => walk(sr));
+    if (document) queryRoot(document);
+    trackedShadowRoots.forEach(sr => {
+      if (sr && (!sr.host || sr.host.isConnected)) queryRoot(sr);
+    });
+    if (allowFullFallback && results.size === 0 && document) {
+      const walked = new Set();
+      function walkShadow(root) {
+        if (!root || walked.has(root)) return;
+        walked.add(root);
+        try {
+          root.querySelectorAll(selector).forEach(el => results.add(el));
+          root.querySelectorAll('*').forEach(el => {
+            if (el.shadowRoot) {
+              trackedShadowRoots.add(el.shadowRoot);
+              walkShadow(el.shadowRoot);
+            }
+          });
+        } catch (_) {}
+      }
+      walkShadow(document);
+    }
     return Array.from(results);
   }
 
   function relayToChildFrames(msg) {
-    const frames = collectDeep('iframe');
+    const frames = collectDeep('iframe', false);
     for (const f of frames) {
       try {
         if (f.contentWindow) {
@@ -291,11 +318,18 @@
       const mainYT = document.querySelector('video.html5-main-video');
       if (mainYT) return mainYT;
     }
-    const all = new Set(collectDeep('video'));
+    pruneTracked();
+    const all = new Set(collectDeep('video', false));
     trackedVideos.forEach(v => {
       if (v && v.isConnected) all.add(v);
     });
+    if (all.size === 0) {
+      collectDeep('video', true).forEach(v => all.add(v));
+    }
     if (all.size === 0) return null;
+    if (all.size === 1) {
+      return all.values().next().value;
+    }
 
     let best = null;
     let bestScore = -1;
@@ -487,11 +521,37 @@
     });
   }
 
-  function scan() {
+  function isVideoHealthy(v) {
+    return !!(v && v.isConnected && (v.readyState >= 1 || v.currentSrc || v.src || v.srcObject));
+  }
+
+  function scan(force) {
+    if (!force && isVideoHealthy(currentVideo)) {
+      if (isYT) {
+        const mainYT = document.querySelector('video.html5-main-video');
+        if (mainYT && mainYT === currentVideo) {
+          activateCinemaIfReady(currentVideo);
+          tryApplyPending(currentVideo);
+          return;
+        }
+      } else if (!currentVideo.paused) {
+        activateCinemaIfReady(currentVideo);
+        tryApplyPending(currentVideo);
+        return;
+      }
+    }
     const v = findPrimaryVideo();
     if (v) {
       hookVideo(v);
     }
+  }
+
+  function scheduleScan(delayMs) {
+    if (scanDebounceTimer) return;
+    scanDebounceTimer = setTimeout(() => {
+      scanDebounceTimer = null;
+      scan(false);
+    }, delayMs);
   }
 
   function handleSetInitialState(startSeconds, shouldPlay) {
@@ -527,7 +587,9 @@
   }
 
   function handleSyncDrift(expectedTime, shouldPlay, forceStateSync) {
-    scan();
+    if (!currentVideo || !currentVideo.isConnected) {
+      scan(true);
+    }
     const video = currentVideo;
     if (!video || video.readyState < 1) {
       relayToChildFrames({
@@ -698,10 +760,21 @@
 
   function startObserving() {
     if (document.documentElement) {
-      const observer = new MutationObserver(() => scan());
+      const observer = new MutationObserver((mutations) => {
+        let hasStructuralChange = false;
+        for (let i = 0; i < mutations.length; i++) {
+          const m = mutations[i];
+          if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
+            hasStructuralChange = true;
+            break;
+          }
+        }
+        if (!hasStructuralChange) return;
+        scheduleScan(isVideoHealthy(currentVideo) ? 650 : 160);
+      });
       observer.observe(document.documentElement, { childList: true, subtree: true });
     }
-    scan();
+    scan(true);
     if (isTopFrame) {
       post({ type: 'direct_ready' });
     }
@@ -712,5 +785,16 @@
   } else {
     startObserving();
   }
-  setInterval(scan, 450);
+  setInterval(() => {
+    const now = Date.now();
+    if (isVideoHealthy(currentVideo)) {
+      if (now - lastSlowScanAt < 4000) return;
+      lastSlowScanAt = now;
+      pruneTracked();
+      scan(false);
+      return;
+    }
+    lastSlowScanAt = now;
+    scan(true);
+  }, 500);
 })();
