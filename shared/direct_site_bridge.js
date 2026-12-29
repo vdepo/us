@@ -682,6 +682,12 @@
   }
 
   let lastInputFocused = false;
+  function clearInputFocus() {
+    if (lastInputFocused) {
+      lastInputFocused = false;
+      post({ type: 'input_focus', focused: false });
+    }
+  }
   function notifyInputFocus() {
     const focused = isEditableElement(document.activeElement);
     if (focused !== lastInputFocused) {
@@ -691,6 +697,11 @@
   }
   document.addEventListener('focusin', notifyInputFocus, true);
   document.addEventListener('focusout', () => setTimeout(notifyInputFocus, 0), true);
+  window.addEventListener('blur', clearInputFocus);
+  window.addEventListener('pagehide', clearInputFocus);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearInputFocus();
+  });
 
   function handleTogglePlay() {
     scan();

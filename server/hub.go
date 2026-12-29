@@ -21,7 +21,8 @@ const (
 	maxQueueItems             = 50
 	maxQueueTitleRunes        = 140
 	maxMessageRunes           = 1000
-	maxReactionsPerUser       = 3
+	maxReplyPreviewRunes      = 120
+	maxReactionsPerUser       = 2
 	maxAvatarBytes            = 256 * 1024
 	maxReadBytes              = 512 * 1024
 	writeWait                 = 10 * time.Second
@@ -42,12 +43,21 @@ type UserProfile struct {
 	Avatar string `json:"avatar"`
 }
 
+type ChatReplyPreview struct {
+	ID     string `json:"id"`
+	Author string `json:"author"`
+	Text   string `json:"text"`
+}
+
 type ChatMessage struct {
 	ID        string              `json:"id"`
 	User      UserProfile         `json:"user"`
 	Text      string              `json:"text"`
 	Timestamp int64               `json:"ts"`
 	Reactions map[string][]string `json:"reactions"`
+	ReplyTo   *ChatReplyPreview   `json:"replyTo,omitempty"`
+	EditedAt  int64               `json:"editedAt,omitempty"`
+	ReadBy    []string            `json:"readBy,omitempty"`
 }
 
 type QueueItem struct {
@@ -93,6 +103,7 @@ type IncomingMessage struct {
 	UpdatedAt   int64        `json:"updatedAt,omitempty"`
 	ClientTime  int64        `json:"clientTime,omitempty"`
 	Text        string       `json:"text,omitempty"`
+	ReplyToID   string       `json:"replyToId,omitempty"`
 	MessageID   string       `json:"messageId,omitempty"`
 	Emoji       string       `json:"emoji,omitempty"`
 }
@@ -115,9 +126,29 @@ type OutgoingMessage struct {
 	Seq        uint64              `json:"seq,omitempty"`
 	Message    *ChatMessage        `json:"message,omitempty"`
 	MessageID  string              `json:"messageId,omitempty"`
+	Text       string              `json:"text,omitempty"`
+	EditedAt   int64               `json:"editedAt,omitempty"`
 	Reactions  map[string][]string `json:"reactions,omitempty"`
 	Queue      []QueueItem         `json:"queue,omitempty"`
 	Emoji      string              `json:"emoji,omitempty"`
+}
+
+func (m OutgoingMessage) MarshalJSON() ([]byte, error) {
+	type Alias OutgoingMessage
+	if m.Type == "chat_reaction" {
+		reactions := m.Reactions
+		if reactions == nil {
+			reactions = map[string][]string{}
+		}
+		return json.Marshal(struct {
+			Alias
+			Reactions map[string][]string `json:"reactions"`
+		}{
+			Alias:     Alias(m),
+			Reactions: reactions,
+		})
+	}
+	return json.Marshal(Alias(m))
 }
 
 type tokenBucket struct {
@@ -260,24 +291,43 @@ func (h *Hub) Register(c *Client) bool {
 		c.reactionLimiter = newTokenBucket(h.reactionBurst, h.reactionPerSec)
 	}
 	h.clients[c] = struct{}{}
+	count := len(h.clients)
 	h.mu.Unlock()
+	log.Printf("ws register: clients=%d", count)
 	return true
 }
 
 func (h *Hub) Unregister(c *Client) {
 	h.mu.Lock()
 	_, ok := h.clients[c]
+	userID := c.user.ID
+	autoPaused := false
+	remaining := len(h.clients)
 	if ok {
 		delete(h.clients, c)
 		close(c.send)
 		if h.lastMutator == c {
 			h.lastMutator = nil
 		}
+		remaining = len(h.clients)
+		if remaining == 0 && h.playing {
+			now := h.nextTimestampLocked()
+			if h.updatedAt > 0 {
+				elapsed := float64(now-h.updatedAt) / 1000.0
+				if elapsed > 0 {
+					h.timeSec = sanitizeMediaTime(h.timeSec + elapsed)
+				}
+			}
+			h.playing = false
+			h.updatedAt = now
+			autoPaused = true
+		}
 	}
 	users := h.collectUsersLocked()
 	h.mu.Unlock()
 
 	if ok {
+		log.Printf("ws unregister: user=%s clients=%d autopaused=%v", userID, remaining, autoPaused)
 		h.broadcast(OutgoingMessage{Type: "users", Users: users}, nil)
 	}
 }
@@ -305,7 +355,15 @@ func (h *Hub) CloseAll() {
 	}
 }
 
+func (h *Hub) clientUserID(c *Client) string {
+	h.mu.RLock()
+	id := c.user.ID
+	h.mu.RUnlock()
+	return id
+}
+
 func (h *Hub) evictSlowClient(c *Client) {
+	log.Printf("ws evict slow client: user=%s", h.clientUserID(c))
 	h.Unregister(c)
 	if c.conn != nil {
 		_ = c.conn.Close()
@@ -314,11 +372,13 @@ func (h *Hub) evictSlowClient(c *Client) {
 
 func (h *Hub) HandleMessage(c *Client, raw []byte) {
 	if c.limiter != nil && !c.limiter.allow(time.Now()) {
+		log.Printf("ws rate limit drop: user=%s", h.clientUserID(c))
 		return
 	}
 
 	var msg IncomingMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
+		log.Printf("ws unmarshal error: user=%s err=%v", h.clientUserID(c), err)
 		return
 	}
 
@@ -339,7 +399,11 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 	case "playback":
 		h.handlePlayback(c, msg.Action, msg.Time, msg.Seq)
 	case "chat_send":
-		h.handleChatSend(c, msg.Text)
+		h.handleChatSend(c, msg.Text, msg.ReplyToID)
+	case "chat_edit":
+		h.handleChatEdit(c, msg.MessageID, msg.Text)
+	case "chat_read":
+		h.handleChatRead(c, msg.MessageID)
 	case "chat_react":
 		h.handleChatReact(c, msg.MessageID, msg.Emoji)
 	case "queue_add":
@@ -575,20 +639,35 @@ func sanitizeMediaTime(t float64) float64 {
 	return t
 }
 
-func (h *Hub) handleChatSend(c *Client, text string) {
+func (h *Hub) handleChatSend(c *Client, text, replyToID string) {
 	cleaned := strings.TrimSpace(text)
 	if cleaned == "" {
 		return
 	}
 	cleaned = truncateRunes(cleaned, maxMessageRunes)
+	replyToID = strings.TrimSpace(replyToID)
 
 	h.mu.Lock()
+	var replyPreview *ChatReplyPreview
+	if replyToID != "" {
+		for i := len(h.messages) - 1; i >= 0; i-- {
+			if h.messages[i].ID == replyToID {
+				replyPreview = &ChatReplyPreview{
+					ID:     h.messages[i].ID,
+					Author: h.messages[i].User.Name,
+					Text:   truncateRunes(h.messages[i].Text, maxReplyPreviewRunes),
+				}
+				break
+			}
+		}
+	}
 	msg := ChatMessage{
 		ID:        randomID(10),
 		User:      c.user,
 		Text:      cleaned,
 		Timestamp: time.Now().UnixMilli(),
 		Reactions: map[string][]string{},
+		ReplyTo:   replyPreview,
 	}
 	h.messages = append(h.messages, msg)
 	if len(h.messages) > maxChatHistory {
@@ -600,6 +679,95 @@ func (h *Hub) handleChatSend(c *Client, text string) {
 		Type:    "chat_message",
 		Message: &msg,
 	}, nil)
+}
+
+func (h *Hub) handleChatEdit(c *Client, messageID, text string) {
+	messageID = strings.TrimSpace(messageID)
+	cleaned := truncateRunes(strings.TrimSpace(text), maxMessageRunes)
+	if messageID == "" || cleaned == "" {
+		return
+	}
+
+	h.mu.Lock()
+	var editedAt int64
+	found := false
+	for i := range h.messages {
+		if h.messages[i].ID == messageID {
+			if h.messages[i].User.ID != c.user.ID {
+				h.mu.Unlock()
+				return
+			}
+			editedAt = time.Now().UnixMilli()
+			h.messages[i].Text = cleaned
+			h.messages[i].EditedAt = editedAt
+			found = true
+			break
+		}
+	}
+	if !found {
+		h.mu.Unlock()
+		return
+	}
+	previewText := truncateRunes(cleaned, maxReplyPreviewRunes)
+	for j := range h.messages {
+		if h.messages[j].ReplyTo != nil && h.messages[j].ReplyTo.ID == messageID {
+			updatedReply := *h.messages[j].ReplyTo
+			updatedReply.Text = previewText
+			h.messages[j].ReplyTo = &updatedReply
+		}
+	}
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:      "chat_edit",
+		MessageID: messageID,
+		Text:      cleaned,
+		EditedAt:  editedAt,
+	}, nil)
+}
+
+func (h *Hub) handleChatRead(c *Client, messageID string) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return
+	}
+
+	h.mu.Lock()
+	readerID := c.user.ID
+	if readerID == "" {
+		h.mu.Unlock()
+		return
+	}
+	targetIdx := -1
+	for i := len(h.messages) - 1; i >= 0; i-- {
+		if h.messages[i].ID == messageID {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		h.mu.Unlock()
+		return
+	}
+	changed := false
+	for i := 0; i <= targetIdx; i++ {
+		if h.messages[i].User.ID == readerID {
+			continue
+		}
+		if !slices.Contains(h.messages[i].ReadBy, readerID) {
+			h.messages[i].ReadBy = append(h.messages[i].ReadBy, readerID)
+			changed = true
+		}
+	}
+	h.mu.Unlock()
+
+	if changed {
+		h.broadcast(OutgoingMessage{
+			Type:      "chat_read",
+			SenderID:  readerID,
+			MessageID: messageID,
+		}, nil)
+	}
 }
 
 func (h *Hub) handleChatReact(c *Client, messageID, emoji string) {
@@ -833,6 +1001,15 @@ func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
 	msgs := make([]ChatMessage, len(h.messages))
 	for i, m := range h.messages {
 		m.Reactions = cloneReactions(m.Reactions)
+		if m.ReplyTo != nil {
+			r := *m.ReplyTo
+			m.ReplyTo = &r
+		}
+		if len(m.ReadBy) > 0 {
+			rb := make([]string, len(m.ReadBy))
+			copy(rb, m.ReadBy)
+			m.ReadBy = rb
+		}
 		msgs[i] = m
 	}
 
@@ -959,11 +1136,13 @@ func (c *Client) writePump() {
 				return
 			}
 			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				log.Printf("ws write error: user=%s err=%v", c.hub.clientUserID(c), err)
 				return
 			}
 		case <-ticker.C:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				log.Printf("ws ping write error: user=%s err=%v", c.hub.clientUserID(c), err)
 				return
 			}
 		}

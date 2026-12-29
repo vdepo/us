@@ -90,9 +90,18 @@ struct SideChatPanelView: View {
     let isFullscreen: Bool
     @Environment(\.colorScheme) private var colorScheme
     @State private var draftText: String = ""
+    @State private var replyingTo: ChatMessage? = nil
+    @State private var editingMessage: ChatMessage? = nil
+    @State private var highlightedMessageId: String? = nil
+    @State private var highlightClearTask: Task<Void, Never>? = nil
+    @State private var sendError: String? = nil
     @State private var showEmojiPicker: Bool = false
     @State private var isNearBottom: Bool = true
     @State private var unreadWhileScrolledUp: Int = 0
+    @State private var lastHandledFocusRequestID: Int = 0
+    @State private var dragStartWidth: CGFloat? = nil
+    @State private var isResizeHovered: Bool = false
+    @FocusState private var isDraftFocused: Bool
 
     private var chatToggleHelp: String {
         if let key = store.shortcut(for: .toggleChat)?.displayString {
@@ -126,8 +135,17 @@ struct SideChatPanelView: View {
 
     var body: some View {
         chatPanelContent
-            .frame(width: isFullscreen ? 340 : 320)
+            .frame(width: store.chatPanelWidth)
             .frame(maxHeight: .infinity)
+            .overlay(alignment: store.fullscreenChatSide == .leading ? .trailing : .leading) {
+                chatResizeHandle
+            }
+            .onAppear {
+                handlePendingChatFocus()
+            }
+            .onChange(of: store.chatFocusRequestID) { _, _ in
+                handlePendingChatFocus()
+            }
             .modifier(ChatPanelContainerModifier(isLiquidGlass: isLiquidGlass, palette: palette))
     }
 
@@ -214,11 +232,22 @@ struct SideChatPanelView: View {
                                     message: msg,
                                     isOwn: msg.user.id == store.userId,
                                     isGroupedWithPrevious: grouped,
+                                    messageStyle: store.chatMessageStyle,
                                     visualStyle: store.visualStyle,
                                     currentUserId: store.userId,
+                                    isHighlighted: highlightedMessageId == msg.id,
                                     palette: palette,
                                     onToggleReaction: { emoji in
                                         store.toggleReaction(messageId: msg.id, emoji: emoji)
+                                    },
+                                    onReply: {
+                                        startReply(to: msg)
+                                    },
+                                    onEdit: {
+                                        startEditing(msg)
+                                    },
+                                    onJumpToReply: { targetId in
+                                        jumpToMessage(id: targetId, proxy: proxy)
                                     }
                                 )
                                 .padding(.top, idx == 0 ? 0 : (grouped ? 2 : 12))
@@ -232,6 +261,7 @@ struct SideChatPanelView: View {
                             .onAppear {
                                 isNearBottom = true
                                 unreadWhileScrolledUp = 0
+                                markVisibleMessagesRead()
                             }
                             .onDisappear {
                                 isNearBottom = false
@@ -269,12 +299,14 @@ struct SideChatPanelView: View {
                     isNearBottom = true
                     unreadWhileScrolledUp = 0
                     scrollToBottom(proxy: proxy, animated: false)
+                    markVisibleMessagesRead()
                 }
                 .onChange(of: store.messages.last?.id) { _, _ in
                     let isOwnLast = store.messages.last?.user.id == store.userId
                     if isNearBottom || isOwnLast {
                         unreadWhileScrolledUp = 0
                         scrollToBottom(proxy: proxy, animated: true)
+                        markVisibleMessagesRead()
                     } else {
                         unreadWhileScrolledUp += 1
                     }
@@ -284,8 +316,39 @@ struct SideChatPanelView: View {
                         isNearBottom = true
                         unreadWhileScrolledUp = 0
                         scrollToBottom(proxy: proxy, animated: false)
+                        markVisibleMessagesRead()
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    markVisibleMessagesRead()
+                }
+            }
+
+            if let statusMessage = sendError ?? (store.connectionState != .connected ? "нет связи (\(store.connectionState.label))" : nil) {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                    Text(statusMessage)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+            }
+
+            if let editing = editingMessage {
+                composerBanner(
+                    icon: "pencil",
+                    title: "редактирование",
+                    preview: editing.text
+                )
+            } else if let reply = replyingTo {
+                composerBanner(
+                    icon: "arrowshape.turn.up.left.fill",
+                    title: "ответ · \(reply.user.id == store.userId ? "ты" : reply.user.name)",
+                    preview: reply.text
+                )
             }
 
             HStack(spacing: 8) {
@@ -296,6 +359,7 @@ struct SideChatPanelView: View {
                         .font(.system(size: 15))
                         .foregroundStyle(palette.secondary)
                         .frame(width: 26, height: 26)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
@@ -316,18 +380,36 @@ struct SideChatPanelView: View {
                     .background(palette.background)
                 }
 
-                TextField("написать сообщение...", text: $draftText)
+                TextField(editingMessage != nil ? "изменить сообщение..." : "написать сообщение...", text: $draftText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .foregroundStyle(palette.foreground)
+                    .focused($isDraftFocused)
                     .onSubmit {
                         sendDraft()
+                    }
+                    .onKeyPress(.upArrow) {
+                        guard draftText.isEmpty, editingMessage == nil else {
+                            return .ignored
+                        }
+                        if let lastOwn = store.messages.last(where: { $0.user.id == store.userId }) {
+                            startEditing(lastOwn)
+                            return .handled
+                        }
+                        return .ignored
+                    }
+                    .onKeyPress(.escape) {
+                        guard editingMessage != nil || replyingTo != nil else {
+                            return .ignored
+                        }
+                        cancelComposerMode()
+                        return .handled
                     }
 
                 Button {
                     sendDraft()
                 } label: {
-                    Image(systemName: "arrow.up")
+                    Image(systemName: editingMessage != nil ? "checkmark" : "arrow.up")
                         .font(.system(size: 11.5, weight: .bold))
                         .foregroundStyle(canSend ? palette.primaryButtonFg : palette.secondary)
                         .frame(width: 26, height: 26)
@@ -335,6 +417,7 @@ struct SideChatPanelView: View {
                             Circle()
                                 .fill(canSend ? palette.primaryButtonBg : palette.glassControlBg)
                         )
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -343,8 +426,66 @@ struct SideChatPanelView: View {
             .padding(.trailing, 5)
             .padding(.vertical, 5)
             .adaptiveGlassCapsule()
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+            .padding(.top, (editingMessage != nil || replyingTo != nil) ? 6 : 12)
+            .onChange(of: store.connectionState) { _, state in
+                if state == .connected {
+                    sendError = nil
+                    markVisibleMessagesRead()
+                }
+            }
         }
+    }
+
+    private func composerBanner(icon: String, title: String, preview: String) -> some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(AppPalette.accent)
+                .frame(width: 2.5, height: 26)
+
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(AppPalette.accent)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(AppPalette.accent)
+                    .lineLimit(1)
+                Text(preview)
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                cancelComposerMode()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("отменить (Esc)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(palette.surfaceMuted)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.border, lineWidth: 0.7)
+                )
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
@@ -357,11 +498,135 @@ struct SideChatPanelView: View {
         }
     }
 
+    private func markVisibleMessagesRead() {
+        guard store.isChatVisible, isNearBottom, NSApp.isActive else { return }
+        if let lastId = store.messages.last?.id {
+            store.markChatRead(upTo: lastId)
+        }
+    }
+
+    private func startReply(to message: ChatMessage) {
+        editingMessage = nil
+        replyingTo = message
+        focusDraft()
+    }
+
+    private func startEditing(_ message: ChatMessage) {
+        replyingTo = nil
+        editingMessage = message
+        draftText = message.text
+        focusDraft()
+    }
+
+    private func cancelComposerMode() {
+        if editingMessage != nil {
+            editingMessage = nil
+            draftText = ""
+        } else if replyingTo != nil {
+            replyingTo = nil
+        }
+        sendError = nil
+        focusDraft()
+    }
+
+    private func focusDraft() {
+        DispatchQueue.main.async {
+            isDraftFocused = true
+        }
+    }
+
+    private func jumpToMessage(id: String, proxy: ScrollViewProxy) {
+        guard store.messages.contains(where: { $0.id == id }) else { return }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            proxy.scrollTo(id, anchor: .center)
+        }
+        highlightedMessageId = id
+        highlightClearTask?.cancel()
+        highlightClearTask = Task {
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.3)) {
+                    if highlightedMessageId == id {
+                        highlightedMessageId = nil
+                    }
+                }
+            }
+        }
+    }
+
     private func sendDraft() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        store.sendChatMessage(text)
+        if let editing = editingMessage {
+            if text == editing.text {
+                editingMessage = nil
+                sendError = nil
+                draftText = ""
+                focusDraft()
+                return
+            }
+            guard store.editChatMessage(messageId: editing.id, text: text) else {
+                sendError = "нет связи — изменение не сохранено"
+                return
+            }
+            editingMessage = nil
+            sendError = nil
+            draftText = ""
+            focusDraft()
+            return
+        }
+        guard store.sendChatMessage(text, replyToId: replyingTo?.id) else {
+            sendError = "нет связи — сообщение не отправлено"
+            return
+        }
+        replyingTo = nil
+        sendError = nil
         draftText = ""
+        focusDraft()
+    }
+
+    private func handlePendingChatFocus() {
+        guard store.chatFocusRequestID != lastHandledFocusRequestID else { return }
+        lastHandledFocusRequestID = store.chatFocusRequestID
+        focusDraft()
+    }
+
+    private var chatResizeHandle: some View {
+        ZStack {
+            Color.clear
+            if isResizeHovered || dragStartWidth != nil {
+                Rectangle()
+                    .fill(AppPalette.accent.opacity(dragStartWidth != nil ? 0.75 : 0.45))
+                    .frame(width: 2)
+                    .padding(.vertical, 12)
+            }
+        }
+        .frame(width: 8)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isResizeHovered = hovering
+            if hovering {
+                NSCursor.resizeLeftRight.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStartWidth == nil {
+                        dragStartWidth = store.chatPanelWidth
+                    }
+                    let base = dragStartWidth ?? store.chatPanelWidth
+                    let delta = store.fullscreenChatSide == .trailing ? -value.translation.width : value.translation.width
+                    store.chatPanelWidth = min(max(base + delta, RoomStore.minChatWidth), RoomStore.maxChatWidth)
+                }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                    store.saveChatPanelWidth()
+                }
+        )
     }
 }
 
@@ -387,17 +652,17 @@ private struct ChatMessageBubbleRow: View {
     let message: ChatMessage
     let isOwn: Bool
     let isGroupedWithPrevious: Bool
+    let messageStyle: ChatMessageStyle
     let visualStyle: VisualStyle
     let currentUserId: String
+    let isHighlighted: Bool
     let palette: AppPalette
     let onToggleReaction: (String) -> Void
+    let onReply: () -> Void
+    let onEdit: () -> Void
+    let onJumpToReply: (String) -> Void
 
     @State private var isRowHovered = false
-    @State private var isBarHovered = false
-
-    private var showReactions: Bool {
-        isRowHovered || isBarHovered
-    }
 
     private var sortedReactions: [(emoji: String, users: [String])] {
         message.reactions
@@ -415,6 +680,10 @@ private struct ChatMessageBubbleRow: View {
         return alreadyReacted || myReactionCount < RoomStore.maxReactionsPerUser
     }
 
+    private var isReadByOthers: Bool {
+        message.isReadByOthers(currentUserId: currentUserId)
+    }
+
     private var bubbleShape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
             topLeadingRadius: isGroupedWithPrevious && !isOwn ? 8 : 16,
@@ -427,22 +696,63 @@ private struct ChatMessageBubbleRow: View {
 
     var body: some View {
         Group {
-            if visualStyle == .editorial {
-                editorialRow
+            if messageStyle == .plain {
+                plainRow
             } else {
-                liquidGlassRow
+                bubbleRow
             }
         }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHighlighted ? AppPalette.accent.opacity(0.22) : Color.clear)
+        )
+        .padding(.horizontal, -4)
         .contentShape(Rectangle())
-        .zIndex(showReactions ? 10 : 0)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.14)) {
                 isRowHovered = hovering
             }
         }
+        .contextMenu {
+            ForEach(quickReactions, id: \.self) { emoji in
+                let reacted = message.reactions[emoji]?.contains(currentUserId) ?? false
+                let allowed = canToggle(emoji)
+                Button {
+                    onToggleReaction(emoji)
+                } label: {
+                    Text(reacted ? "\(emoji)  убрать реакцию" : emoji)
+                }
+                .disabled(!allowed)
+            }
+
+            Divider()
+
+            Button {
+                onReply()
+            } label: {
+                Label("ответить", systemImage: "arrowshape.turn.up.left")
+            }
+
+            if isOwn {
+                Button {
+                    onEdit()
+                } label: {
+                    Label("редактировать", systemImage: "pencil")
+                }
+            }
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(message.text, forType: .string)
+            } label: {
+                Label("копировать текст", systemImage: "doc.on.doc")
+            }
+        }
     }
 
-    private var editorialRow: some View {
+    private var plainRow: some View {
         VStack(alignment: .leading, spacing: 3) {
             if !isGroupedWithPrevious {
                 HStack(spacing: 6) {
@@ -458,19 +768,22 @@ private struct ChatMessageBubbleRow: View {
                 .padding(.bottom, 1)
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(message.text)
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.foreground.opacity(isOwn ? 0.88 : 0.96))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 4) {
+                if let reply = message.replyTo {
+                    replyQuoteView(reply, insideOwnBubble: false)
+                }
 
-                Spacer(minLength: 4)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(message.text)
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.foreground.opacity(isOwn ? 0.88 : 0.96))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                Text(Self.timeFormatter.string(from: message.date))
-                    .font(AppTypography.monoMicro)
-                    .foregroundStyle(palette.tertiary)
-                    .opacity(isRowHovered ? 1 : 0)
+                    Spacer(minLength: 4)
+
+                    metaRow(insideOwnBubble: false)
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
@@ -483,21 +796,9 @@ private struct ChatMessageBubbleRow: View {
             reactionsRow
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(alignment: .topTrailing) {
-            if showReactions {
-                quickReactionBar
-                    .fixedSize()
-                    .offset(y: -22)
-                    .onHover { hovering in
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            isBarHovered = hovering
-                        }
-                    }
-            }
-        }
     }
 
-    private var liquidGlassRow: some View {
+    private var bubbleRow: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if isOwn {
                 Spacer(minLength: 42)
@@ -524,19 +825,20 @@ private struct ChatMessageBubbleRow: View {
                     .padding(.leading, 4)
             }
 
-            HStack(alignment: .bottom, spacing: 6) {
-                Text(message.text)
-                    .font(.system(size: 13))
-                    .foregroundStyle(isOwn ? Color.white : palette.foreground)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 5) {
+                if let reply = message.replyTo {
+                    replyQuoteView(reply, insideOwnBubble: isOwn)
+                }
 
-                if isRowHovered {
-                    Text(Self.timeFormatter.string(from: message.date))
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(isOwn ? Color.white.opacity(0.75) : palette.tertiary)
-                        .padding(.bottom, 1)
-                        .transition(.opacity)
+                HStack(alignment: .bottom, spacing: 6) {
+                    Text(message.text)
+                        .font(.system(size: 13))
+                        .foregroundStyle(isOwn ? Color.white : palette.foreground)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    metaRow(insideOwnBubble: isOwn)
+                        .padding(.bottom, 0.5)
                 }
             }
             .padding(.horizontal, 12)
@@ -550,7 +852,7 @@ private struct ChatMessageBubbleRow: View {
                         )
                 } else {
                     bubbleShape
-                        .fill(palette.otherBubble.opacity(0.76))
+                        .fill(palette.otherBubble.opacity(visualStyle == .editorial ? 0.92 : 0.76))
                         .overlay(
                             bubbleShape.strokeBorder(palette.border, lineWidth: 0.7)
                         )
@@ -559,18 +861,75 @@ private struct ChatMessageBubbleRow: View {
 
             reactionsRow
         }
-        .overlay(alignment: isOwn ? .topTrailing : .topLeading) {
-            if showReactions {
-                quickReactionBar
-                    .fixedSize()
-                    .offset(y: isOwn ? -22 : -14)
-                    .onHover { hovering in
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            isBarHovered = hovering
-                        }
-                    }
+    }
+
+    private func replyQuoteView(_ reply: ChatReplyPreview, insideOwnBubble: Bool) -> some View {
+        Button {
+            onJumpToReply(reply.id)
+        } label: {
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(insideOwnBubble ? Color.white.opacity(0.85) : AppPalette.accent)
+                    .frame(width: 2.5)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(reply.author)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.95) : AppPalette.accent)
+                        .lineLimit(1)
+                    Text(reply.text)
+                        .font(.system(size: 11))
+                        .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.78) : palette.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(insideOwnBubble ? Color.white.opacity(0.14) : palette.surfaceMuted)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("перейти к сообщению")
+    }
+
+    private func metaRow(insideOwnBubble: Bool) -> some View {
+        HStack(spacing: 3) {
+            if message.isEdited {
+                Text("изм.")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.68) : palette.tertiary)
+            }
+            Text(Self.timeFormatter.string(from: message.date))
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.72) : palette.tertiary)
+            if isOwn {
+                readReceiptIcon(insideOwnBubble: insideOwnBubble)
             }
         }
+        .fixedSize()
+    }
+
+    private func readReceiptIcon(insideOwnBubble: Bool) -> some View {
+        let color: Color = if insideOwnBubble {
+            isReadByOthers ? Color.white.opacity(0.95) : Color.white.opacity(0.55)
+        } else {
+            isReadByOthers ? AppPalette.accent : palette.tertiary
+        }
+        return HStack(spacing: -4.5) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 8.5, weight: .bold))
+            if isReadByOthers {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 8.5, weight: .bold))
+            }
+        }
+        .foregroundStyle(color)
+        .help(isReadByOthers ? "прочитано" : "доставлено")
     }
 
     @ViewBuilder
@@ -603,39 +962,11 @@ private struct ChatMessageBubbleRow: View {
                     .buttonStyle(.plain)
                     .disabled(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser)
                     .opacity(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser ? 0.5 : 1.0)
-                    .help(reacted ? "убрать реакцию" : (myReactionCount >= RoomStore.maxReactionsPerUser ? "максимум 3 реакции" : "поставить реакцию"))
+                    .help(reacted ? "убрать реакцию" : (myReactionCount >= RoomStore.maxReactionsPerUser ? "максимум \(RoomStore.maxReactionsPerUser) реакции" : "поставить реакцию"))
                 }
             }
             .padding(.top, 1)
         }
-    }
-
-    private var quickReactionBar: some View {
-        HStack(spacing: 4) {
-            ForEach(quickReactions, id: \.self) { emoji in
-                let reacted = message.reactions[emoji]?.contains(currentUserId) ?? false
-                let allowed = canToggle(emoji)
-                Button {
-                    onToggleReaction(emoji)
-                } label: {
-                    Text(emoji)
-                        .font(.system(size: 12))
-                        .frame(width: 22, height: 22)
-                        .background(
-                            Circle()
-                                .fill(reacted ? AppPalette.accent.opacity(0.28) : Color.clear)
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(!allowed)
-                .opacity(allowed ? 1.0 : 0.32)
-                .help(reacted ? "убрать реакцию" : (allowed ? "реакция" : "максимум 3 реакции"))
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .adaptiveGlassCapsule()
-        .transition(.opacity.combined(with: .scale(scale: 0.92)))
     }
 
     private static let timeFormatter: DateFormatter = {

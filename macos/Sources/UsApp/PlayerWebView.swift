@@ -38,6 +38,17 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     var onWebContentProcessTerminated: (() -> Void)?
     private(set) var isWebInputFocused: Bool = false
 
+    var isWebViewFirstResponder: Bool {
+        guard let webView, let responder = webView.window?.firstResponder as? NSView else {
+            return false
+        }
+        return responder === webView || responder.isDescendant(of: webView)
+    }
+
+    func resetWebInputFocus() {
+        isWebInputFocused = false
+    }
+
     private var mode: Mode = .serverPlayer
     private var apiReady = false
     private var directReady = false
@@ -108,6 +119,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
 
             currentDirectURL = directURL
             directReady = false
+            isWebInputFocused = false
             onVideoHookedChange?(false)
             pendingDirectInit = (startSeconds, shouldPlay)
             let req = URLRequest(url: directURL)
@@ -260,7 +272,12 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         }
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        isWebInputFocused = false
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isWebInputFocused = false
         if mode == .directSite {
             directReady = true
             if let initState = pendingDirectInit {

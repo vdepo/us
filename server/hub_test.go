@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -230,8 +231,8 @@ func TestSyncVideoPlaybackChatAndReactions(t *testing.T) {
 		t.Fatalf("expected reaction removed, got %+v", r2.Reactions)
 	}
 
-	// 5. Reaction limit: max 3 per user per message; 4th is ignored, removing 1 allows adding another
-	for _, em := range []string{"❤️", "😂", "🔥"} {
+	// 5. Reaction limit: max 2 per user per message; 3rd is ignored, removing 1 allows adding another
+	for _, em := range []string{"❤️", "🔥"} {
 		if err := c2.WriteJSON(IncomingMessage{
 			Type:      "chat_react",
 			MessageID: m1.Message.ID,
@@ -242,7 +243,7 @@ func TestSyncVideoPlaybackChatAndReactions(t *testing.T) {
 		readUntilType(t, c1, "chat_reaction")
 		readUntilType(t, c2, "chat_reaction")
 	}
-	// 4th reaction from c2 should be ignored
+	// 3rd reaction from c2 should be ignored
 	if err := c2.WriteJSON(IncomingMessage{
 		Type:      "chat_react",
 		MessageID: m1.Message.ID,
@@ -261,7 +262,7 @@ func TestSyncVideoPlaybackChatAndReactions(t *testing.T) {
 	rAfterRemove := readUntilType(t, c1, "chat_reaction")
 	readUntilType(t, c2, "chat_reaction")
 	if len(rAfterRemove.Reactions["👍"]) != 0 || len(rAfterRemove.Reactions["🔥"]) != 0 {
-		t.Fatalf("expected 4th reaction ignored and 🔥 removed, got %+v", rAfterRemove.Reactions)
+		t.Fatalf("expected 3rd reaction ignored and 🔥 removed, got %+v", rAfterRemove.Reactions)
 	}
 	if err := c2.WriteJSON(IncomingMessage{
 		Type:      "chat_react",
@@ -812,4 +813,146 @@ func TestQueueAutoAdvanceByVideoLoader(t *testing.T) {
 		t.Fatalf("expected duplicate stale auto-advance to be ignored, got %+v", stray)
 	}
 	_ = initSnap
+}
+
+func TestChatReactionRemovalEmitsEmptyMapAndAutoPauseOnEmptyRoom(t *testing.T) {
+	hub := NewHub()
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	readUntilType(t, c1, "state")
+	readUntilType(t, c1, "users")
+
+	// Send chat message, add single reaction, then remove it.
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_send", Text: "hello"})
+	chatEv := readUntilType(t, c1, "chat_message")
+	msgID := chatEv.Message.ID
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_react", MessageID: msgID, Emoji: "🔥"})
+	added := readUntilType(t, c1, "chat_reaction")
+	if len(added.Reactions["🔥"]) != 1 {
+		t.Fatalf("expected 1 reaction after add, got %+v", added.Reactions)
+	}
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_react", MessageID: msgID, Emoji: "🔥"})
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw, err := c1.ReadMessage()
+	if err != nil {
+		t.Fatalf("read raw reaction removal failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"reactions":{}`) {
+		t.Fatalf("expected explicit empty reactions map in JSON, got: %s", string(raw))
+	}
+
+	// Start playback, then disconnect the last client; room must auto-pause while preserving timeSec.
+	_ = c1.WriteJSON(IncomingMessage{Type: "video_load", Provider: "youtube", VideoID: "dQw4w9WgXcQ", StartTime: 42})
+	_ = c1.WriteJSON(IncomingMessage{Type: "playback", Action: "play", Time: 42})
+	time.Sleep(120 * time.Millisecond)
+	_ = c1.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.ClientCount() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
+	snap := readUntilType(t, c2, "state")
+	if snap.Room == nil {
+		t.Fatalf("expected room snapshot")
+	}
+	if snap.Room.Playing {
+		t.Fatalf("expected room to auto-pause when last client left")
+	}
+	if snap.Room.Time < 42.0 {
+		t.Fatalf("expected preserved timeSec >= 42, got %v", snap.Room.Time)
+	}
+}
+
+func TestChatReplyEditReadAndLegacyReactionRemoval(t *testing.T) {
+	hub := NewHub()
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	defer c1.Close()
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	_ = readUntilType(t, c1, "state")
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
+	_ = readUntilType(t, c2, "state")
+	_ = readUntilType(t, c1, "users")
+
+	// 1. Send original message and reply to it
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_send", Text: "оригинальное сообщение"})
+	m1 := readUntilType(t, c1, "chat_message")
+	_ = readUntilType(t, c2, "chat_message")
+
+	_ = c2.WriteJSON(IncomingMessage{
+		Type:      "chat_send",
+		Text:      "ответ на него",
+		ReplyToID: m1.Message.ID,
+	})
+	m2 := readUntilType(t, c1, "chat_message")
+	_ = readUntilType(t, c2, "chat_message")
+	if m2.Message == nil || m2.Message.ReplyTo == nil {
+		t.Fatalf("expected replyTo preview on reply message, got %+v", m2.Message)
+	}
+	if m2.Message.ReplyTo.ID != m1.Message.ID || m2.Message.ReplyTo.Author != "roma" || m2.Message.ReplyTo.Text != "оригинальное сообщение" {
+		t.Fatalf("unexpected replyTo preview: %+v", m2.Message.ReplyTo)
+	}
+
+	// 2. Edit by non-author must be ignored; edit by author updates text, editedAt, and reply preview (truncated to 120 runes)
+	_ = c2.WriteJSON(IncomingMessage{Type: "chat_edit", MessageID: m1.Message.ID, Text: "чужая правка"})
+	longEdited := strings.Repeat("а", 150)
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_edit", MessageID: m1.Message.ID, Text: longEdited})
+	editEvt1 := readUntilType(t, c1, "chat_edit")
+	editEvt2 := readUntilType(t, c2, "chat_edit")
+	if editEvt1.MessageID != m1.Message.ID || editEvt1.Text != longEdited || editEvt1.EditedAt == 0 || editEvt2.Text != longEdited {
+		t.Fatalf("unexpected chat_edit event: %+v / %+v", editEvt1, editEvt2)
+	}
+
+	// 3. Read receipt marks messages up to messageId and persists in snapshot
+	_ = c2.WriteJSON(IncomingMessage{Type: "chat_read", MessageID: m1.Message.ID})
+	readEvt1 := readUntilType(t, c1, "chat_read")
+	_ = readUntilType(t, c2, "chat_read")
+	if readEvt1.SenderID != "u2" || readEvt1.MessageID != m1.Message.ID {
+		t.Fatalf("unexpected chat_read event: %+v", readEvt1)
+	}
+
+	// 4. Legacy message with 3 reactions from same user still allows removing a reaction under new limit 2
+	hub.mu.Lock()
+	hub.messages[0].Reactions = map[string][]string{
+		"❤️": {"u2"},
+		"😂":  {"u2"},
+		"🔥":  {"u2"},
+	}
+	hub.mu.Unlock()
+
+	_ = c2.WriteJSON(IncomingMessage{Type: "chat_react", MessageID: m1.Message.ID, Emoji: "😂"})
+	reactEvt := readUntilType(t, c1, "chat_reaction")
+	_ = readUntilType(t, c2, "chat_reaction")
+	if len(reactEvt.Reactions["😂"]) != 0 || len(reactEvt.Reactions) != 2 {
+		t.Fatalf("expected legacy 3rd reaction removed cleanly, got %+v", reactEvt.Reactions)
+	}
+
+	// 5. Snapshot reflects editedAt, truncated replyTo preview (120 runes), and readBy
+	c3 := dialTestWS(t, ts.URL, "")
+	defer c3.Close()
+	_ = c3.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u3", Name: "guest"}})
+	snap := readUntilType(t, c3, "state")
+	if snap.Room == nil || len(snap.Room.Messages) != 2 {
+		t.Fatalf("expected 2 messages in snapshot, got %+v", snap.Room)
+	}
+	if snap.Room.Messages[0].EditedAt == 0 || !slices.Contains(snap.Room.Messages[0].ReadBy, "u2") {
+		t.Fatalf("expected editedAt and readBy in snapshot msg[0], got %+v", snap.Room.Messages[0])
+	}
+	if snap.Room.Messages[1].ReplyTo == nil || len([]rune(snap.Room.Messages[1].ReplyTo.Text)) != maxReplyPreviewRunes {
+		t.Fatalf("expected replyTo text truncated to %d runes, got %+v", maxReplyPreviewRunes, snap.Room.Messages[1].ReplyTo)
+	}
 }

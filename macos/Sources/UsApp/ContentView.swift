@@ -309,6 +309,31 @@ struct ContentView: View {
             return false
         }
 
+        let hasNoModifiers = event.modifierFlags.intersection(KeyCombo.relevantModifiers).isEmpty
+        if event.keyCode == 53 && hasNoModifiers {
+            var didResign = false
+            if isURLFieldFocused {
+                isURLFieldFocused = false
+                didResign = true
+            }
+            if let keyWindow = NSApp.keyWindow,
+               let responder = keyWindow.firstResponder,
+               (responder is NSText || responder is NSTextField) {
+                keyWindow.makeFirstResponder(nil)
+                didResign = true
+            }
+            if store.playerBridge.isWebInputFocused {
+                store.playerBridge.resetWebInputFocus()
+            }
+            if didResign {
+                return true
+            }
+        }
+
+        if store.playerBridge.isWebInputFocused && !store.playerBridge.isWebViewFirstResponder {
+            store.playerBridge.resetWebInputFocus()
+        }
+
         let isTextFocused: Bool = {
             if showHistoryPopover || showQueuePopover || showReactionsEditorPopover || isURLFieldFocused {
                 return true
@@ -317,7 +342,7 @@ struct ContentView: View {
                (responder is NSText || responder is NSTextField) {
                 return true
             }
-            return store.playerBridge.isWebInputFocused
+            return store.playerBridge.isWebInputFocused && store.playerBridge.isWebViewFirstResponder
         }()
 
         for action in AppShortcutAction.allCases {
@@ -342,8 +367,12 @@ struct ContentView: View {
             return true
         case .toggleChat:
             if !store.isMiniMode {
+                let willOpen = !store.isChatVisible
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     store.toggleChatVisible()
+                }
+                if willOpen {
+                    store.requestChatInputFocus()
                 }
             }
             return true
@@ -521,6 +550,7 @@ struct ContentView: View {
                             .foregroundStyle(store.isPlayerMuted ? AppPalette.warning : .white.opacity(0.92))
                             .frame(width: 24, height: 24)
                             .background(Circle().fill(Color.black.opacity(0.55)))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .help(muteHint)
@@ -534,6 +564,7 @@ struct ContentView: View {
                             .foregroundStyle(.white.opacity(0.92))
                             .frame(width: 24, height: 24)
                             .background(Circle().fill(Color.black.opacity(0.55)))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .help(playPauseHint)
@@ -546,6 +577,7 @@ struct ContentView: View {
                             .foregroundStyle(.white.opacity(0.92))
                             .frame(width: 24, height: 24)
                             .background(Circle().fill(Color.black.opacity(0.55)))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .help("развернуть окно")
@@ -725,10 +757,10 @@ struct ContentView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .adaptiveGlassCapsule(prominent: true)
-        .keyboardShortcut("k", modifiers: .command)
         .help("открыть чат (⌘K)")
     }
 
@@ -745,6 +777,7 @@ struct ContentView: View {
             .foregroundStyle(palette.foreground)
             .padding(.horizontal, 11)
             .padding(.vertical, 7)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .adaptiveGlassCapsule(prominent: true)
@@ -831,6 +864,7 @@ struct ContentView: View {
                             Circle()
                                 .fill(canSubmitURL ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(palette.secondary.opacity(0.28)))
                         )
+                        .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSubmitURL || store.isResolvingURL)
@@ -913,6 +947,7 @@ struct ContentView: View {
                         Capsule()
                             .fill(store.isChatExpanded ? palette.accentSoft : Color.clear)
                     )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule()
@@ -932,6 +967,7 @@ struct ContentView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.foreground.opacity(0.85))
                         .frame(width: 32, height: 32)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule()
@@ -945,6 +981,7 @@ struct ContentView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.foreground.opacity(0.85))
                         .frame(width: 32, height: 32)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule()
@@ -958,6 +995,7 @@ struct ContentView: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.foreground.opacity(0.85))
                         .frame(width: 32, height: 32)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule(prominent: store.hasActiveMedia)

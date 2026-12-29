@@ -6,15 +6,47 @@ struct UserProfile: Codable, Identifiable, Equatable, Sendable {
     var avatar: String
 }
 
+struct ChatReplyPreview: Codable, Equatable, Sendable {
+    var id: String
+    var author: String
+    var text: String
+}
+
+enum ChatMessageStyle: String, CaseIterable, Identifiable, Sendable {
+    case bubbles
+    case plain
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .bubbles: return "баблы"
+        case .plain: return "текст"
+        }
+    }
+}
+
 struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var user: UserProfile
     var text: String
     var ts: Int64
     var reactions: [String: [String]]
+    var replyTo: ChatReplyPreview?
+    var editedAt: Int64?
+    var readBy: [String]?
 
     var date: Date {
         Date(timeIntervalSince1970: TimeInterval(ts) / 1000.0)
+    }
+
+    var isEdited: Bool {
+        (editedAt ?? 0) > 0
+    }
+
+    func isReadByOthers(currentUserId: String) -> Bool {
+        guard let readBy else { return false }
+        return readBy.contains(where: { $0 != currentUserId })
     }
 }
 
@@ -149,6 +181,7 @@ struct OutgoingWSMessage: Encodable, Sendable {
     var seq: UInt64?
     var clientTime: Int64?
     var text: String?
+    var replyToId: String?
     var messageId: String?
     var emoji: String?
 }
@@ -171,6 +204,8 @@ struct IncomingWSMessage: Decodable, Sendable {
     var seq: UInt64?
     var message: ChatMessage?
     var messageId: String?
+    var text: String?
+    var editedAt: Int64?
     var reactions: [String: [String]]?
     var queue: [QueueItem]?
     var emoji: String?

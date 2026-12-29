@@ -493,6 +493,99 @@ struct SettingsView: View {
                         )
 
                         HStack(spacing: 10) {
+                            Image(systemName: "speaker.wave.2")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.secondary)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("звук уведомлений")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(palette.foreground)
+                                Text("при новом сообщении в скрытом чате")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.secondary)
+                            }
+
+                            Spacer()
+
+                            Picker("", selection: $store.notificationSound) {
+                                ForEach(NotificationSoundOption.allCases) { option in
+                                    Text(option.label).tag(option)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: 116)
+
+                            Button {
+                                store.previewNotificationSound(store.notificationSound)
+                            } label: {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(store.notificationSound == .none ? palette.secondary.opacity(0.45) : palette.foreground.opacity(0.9))
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        Circle()
+                                            .fill(palette.glassControlBg)
+                                            .overlay(
+                                                Circle()
+                                                    .strokeBorder(palette.specularBorder, lineWidth: 0.7)
+                                            )
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.notificationSound == .none)
+                            .help("проверить звук")
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+
+                        HStack(spacing: 10) {
+                            Image(systemName: "text.bubble")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.secondary)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("вид сообщений")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(palette.foreground)
+                                Text("баблы как в мессенджере или обычный текст")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.secondary)
+                            }
+
+                            Spacer()
+
+                            Picker("", selection: $store.chatMessageStyle) {
+                                ForEach(ChatMessageStyle.allCases) { style in
+                                    Text(style.label).tag(style)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 146)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+
+                        HStack(spacing: 10) {
                             Image(systemName: "face.smiling")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(palette.secondary)
@@ -575,44 +668,77 @@ struct SettingsView: View {
                     }
 
                     settingsCard("обновления") {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("us \(appVersionText)")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(palette.foreground)
-                                Text(updater.isPackagedApp ? "автообновление через GitHub Releases" : "доступно в собранном .app")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(palette.secondary)
+                        VStack(spacing: 8) {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("us \(appVersionText)")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(palette.foreground)
+                                    Text(updater.isPackagedApp ? "обновления через GitHub Releases" : "доступно в собранном .app")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.secondary)
+                                }
+                                Spacer()
+                                Button {
+                                    updater.checkForUpdates()
+                                } label: {
+                                    Text("проверить обновления")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(palette.foreground)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            Capsule()
+                                                .fill(palette.surfaceMuted)
+                                                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!updater.canCheckForUpdates)
+                                .opacity(updater.canCheckForUpdates ? 1.0 : 0.45)
                             }
-                            Spacer()
-                            Button {
-                                updater.checkForUpdates()
-                            } label: {
-                                Text("проверить обновления")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(palette.foreground)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule()
-                                            .fill(palette.surfaceMuted)
-                                            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(palette.inputBackground)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(palette.border, lineWidth: 0.85)
                                     )
+                            )
+
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("автообновление")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(palette.foreground)
+                                    Text(updater.automaticallyChecksForUpdates ? "тихо проверять и устанавливать обновления в фоне" : "только ручная проверка по кнопке выше")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.secondary)
+                                }
+
+                                Spacer()
+
+                                Toggle("", isOn: Binding(
+                                    get: { updater.automaticallyChecksForUpdates },
+                                    set: { updater.automaticallyChecksForUpdates = $0 }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(!updater.canCheckForUpdates)
-                            .opacity(updater.canCheckForUpdates ? 1.0 : 0.45)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(palette.inputBackground)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(palette.border, lineWidth: 0.85)
+                                    )
+                            )
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(palette.inputBackground)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(palette.border, lineWidth: 0.85)
-                                )
-                        )
                     }
                     }
                 }

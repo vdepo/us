@@ -493,6 +493,7 @@ struct WindowFullscreenObserver: NSViewRepresentable {
             guard let window else { return }
 
             configureCinemaWindow(window)
+            AppDelegate.shared?.registerMainWindow(window)
             onChange(window.styleMask.contains(.fullScreen))
 
             tokens.append(nc.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
@@ -592,6 +593,9 @@ struct WindowPointerActivityMonitor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.onActivity = onActivity
         context.coordinator.onKeyDown = onKeyDown
+        if let window = nsView.window {
+            context.coordinator.attach(to: window)
+        }
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -620,10 +624,26 @@ struct WindowPointerActivityMonitor: NSViewRepresentable {
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
                 guard let self, let targetWindow = self.observedWindow else { return event }
                 if event.type == .keyDown {
-                    if event.window === targetWindow, self.onKeyDown?(event) == true {
+                    let isTargetOrChild = (event.window === targetWindow) || (event.window?.parent === targetWindow)
+                    if isTargetOrChild, self.onKeyDown?(event) == true {
                         return nil
                     }
                     return event
+                }
+                if event.type == .leftMouseDown, event.window === targetWindow {
+                    if let responder = targetWindow.firstResponder as? NSView,
+                       (responder is NSText || responder is NSTextField) {
+                        let hit = targetWindow.contentView?.hitTest(event.locationInWindow)
+                        let clickedInsideText = hit != nil && (
+                            hit === responder
+                            || hit!.isDescendant(of: responder)
+                            || hit is NSText
+                            || hit is NSTextField
+                        )
+                        if !clickedInsideText {
+                            targetWindow.makeFirstResponder(nil)
+                        }
+                    }
                 }
                 if event.window === targetWindow || event.window == nil {
                     let now = ProcessInfo.processInfo.systemUptime

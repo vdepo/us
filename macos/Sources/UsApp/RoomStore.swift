@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Network
 import Observation
+import os
 import SwiftUI
 
 enum FullscreenChatSide: String, CaseIterable {
@@ -10,6 +11,26 @@ enum FullscreenChatSide: String, CaseIterable {
 
     var toggled: FullscreenChatSide {
         self == .leading ? .trailing : .leading
+    }
+}
+
+enum NotificationSoundOption: String, CaseIterable, Identifiable {
+    case glass = "Glass"
+    case tink = "Tink"
+    case pop = "Pop"
+    case ping = "Ping"
+    case purr = "Purr"
+    case submarine = "Submarine"
+    case hero = "Hero"
+    case none = "none"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: return "без звука"
+        default: return rawValue
+        }
     }
 }
 
@@ -68,7 +89,14 @@ final class RoomStore {
         static let fullscreenControlsPosition = "us.fullscreenControlsPosition"
         static let toastPosition = "us.toastPosition"
         static let shortcuts = "us.shortcuts"
+        static let notificationSound = "us.notificationSound"
+        static let chatPanelWidth = "us.chatPanelWidth"
+        static let chatMessageStyle = "us.chatMessageStyle"
     }
+
+    static let minChatWidth: CGFloat = 240
+    static let maxChatWidth: CGFloat = 520
+    static let defaultChatWidth: CGFloat = 320
 
     struct NormalizedPosition: Codable, Equatable {
         var x: Double
@@ -90,6 +118,18 @@ final class RoomStore {
             UserDefaults.standard.set(visualStyle.rawValue, forKey: Keys.visualStyle)
         }
     }
+    var notificationSound: NotificationSoundOption = .glass {
+        didSet {
+            UserDefaults.standard.set(notificationSound.rawValue, forKey: Keys.notificationSound)
+        }
+    }
+    var chatMessageStyle: ChatMessageStyle = .bubbles {
+        didSet {
+            UserDefaults.standard.set(chatMessageStyle.rawValue, forKey: Keys.chatMessageStyle)
+        }
+    }
+    var chatPanelWidth: CGFloat = RoomStore.defaultChatWidth
+    var chatFocusRequestID: Int = 0
     var fullscreenChatSide: FullscreenChatSide {
         didSet {
             UserDefaults.standard.set(fullscreenChatSide.rawValue, forKey: Keys.fullscreenChatSide)
@@ -176,7 +216,7 @@ final class RoomStore {
         }
     }
 
-    static let maxReactionsPerUser = 3
+    static let maxReactionsPerUser = 2
     static let maxQueueItems = 50
     static let quickVideoReactions: [String] = ["❤️", "😂", "🔥", "😮", "👏", "💀"]
     static let videoReactionPalette: [String] = [
@@ -197,6 +237,7 @@ final class RoomStore {
     @ObservationIgnored private var lastVideoReactionSentAt: Date = .distantPast
     @ObservationIgnored private var chatExpandedBeforeMiniMode: Bool = true
     @ObservationIgnored private var reactionRemovalTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var lastSentReadMessageId: String = ""
 
     var isChatExpanded: Bool = true {
         didSet {
@@ -239,6 +280,16 @@ final class RoomStore {
 
     func toggleChatVisible() {
         setChatVisible(!isChatVisible)
+    }
+
+    func requestChatInputFocus() {
+        chatFocusRequestID += 1
+    }
+
+    func saveChatPanelWidth() {
+        let clamped = min(max(chatPanelWidth, Self.minChatWidth), Self.maxChatWidth)
+        chatPanelWidth = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: Keys.chatPanelWidth)
     }
 
     func toggleVideoReactionsBar() {
@@ -378,6 +429,7 @@ final class RoomStore {
 
     @ObservationIgnored private let jsonEncoder = JSONEncoder()
     @ObservationIgnored private let jsonDecoder = JSONDecoder()
+    @ObservationIgnored private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "us.app", category: "sync")
     @ObservationIgnored private(set) var latestRawDriftSeconds: Double = 0
     @ObservationIgnored private var pendingProgressByKey: [String: (position: Double, duration: Double, updatedAt: Date)] = [:]
 
@@ -430,6 +482,12 @@ final class RoomStore {
         self.avatar = d.string(forKey: Keys.avatar) ?? "🍿"
         self.themeMode = d.string(forKey: Keys.themeMode).flatMap(ThemeMode.init(rawValue:)) ?? .dark
         self.visualStyle = d.string(forKey: Keys.visualStyle).flatMap(VisualStyle.init(rawValue:)) ?? .liquidGlass
+        self.notificationSound = d.string(forKey: Keys.notificationSound).flatMap(NotificationSoundOption.init(rawValue:)) ?? .glass
+        self.chatMessageStyle = d.string(forKey: Keys.chatMessageStyle).flatMap(ChatMessageStyle.init(rawValue:)) ?? .bubbles
+        let savedChatWidth = d.double(forKey: Keys.chatPanelWidth)
+        if savedChatWidth > 0 {
+            self.chatPanelWidth = min(max(CGFloat(savedChatWidth), Self.minChatWidth), Self.maxChatWidth)
+        }
         self.fullscreenChatSide = d.string(forKey: Keys.fullscreenChatSide).flatMap(FullscreenChatSide.init(rawValue:)) ?? .trailing
         if let rawHistory = d.data(forKey: Keys.watchHistory),
            let decoded = try? JSONDecoder().decode([WatchHistoryItem].self, from: rawHistory) {
@@ -626,6 +684,7 @@ final class RoomStore {
         }
 
         connectionState = .connecting
+        logger.info("ws connect: \(ep.wsURL.host ?? "unknown", privacy: .public)")
         let task = session.webSocketTask(with: ep.wsURL)
         self.wsTask = task
         task.resume()
@@ -642,6 +701,7 @@ final class RoomStore {
     }
 
     private func disconnectCurrent() {
+        let hadTask = wsTask != nil
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         pingLoopTask?.cancel()
@@ -650,6 +710,9 @@ final class RoomStore {
         verifyConnectionTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
+        if hadTask {
+            logger.info("ws disconnect")
+        }
     }
 
     private func runReceiveLoop(task: URLSessionWebSocketTask) async {
@@ -660,6 +723,7 @@ final class RoomStore {
                     connectionState = .connected
                     reconnectAttempt = 0
                     reconnectAttemptCount = 0
+                    logger.info("ws connected")
                 }
                 switch message {
                 case .string(let text):
@@ -675,6 +739,7 @@ final class RoomStore {
                 if Task.isCancelled || self.wsTask !== task {
                     return
                 }
+                logger.error("ws receive error: \(error.localizedDescription, privacy: .public)")
                 disconnectCurrent()
                 connectionState = .error("нет связи")
                 scheduleReconnect()
@@ -691,6 +756,7 @@ final class RoomStore {
             let alive = await sendNativePing(task: task, timeout: Self.pingTimeoutSeconds)
             guard !Task.isCancelled, self.wsTask === task else { return }
             if !alive {
+                logger.warning("ws ping timeout/failure")
                 disconnectCurrent()
                 connectionState = .error("нет связи")
                 scheduleReconnect()
@@ -702,24 +768,31 @@ final class RoomStore {
     }
 
     private func sendNativePing(task: URLSessionWebSocketTask, timeout: TimeInterval) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await withCheckedContinuation { cont in
-                    task.sendPing { error in
-                        cont.resume(returning: error == nil)
-                    }
+        await withCheckedContinuation { cont in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+
+            task.sendPing { error in
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if shouldResume {
+                    cont.resume(returning: error == nil)
                 }
             }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(timeout))
-                if !Task.isCancelled {
+
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                let timedOut = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if timedOut {
                     task.cancel(with: .goingAway, reason: nil)
+                    cont.resume(returning: false)
                 }
-                return false
             }
-            let result = await group.next() ?? false
-            group.cancelAll()
-            return result
         }
     }
 
@@ -944,7 +1017,11 @@ final class RoomStore {
     }
 
     private func handleIncoming(data: Data) {
-        guard let msg = try? jsonDecoder.decode(IncomingWSMessage.self, from: data) else {
+        let msg: IncomingWSMessage
+        do {
+            msg = try jsonDecoder.decode(IncomingWSMessage.self, from: data)
+        } catch {
+            logger.error("ws decode error: \(error.localizedDescription, privacy: .public) bytes=\(data.count)")
             return
         }
 
@@ -963,6 +1040,7 @@ final class RoomStore {
             let previousMedia = currentMedia
             self.users = room.users
             self.messages = room.messages
+            self.lastSentReadMessageId = ""
             self.queue = room.queue ?? []
             lastAppliedSeq = room.seq
             lastAppliedUpdatedAt = room.updatedAt
@@ -1094,9 +1172,37 @@ final class RoomStore {
             }
 
         case "chat_reaction":
-            if let messageId = msg.messageId, let reactions = msg.reactions,
+            if let messageId = msg.messageId,
                let idx = self.messages.firstIndex(where: { $0.id == messageId }) {
-                self.messages[idx].reactions = reactions
+                self.messages[idx].reactions = msg.reactions ?? [:]
+            }
+
+        case "chat_edit":
+            if let messageId = msg.messageId,
+               let newText = msg.text,
+               let idx = self.messages.firstIndex(where: { $0.id == messageId }) {
+                self.messages[idx].text = newText
+                if let editedAt = msg.editedAt {
+                    self.messages[idx].editedAt = editedAt
+                }
+                let preview = newText.count > 120 ? String(newText.prefix(120)) : newText
+                for j in self.messages.indices where self.messages[j].replyTo?.id == messageId {
+                    self.messages[j].replyTo?.text = preview
+                }
+            }
+
+        case "chat_read":
+            if let readerId = msg.senderId, !readerId.isEmpty,
+               let messageId = msg.messageId,
+               let targetIdx = self.messages.lastIndex(where: { $0.id == messageId }) {
+                for i in 0...targetIdx {
+                    if self.messages[i].user.id == readerId { continue }
+                    var list = self.messages[i].readBy ?? []
+                    if !list.contains(readerId) {
+                        list.append(readerId)
+                        self.messages[i].readBy = list
+                    }
+                }
             }
 
         case "queue_state":
@@ -1230,8 +1336,16 @@ final class RoomStore {
             return
         }
         lastIncomingSoundAt = now
+        playNotificationSound(notificationSound)
+    }
 
-        guard let baseSound = NSSound(named: NSSound.Name("Glass")) ?? NSSound(named: NSSound.Name("Tink")),
+    func previewNotificationSound(_ option: NotificationSoundOption) {
+        playNotificationSound(option)
+    }
+
+    private func playNotificationSound(_ option: NotificationSoundOption) {
+        guard option != .none else { return }
+        guard let baseSound = NSSound(named: NSSound.Name(option.rawValue)) ?? NSSound(named: NSSound.Name("Tink")),
               let sound = baseSound.copy() as? NSSound else {
             return
         }
@@ -1642,10 +1756,51 @@ final class RoomStore {
         recordSyncEvent(senderId: userId, kind: kind, mediaTime: cleanTime, isLocal: true)
     }
 
-    func sendChatMessage(_ text: String) {
+    @discardableResult
+    func sendChatMessage(_ text: String, replyToId: String? = nil) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        send(OutgoingWSMessage(type: "chat_send", text: trimmed))
+        guard !trimmed.isEmpty else { return false }
+        guard connectionState == .connected, wsTask != nil else {
+            logger.warning("chat_send blocked: state=\(self.connectionState.label, privacy: .public)")
+            return false
+        }
+        logger.debug("chat_send len=\(trimmed.count)")
+        send(OutgoingWSMessage(type: "chat_send", text: trimmed, replyToId: replyToId))
+        return true
+    }
+
+    @discardableResult
+    func editChatMessage(messageId: String, text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !messageId.isEmpty else { return false }
+        guard connectionState == .connected, wsTask != nil else {
+            logger.warning("chat_edit blocked: state=\(self.connectionState.label, privacy: .public)")
+            return false
+        }
+        logger.debug("chat_edit id=\(messageId, privacy: .public) len=\(trimmed.count)")
+        send(OutgoingWSMessage(type: "chat_edit", text: trimmed, messageId: messageId))
+        return true
+    }
+
+    func markChatRead(upTo messageId: String) {
+        guard !messageId.isEmpty,
+              messageId != lastSentReadMessageId,
+              connectionState == .connected,
+              wsTask != nil else {
+            return
+        }
+        guard let targetIdx = messages.lastIndex(where: { $0.id == messageId }) else {
+            return
+        }
+        let hasUnreadOther = messages[0...targetIdx].contains { msg in
+            msg.user.id != userId && !(msg.readBy?.contains(userId) ?? false)
+        }
+        guard hasUnreadOther else {
+            lastSentReadMessageId = messageId
+            return
+        }
+        lastSentReadMessageId = messageId
+        send(OutgoingWSMessage(type: "chat_read", messageId: messageId))
     }
 
     func toggleReaction(messageId: String, emoji: String) {
@@ -1662,15 +1817,20 @@ final class RoomStore {
     }
 
     private func send(_ payload: OutgoingWSMessage) {
-        guard let currentTask = wsTask,
-              let data = try? jsonEncoder.encode(payload),
+        guard let currentTask = wsTask else {
+            logger.warning("ws send dropped (no socket): type=\(payload.type, privacy: .public)")
+            return
+        }
+        guard let data = try? jsonEncoder.encode(payload),
               let text = String(data: data, encoding: .utf8) else {
+            logger.error("ws encode failed: type=\(payload.type, privacy: .public)")
             return
         }
         currentTask.send(.string(text)) { [weak self] error in
-            guard error != nil else { return }
+            guard let error else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.wsTask === currentTask else { return }
+                self.logger.error("ws send error (type=\(payload.type, privacy: .public)): \(error.localizedDescription, privacy: .public)")
                 self.disconnectCurrent()
                 self.connectionState = .error("нет связи")
                 self.scheduleReconnect()
