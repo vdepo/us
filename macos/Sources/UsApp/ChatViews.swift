@@ -83,6 +83,25 @@ private struct CinemaToastRow: View {
     }
 }
 
+private struct ChatScrollMetrics: Equatable {
+    let offsetY: CGFloat
+    let contentHeight: CGFloat
+    let visibleHeight: CGFloat
+    let distanceFromBottom: CGFloat
+
+    var isAtBottom: Bool {
+        distanceFromBottom <= 18
+    }
+}
+
+@MainActor
+private final class ChatScrollMemory {
+    static let shared = ChatScrollMemory()
+
+    var wasAtBottom: Bool = true
+    var savedOffsetY: CGFloat? = nil
+}
+
 struct SideChatPanelView: View {
     private static let bottomAnchorID = "chat-bottom-anchor"
 
@@ -96,9 +115,11 @@ struct SideChatPanelView: View {
     @State private var highlightClearTask: Task<Void, Never>? = nil
     @State private var sendError: String? = nil
     @State private var showEmojiPicker: Bool = false
-    @State private var isNearBottom: Bool = true
+    @State private var isNearBottom: Bool = ChatScrollMemory.shared.wasAtBottom
     @State private var unreadWhileScrolledUp: Int = 0
     @State private var lastHandledFocusRequestID: Int = 0
+    @State private var scrollPosition: ScrollPosition = ScrollPosition(edge: .bottom)
+    @State private var isRestoringScroll: Bool = false
     @FocusState private var isDraftFocused: Bool
 
     private var chatToggleHelp: String {
@@ -129,6 +150,13 @@ struct SideChatPanelView: View {
         let prev = store.messages[index - 1]
         let curr = store.messages[index]
         return prev.user.id == curr.user.id && curr.date.timeIntervalSince(prev.date) <= 180
+    }
+
+    private func isGroupedWithNext(at index: Int) -> Bool {
+        guard index + 1 < store.messages.count else { return false }
+        let curr = store.messages[index]
+        let next = store.messages[index + 1]
+        return curr.user.id == next.user.id && next.date.timeIntervalSince(curr.date) <= 180
     }
 
     var body: some View {
@@ -208,7 +236,7 @@ struct SideChatPanelView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 0) {
                         if store.messages.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "bubble.left.and.bubble.right")
@@ -222,11 +250,13 @@ struct SideChatPanelView: View {
                             .padding(.vertical, 48)
                         } else {
                             ForEach(Array(store.messages.enumerated()), id: \.element.id) { idx, msg in
-                                let grouped = isGroupedWithPrevious(at: idx)
+                                let groupedPrev = isGroupedWithPrevious(at: idx)
+                                let groupedNext = isGroupedWithNext(at: idx)
                                 ChatMessageBubbleRow(
                                     message: msg,
                                     isOwn: msg.user.id == store.userId,
-                                    isGroupedWithPrevious: grouped,
+                                    isGroupedWithPrevious: groupedPrev,
+                                    isGroupedWithNext: groupedNext,
                                     messageStyle: store.chatMessageStyle,
                                     visualStyle: store.visualStyle,
                                     currentUserId: store.userId,
@@ -245,7 +275,11 @@ struct SideChatPanelView: View {
                                         jumpToMessage(id: targetId, proxy: proxy)
                                     }
                                 )
-                                .padding(.top, idx == 0 ? 0 : (grouped ? 2 : 12))
+                                .padding(.top, idx == 0 ? 0 : (groupedPrev ? 2 : 10))
+                                .transition(.asymmetric(
+                                    insertion: .opacity.combined(with: .offset(y: 6)),
+                                    removal: .opacity
+                                ))
                                 .id(msg.id)
                             }
                         }
@@ -253,24 +287,45 @@ struct SideChatPanelView: View {
                         Color.clear
                             .frame(height: 1)
                             .id(Self.bottomAnchorID)
-                            .onAppear {
-                                isNearBottom = true
-                                unreadWhileScrolledUp = 0
-                                markVisibleMessagesRead()
-                            }
-                            .onDisappear {
-                                isNearBottom = false
-                            }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 16)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 14)
                     .padding(.bottom, 8)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.messages.count)
                 }
                 .defaultScrollAnchor(.bottom)
+                .scrollPosition($scrollPosition)
+                .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
+                    let offsetY = geo.contentOffset.y + geo.contentInsets.top
+                    let visibleBottom = geo.contentOffset.y + geo.visibleRect.height
+                    let distance = max(0, geo.contentSize.height - visibleBottom)
+                    return ChatScrollMetrics(
+                        offsetY: offsetY,
+                        contentHeight: geo.contentSize.height,
+                        visibleHeight: geo.visibleRect.height,
+                        distanceFromBottom: distance
+                    )
+                } action: { _, metrics in
+                    guard !isRestoringScroll, store.isChatVisible, metrics.visibleHeight > 0 else { return }
+                    let atBottom = metrics.isAtBottom
+                    if isNearBottom != atBottom {
+                        isNearBottom = atBottom
+                    }
+                    ChatScrollMemory.shared.wasAtBottom = atBottom
+                    ChatScrollMemory.shared.savedOffsetY = atBottom ? nil : max(0, metrics.offsetY)
+                    if atBottom {
+                        if unreadWhileScrolledUp != 0 {
+                            unreadWhileScrolledUp = 0
+                        }
+                        markVisibleMessagesRead()
+                    }
+                }
                 .overlay(alignment: .bottom) {
                     if !isNearBottom && unreadWhileScrolledUp > 0 {
                         Button {
-                            unreadWhileScrolledUp = 0
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                                unreadWhileScrolledUp = 0
+                            }
                             scrollToBottom(proxy: proxy, animated: true)
                         } label: {
                             HStack(spacing: 4) {
@@ -280,21 +335,19 @@ struct SideChatPanelView: View {
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5.5)
                             .background(Capsule().fill(AppPalette.accentGradient))
-                            .shadow(color: Color.black.opacity(0.28), radius: 6, y: 2)
+                            .shadow(color: Color.black.opacity(0.28), radius: 8, y: 3)
                         }
                         .buttonStyle(.plain)
                         .padding(.bottom, 8)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .transition(.opacity.combined(with: .scale(scale: 0.88)).combined(with: .move(edge: .bottom)))
                     }
                 }
+                .animation(.spring(response: 0.26, dampingFraction: 0.84), value: !isNearBottom && unreadWhileScrolledUp > 0)
                 .onAppear {
-                    isNearBottom = true
-                    unreadWhileScrolledUp = 0
-                    scrollToBottom(proxy: proxy, animated: false)
-                    markVisibleMessagesRead()
+                    restoreScrollPosition(proxy: proxy)
                 }
                 .onChange(of: store.messages.last?.id) { _, _ in
                     let isOwnLast = store.messages.last?.user.id == store.userId
@@ -308,10 +361,7 @@ struct SideChatPanelView: View {
                 }
                 .onChange(of: store.isChatVisible) { _, visible in
                     if visible {
-                        isNearBottom = true
-                        unreadWhileScrolledUp = 0
-                        scrollToBottom(proxy: proxy, animated: false)
-                        markVisibleMessagesRead()
+                        restoreScrollPosition(proxy: proxy)
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -412,18 +462,22 @@ struct SideChatPanelView: View {
                             Circle()
                                 .fill(canSend ? palette.primaryButtonBg : palette.glassControlBg)
                         )
+                        .scaleEffect(canSend ? 1.0 : 0.92)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
+                .animation(.spring(response: 0.22, dampingFraction: 0.78), value: canSend)
+                .animation(.spring(response: 0.22, dampingFraction: 0.82), value: editingMessage != nil)
             }
             .padding(.leading, 8)
             .padding(.trailing, 5)
             .padding(.vertical, 5)
             .adaptiveGlassCapsule()
             .padding(.horizontal, 12)
-            .padding(.bottom, 12)
-            .padding(.top, (editingMessage != nil || replyingTo != nil) ? 6 : 12)
+            .padding(.bottom, 10)
+            .padding(.top, (editingMessage != nil || replyingTo != nil) ? 6 : 10)
+            .animation(.spring(response: 0.26, dampingFraction: 0.86), value: editingMessage != nil || replyingTo != nil)
             .onChange(of: store.connectionState) { _, state in
                 if state == .connected {
                     sendError = nil
@@ -437,19 +491,19 @@ struct SideChatPanelView: View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                 .fill(AppPalette.accent)
-                .frame(width: 2.5, height: 26)
+                .frame(width: 2.5, height: 28)
 
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(AppPalette.accent)
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(AppPalette.accent)
                     .lineLimit(1)
                 Text(preview)
-                    .font(.system(size: 11))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
@@ -463,6 +517,7 @@ struct SideChatPanelView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(palette.secondary)
                     .frame(width: 22, height: 22)
+                    .background(Circle().fill(palette.surfaceMuted.opacity(0.6)))
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -471,24 +526,50 @@ struct SideChatPanelView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(palette.surfaceMuted)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(palette.border, lineWidth: 0.7)
                 )
         )
         .padding(.horizontal, 12)
         .padding(.top, 8)
-        .transition(.opacity.combined(with: .move(edge: .bottom)))
+        .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.98, anchor: .bottom)))
+    }
+
+    private func restoreScrollPosition(proxy: ScrollViewProxy) {
+        let memory = ChatScrollMemory.shared
+        isRestoringScroll = true
+        if memory.wasAtBottom || memory.savedOffsetY == nil {
+            isNearBottom = true
+            unreadWhileScrolledUp = 0
+            scrollPosition.scrollTo(edge: .bottom)
+            DispatchQueue.main.async {
+                scrollPosition.scrollTo(edge: .bottom)
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                isRestoringScroll = false
+                markVisibleMessagesRead()
+            }
+        } else if let savedY = memory.savedOffsetY {
+            isNearBottom = false
+            scrollPosition.scrollTo(y: savedY)
+            DispatchQueue.main.async {
+                scrollPosition.scrollTo(y: savedY)
+                isRestoringScroll = false
+            }
+        }
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        ChatScrollMemory.shared.wasAtBottom = true
+        ChatScrollMemory.shared.savedOffsetY = nil
         if animated {
-            withAnimation(.easeOut(duration: 0.2)) {
+            withAnimation(.easeOut(duration: 0.24)) {
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
             }
         } else {
+            scrollPosition.scrollTo(edge: .bottom)
             proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
     }
@@ -501,26 +582,32 @@ struct SideChatPanelView: View {
     }
 
     private func startReply(to message: ChatMessage) {
-        editingMessage = nil
-        replyingTo = message
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+            editingMessage = nil
+            replyingTo = message
+        }
         focusDraft()
     }
 
     private func startEditing(_ message: ChatMessage) {
-        replyingTo = nil
-        editingMessage = message
-        draftText = message.text
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+            replyingTo = nil
+            editingMessage = message
+            draftText = message.text
+        }
         focusDraft()
     }
 
     private func cancelComposerMode() {
-        if editingMessage != nil {
-            editingMessage = nil
-            draftText = ""
-        } else if replyingTo != nil {
-            replyingTo = nil
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            if editingMessage != nil {
+                editingMessage = nil
+                draftText = ""
+            } else if replyingTo != nil {
+                replyingTo = nil
+            }
+            sendError = nil
         }
-        sendError = nil
         focusDraft()
     }
 
@@ -532,16 +619,18 @@ struct SideChatPanelView: View {
 
     private func jumpToMessage(id: String, proxy: ScrollViewProxy) {
         guard store.messages.contains(where: { $0.id == id }) else { return }
-        withAnimation(.easeInOut(duration: 0.25)) {
+        withAnimation(.easeInOut(duration: 0.26)) {
             proxy.scrollTo(id, anchor: .center)
         }
-        highlightedMessageId = id
+        withAnimation(.easeOut(duration: 0.18)) {
+            highlightedMessageId = id
+        }
         highlightClearTask?.cancel()
         highlightClearTask = Task {
-            try? await Task.sleep(for: .milliseconds(1200))
+            try? await Task.sleep(for: .milliseconds(1150))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeOut(duration: 0.3)) {
+                withAnimation(.easeOut(duration: 0.35)) {
                     if highlightedMessageId == id {
                         highlightedMessageId = nil
                     }
@@ -555,9 +644,11 @@ struct SideChatPanelView: View {
         guard !text.isEmpty else { return }
         if let editing = editingMessage {
             if text == editing.text {
-                editingMessage = nil
-                sendError = nil
-                draftText = ""
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                    editingMessage = nil
+                    sendError = nil
+                    draftText = ""
+                }
                 focusDraft()
                 return
             }
@@ -565,9 +656,11 @@ struct SideChatPanelView: View {
                 sendError = "нет связи — изменение не сохранено"
                 return
             }
-            editingMessage = nil
-            sendError = nil
-            draftText = ""
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                editingMessage = nil
+                sendError = nil
+                draftText = ""
+            }
             focusDraft()
             return
         }
@@ -575,9 +668,11 @@ struct SideChatPanelView: View {
             sendError = "нет связи — сообщение не отправлено"
             return
         }
-        replyingTo = nil
-        sendError = nil
-        draftText = ""
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            replyingTo = nil
+            sendError = nil
+            draftText = ""
+        }
         focusDraft()
     }
 
@@ -815,6 +910,7 @@ private struct ChatMessageBubbleRow: View {
     let message: ChatMessage
     let isOwn: Bool
     let isGroupedWithPrevious: Bool
+    let isGroupedWithNext: Bool
     let messageStyle: ChatMessageStyle
     let visualStyle: VisualStyle
     let currentUserId: String
@@ -826,6 +922,7 @@ private struct ChatMessageBubbleRow: View {
     let onJumpToReply: (String) -> Void
 
     @State private var isRowHovered = false
+    @State private var isReplyHovered = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var sortedReactions: [(emoji: String, users: [String])] {
@@ -833,6 +930,10 @@ private struct ChatMessageBubbleRow: View {
             .filter { !$0.value.isEmpty }
             .sorted { $0.key < $1.key }
             .map { (emoji: $0.key, users: $0.value) }
+    }
+
+    private var reactionsAnimationKey: String {
+        sortedReactions.map { "\($0.emoji):\($0.users.count)" }.joined(separator: "|")
     }
 
     private var myReactionCount: Int {
@@ -849,13 +950,26 @@ private struct ChatMessageBubbleRow: View {
     }
 
     private var bubbleShape: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(
-            topLeadingRadius: isGroupedWithPrevious && !isOwn ? 8 : 16,
-            bottomLeadingRadius: isOwn ? 16 : 6,
-            bottomTrailingRadius: isOwn ? 6 : 16,
-            topTrailingRadius: isGroupedWithPrevious && isOwn ? 8 : 16,
-            style: .continuous
-        )
+        let outer: CGFloat = 15
+        let stacked: CGFloat = 5
+        let tail: CGFloat = 5
+        if isOwn {
+            return UnevenRoundedRectangle(
+                topLeadingRadius: outer,
+                bottomLeadingRadius: outer,
+                bottomTrailingRadius: isGroupedWithNext ? stacked : tail,
+                topTrailingRadius: isGroupedWithPrevious ? stacked : outer,
+                style: .continuous
+            )
+        } else {
+            return UnevenRoundedRectangle(
+                topLeadingRadius: isGroupedWithPrevious ? stacked : outer,
+                bottomLeadingRadius: isGroupedWithNext ? stacked : tail,
+                bottomTrailingRadius: outer,
+                topTrailingRadius: outer,
+                style: .continuous
+            )
+        }
     }
 
     var body: some View {
@@ -947,18 +1061,18 @@ private struct ChatMessageBubbleRow: View {
     }
 
     private var bubbleRow: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        HStack(alignment: .bottom, spacing: 7) {
             if isOwn {
-                Spacer(minLength: 42)
+                Spacer(minLength: 36)
                 bubbleColumn
             } else {
-                if isGroupedWithPrevious {
+                if isGroupedWithNext {
                     Color.clear.frame(width: 24, height: 1)
                 } else {
                     AvatarView(avatar: message.user.avatar, name: message.user.name, size: 24)
                 }
                 bubbleColumn
-                Spacer(minLength: 42)
+                Spacer(minLength: 36)
             }
         }
         .frame(maxWidth: .infinity, alignment: isOwn ? .trailing : .leading)
@@ -973,7 +1087,7 @@ private struct ChatMessageBubbleRow: View {
                     .padding(.leading, 4)
             }
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 if let reply = message.replyTo {
                     replyQuoteView(reply, insideOwnBubble: isOwn)
                 }
@@ -989,23 +1103,24 @@ private struct ChatMessageBubbleRow: View {
                         .padding(.bottom, 0.5)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7.5)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
             .background {
                 if isOwn {
                     bubbleShape
                         .fill(palette.ownBubbleBg)
                         .overlay(
-                            bubbleShape.strokeBorder(palette.specularBorder, lineWidth: 0.75)
+                            bubbleShape.strokeBorder(palette.specularBorder.opacity(0.7), lineWidth: 0.6)
                         )
                 } else {
                     bubbleShape
-                        .fill(palette.otherBubble.opacity(visualStyle == .editorial ? 0.92 : 0.76))
+                        .fill(palette.otherBubble.opacity(visualStyle == .editorial ? 0.94 : 0.78))
                         .overlay(
-                            bubbleShape.strokeBorder(palette.border, lineWidth: 0.7)
+                            bubbleShape.strokeBorder(palette.border.opacity(0.85), lineWidth: 0.6)
                         )
                 }
             }
+            .animation(.easeInOut(duration: 0.18), value: message.text)
 
             reactionsRow
         }
@@ -1017,17 +1132,17 @@ private struct ChatMessageBubbleRow: View {
         } label: {
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(insideOwnBubble ? Color.white.opacity(0.85) : AppPalette.accent)
+                    .fill(insideOwnBubble ? Color.white.opacity(0.9) : AppPalette.accent)
                     .frame(width: 2.5)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(reply.author)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.95) : AppPalette.accent)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.96) : AppPalette.accent)
                         .lineLimit(1)
                     Text(reply.text)
-                        .font(.system(size: 11))
-                        .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.78) : palette.secondary)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.82) : palette.secondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
@@ -1036,12 +1151,21 @@ private struct ChatMessageBubbleRow: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(insideOwnBubble ? Color.white.opacity(0.14) : palette.surfaceMuted)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        insideOwnBubble
+                            ? Color.white.opacity(isReplyHovered ? 0.22 : 0.14)
+                            : AppPalette.accent.opacity(isReplyHovered ? 0.18 : 0.11)
+                    )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isReplyHovered = hovering
+            }
+        }
         .help("перейти к сообщению")
     }
 
@@ -1049,22 +1173,24 @@ private struct ChatMessageBubbleRow: View {
         HStack(spacing: 3) {
             if message.isEdited {
                 Text("изм.")
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 9.5).italic())
                     .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.68) : palette.tertiary)
+                    .transition(.opacity)
             }
             Text(Self.timeFormatter.string(from: message.date))
-                .font(.system(size: 9.5, design: .monospaced))
+                .font(.system(size: 10).monospacedDigit())
                 .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.72) : palette.tertiary)
             if isOwn {
                 readReceiptIcon(insideOwnBubble: insideOwnBubble)
             }
         }
         .fixedSize()
+        .animation(.easeInOut(duration: 0.18), value: message.isEdited)
     }
 
     private func readReceiptIcon(insideOwnBubble: Bool) -> some View {
         let color: Color = if insideOwnBubble {
-            isReadByOthers ? Color.white.opacity(0.95) : Color.white.opacity(0.55)
+            isReadByOthers ? Color.white.opacity(0.95) : Color.white.opacity(0.58)
         } else {
             isReadByOthers ? AppPalette.accent : palette.tertiary
         }
@@ -1074,9 +1200,11 @@ private struct ChatMessageBubbleRow: View {
             if isReadByOthers {
                 Image(systemName: "checkmark")
                     .font(.system(size: 8.5, weight: .bold))
+                    .transition(.opacity.combined(with: .scale(scale: 0.7)))
             }
         }
         .foregroundStyle(color)
+        .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isReadByOthers)
         .help(isReadByOthers ? "прочитано" : "доставлено")
     }
 
@@ -1091,29 +1219,32 @@ private struct ChatMessageBubbleRow: View {
                     } label: {
                         HStack(spacing: 3) {
                             Text(item.emoji)
-                                .font(.system(size: 11))
+                                .font(.system(size: 12))
                             Text("\(item.users.count)")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(reacted ? AppPalette.accent : palette.secondary)
+                                .contentTransition(.numericText())
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(
                             Capsule()
-                                .fill(reacted ? AppPalette.accent.opacity(0.18) : palette.surfaceMuted)
+                                .fill(reacted ? AppPalette.accent.opacity(0.2) : palette.surfaceMuted)
                         )
                         .overlay(
                             Capsule()
-                                .strokeBorder(reacted ? AppPalette.accent.opacity(0.55) : palette.border, lineWidth: 0.8)
+                                .strokeBorder(reacted ? AppPalette.accent.opacity(0.55) : palette.border, lineWidth: 0.75)
                         )
                     }
                     .buttonStyle(.plain)
                     .disabled(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser)
-                    .opacity(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser ? 0.5 : 1.0)
+                    .opacity(!reacted && myReactionCount >= RoomStore.maxReactionsPerUser ? 0.48 : 1.0)
+                    .transition(.scale(scale: 0.72).combined(with: .opacity))
                     .help(reacted ? "убрать реакцию" : (myReactionCount >= RoomStore.maxReactionsPerUser ? "максимум \(RoomStore.maxReactionsPerUser) реакции" : "поставить реакцию"))
                 }
             }
-            .padding(.top, 1)
+            .padding(.top, 2)
+            .animation(.spring(response: 0.28, dampingFraction: 0.74), value: reactionsAnimationKey)
         }
     }
 

@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Sparkle
 import SwiftUI
+import UserNotifications
 
 @MainActor
 @Observable
@@ -49,6 +50,75 @@ final class AppUpdater {
 
     func checkForUpdates() {
         controller.checkForUpdates(nil)
+    }
+}
+
+@MainActor
+final class ChatNotificationManager: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = ChatNotificationManager()
+
+    private let isPackagedApp: Bool = Bundle.main.bundlePath.hasSuffix(".app")
+    private var hasRequestedAuthorization: Bool = false
+    private var onOpenChatFromNotification: (() -> Void)?
+
+    func configure(onOpenChat: @escaping () -> Void) {
+        onOpenChatFromNotification = onOpenChat
+        guard isPackagedApp else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        requestAuthorizationIfNeeded()
+    }
+
+    func requestAuthorizationIfNeeded() {
+        guard isPackagedApp, !hasRequestedAuthorization else { return }
+        hasRequestedAuthorization = true
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            if settings.authorizationStatus == .notDetermined {
+                _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+            }
+        }
+    }
+
+    func postChatMessage(id: String, senderName: String, text: String) {
+        guard isPackagedApp else { return }
+        requestAuthorizationIfNeeded()
+        let content = UNMutableNotificationContent()
+        content.title = senderName.isEmpty ? "новое сообщение" : senderName
+        content.body = text
+        content.threadIdentifier = "us-room-chat"
+        content.sound = nil
+
+        let request = UNNotificationRequest(
+            identifier: "chat-\(id)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request) { _ in }
+    }
+
+    func clearDeliveredChatNotifications() {
+        guard isPackagedApp else { return }
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        await MainActor.run {
+            AppDelegate.shared?.showMainWindow()
+            self.onOpenChatFromNotification?()
+            self.clearDeliveredChatNotifications()
+        }
     }
 }
 
@@ -114,6 +184,12 @@ struct UsApp: App {
         Window("us", id: "main") {
             ContentView(store: store)
                 .environment(updater)
+                .onAppear {
+                    let targetStore = store
+                    ChatNotificationManager.shared.configure { [weak targetStore] in
+                        targetStore?.openChatFromNotification()
+                    }
+                }
                 .frame(
                     minWidth: store.isMiniMode ? 320 : 760,
                     minHeight: store.isMiniMode ? 180 : 520

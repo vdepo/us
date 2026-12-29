@@ -62,12 +62,21 @@ struct ChatContextMenuRequest {
     let onCopy: () -> Void
 }
 
+@Observable
+@MainActor
+private final class ChatContextMenuAnimationState {
+    var isVisible: Bool = false
+    var isExpanded: Bool = false
+}
+
 @MainActor
 final class ChatContextMenuPresenter {
     static let shared = ChatContextMenuPresenter()
 
     private var panel: ChatFloatingContextPanel?
     private weak var parentWindow: NSWindow?
+    private var animationState: ChatContextMenuAnimationState?
+    private var dismissTask: Task<Void, Never>?
     private var anchorScreenPoint: NSPoint = .zero
     private var localEventMonitor: Any?
     private var appResignObserver: NSObjectProtocol?
@@ -81,11 +90,14 @@ final class ChatContextMenuPresenter {
     private static let expandedContentHeight: CGFloat = 314
 
     func show(request: ChatContextMenuRequest, at screenPoint: NSPoint, in window: NSWindow) {
-        dismiss()
+        dismiss(animated: false)
 
         parentWindow = window
         anchorScreenPoint = screenPoint
         isOwnMessage = request.isOwn
+
+        let animState = ChatContextMenuAnimationState()
+        self.animationState = animState
 
         let panel = ChatFloatingContextPanel(
             contentRect: .zero,
@@ -104,6 +116,7 @@ final class ChatContextMenuPresenter {
 
         let rootView = ChatContextMenuPopupView(
             request: request,
+            animationState: animState,
             recentEmojis: ChatRecentReactionsStore.shared.emojis,
             outerPadding: Self.outerPadding,
             compactWidth: Self.compactContentWidth,
@@ -118,10 +131,10 @@ final class ChatContextMenuPresenter {
                     ChatRecentReactionsStore.shared.record(emoji)
                 }
                 request.onToggleReaction(emoji)
-                self?.dismiss()
+                self?.dismiss(animated: true)
             },
             onDismiss: { [weak self] in
-                self?.dismiss()
+                self?.dismiss(animated: true)
             }
         )
 
@@ -135,10 +148,19 @@ final class ChatContextMenuPresenter {
         window.addChildWindow(panel, ordered: .above)
         panel.orderFront(nil)
 
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.80)) {
+                animState.isVisible = true
+            }
+        }
+
         installDismissMonitors(for: window, panel: panel)
     }
 
-    func dismiss() {
+    func dismiss(animated: Bool = true) {
+        dismissTask?.cancel()
+        dismissTask = nil
+
         if let localEventMonitor {
             NSEvent.removeMonitor(localEventMonitor)
             self.localEventMonitor = nil
@@ -155,12 +177,36 @@ final class ChatContextMenuPresenter {
             NotificationCenter.default.removeObserver(windowResizeObserver)
             self.windowResizeObserver = nil
         }
-        if let panel {
-            parentWindow?.removeChildWindow(panel)
-            panel.orderOut(nil)
-            self.panel = nil
+
+        guard let activePanel = panel else {
+            parentWindow = nil
+            animationState = nil
+            return
         }
+
+        let activeParent = parentWindow
+        let activeState = animationState
+        panel = nil
         parentWindow = nil
+        animationState = nil
+
+        activePanel.ignoresMouseEvents = true
+
+        if animated, let activeState {
+            withAnimation(.easeOut(duration: 0.11)) {
+                activeState.isVisible = false
+            }
+            dismissTask = Task {
+                try? await Task.sleep(for: .milliseconds(120))
+                await MainActor.run {
+                    activeParent?.removeChildWindow(activePanel)
+                    activePanel.orderOut(nil)
+                }
+            }
+        } else {
+            activeParent?.removeChildWindow(activePanel)
+            activePanel.orderOut(nil)
+        }
     }
 
     private func compactHeight() -> CGFloat {
@@ -212,8 +258,8 @@ final class ChatContextMenuPresenter {
 
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1.0)
                 panel.animator().setFrame(frame, display: true)
             }
         } else {
@@ -280,6 +326,7 @@ private final class ChatFloatingContextPanel: NSPanel {
 
 private struct ChatContextMenuPopupView: View {
     let request: ChatContextMenuRequest
+    @Bindable var animationState: ChatContextMenuAnimationState
     let recentEmojis: [String]
     let outerPadding: CGFloat
     let compactWidth: CGFloat
@@ -289,7 +336,6 @@ private struct ChatContextMenuPopupView: View {
     let onSelectReaction: (String) -> Void
     let onDismiss: () -> Void
 
-    @State private var isExpanded: Bool = false
     @State private var hoveredEmoji: String? = nil
     @State private var hoveredAction: String? = nil
     @State private var isExpandButtonHovered: Bool = false
@@ -310,15 +356,15 @@ private struct ChatContextMenuPopupView: View {
         isReacted(emoji) || myReactionCount < RoomStore.maxReactionsPerUser
     }
 
-    private var cardBackground: Color {
+    private var cardTint: Color {
         request.colorScheme == .dark
-            ? Color(red: 0.13, green: 0.135, blue: 0.155).opacity(0.96)
-            : Color(red: 0.985, green: 0.985, blue: 0.992).opacity(0.98)
+            ? Color(red: 0.12, green: 0.125, blue: 0.145).opacity(0.84)
+            : Color(red: 0.985, green: 0.985, blue: 0.992).opacity(0.88)
     }
 
     private var cardBorder: Color {
         request.colorScheme == .dark
-            ? Color.white.opacity(0.12)
+            ? Color.white.opacity(0.13)
             : Color.black.opacity(0.09)
     }
 
@@ -330,14 +376,19 @@ private struct ChatContextMenuPopupView: View {
 
     var body: some View {
         Group {
-            if isExpanded {
+            if animationState.isExpanded {
                 expandedPickerCard
                     .frame(width: expandedWidth, height: expandedHeight)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
             } else {
                 compactMenuStack
                     .frame(width: compactWidth)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
             }
         }
+        .scaleEffect(animationState.isVisible ? 1.0 : 0.92, anchor: .topLeading)
+        .opacity(animationState.isVisible ? 1.0 : 0.0)
+        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: animationState.isExpanded)
         .padding(outerPadding)
         .environment(\.colorScheme, request.colorScheme)
     }
@@ -348,12 +399,14 @@ private struct ChatContextMenuPopupView: View {
                 .padding(.horizontal, 8)
                 .frame(height: 44)
                 .background(
-                    Capsule()
-                        .fill(cardBackground)
+                    ZStack {
+                        Capsule().fill(.ultraThinMaterial)
+                        Capsule().fill(cardTint)
+                    }
                 )
                 .overlay(
                     Capsule()
-                        .strokeBorder(cardBorder, lineWidth: 0.9)
+                        .strokeBorder(cardBorder, lineWidth: 0.85)
                 )
                 .shadow(color: .black.opacity(request.colorScheme == .dark ? 0.42 : 0.16), radius: 12, x: 0, y: 5)
 
@@ -389,12 +442,14 @@ private struct ChatContextMenuPopupView: View {
             }
             .padding(6)
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(cardBackground)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(cardTint)
+                }
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(cardBorder, lineWidth: 0.9)
+                    .strokeBorder(cardBorder, lineWidth: 0.85)
             )
             .shadow(color: .black.opacity(request.colorScheme == .dark ? 0.42 : 0.16), radius: 12, x: 0, y: 6)
         }
@@ -425,12 +480,14 @@ private struct ChatContextMenuPopupView: View {
             }
         }
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(cardBackground)
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial)
+                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(cardTint)
+            }
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: 0.9)
+                .strokeBorder(cardBorder, lineWidth: 0.85)
         )
         .shadow(color: .black.opacity(request.colorScheme == .dark ? 0.46 : 0.18), radius: 14, x: 0, y: 7)
     }
@@ -444,13 +501,16 @@ private struct ChatContextMenuPopupView: View {
             Spacer(minLength: 2)
 
             Button {
-                let next = !isExpanded
-                isExpanded = next
+                let next = !animationState.isExpanded
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                    animationState.isExpanded = next
+                }
                 onToggleExpanded(next)
             } label: {
-                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                Image(systemName: "chevron.down")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.secondary)
+                    .rotationEffect(.degrees(expanded ? 180 : 0))
                     .frame(width: 26, height: 26)
                     .background(
                         Circle()
@@ -458,7 +518,11 @@ private struct ChatContextMenuPopupView: View {
                     )
             }
             .buttonStyle(.plain)
-            .onHover { isExpandButtonHovered = $0 }
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.12)) {
+                    isExpandButtonHovered = hovering
+                }
+            }
             .help(expanded ? "свернуть" : "больше реакций")
         }
     }
@@ -503,8 +567,8 @@ private struct ChatContextMenuPopupView: View {
                     Circle()
                         .strokeBorder(reacted ? AppPalette.accent.opacity(0.65) : Color.clear, lineWidth: 1)
                 )
-                .scaleEffect(isHovered && allowed ? 1.14 : 1.0)
-                .animation(.easeOut(duration: 0.1), value: isHovered)
+                .scaleEffect(isHovered && allowed ? 1.18 : 1.0)
+                .animation(.spring(response: 0.2, dampingFraction: 0.68), value: isHovered)
         }
         .buttonStyle(.plain)
         .disabled(!allowed)

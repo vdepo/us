@@ -15,6 +15,7 @@ enum FullscreenChatSide: String, CaseIterable {
 }
 
 enum NotificationSoundOption: String, CaseIterable, Identifiable {
+    case note = "Note"
     case glass = "Glass"
     case tink = "Tink"
     case pop = "Pop"
@@ -118,7 +119,7 @@ final class RoomStore {
             UserDefaults.standard.set(visualStyle.rawValue, forKey: Keys.visualStyle)
         }
     }
-    var notificationSound: NotificationSoundOption = .glass {
+    var notificationSound: NotificationSoundOption = .note {
         didSet {
             UserDefaults.standard.set(notificationSound.rawValue, forKey: Keys.notificationSound)
         }
@@ -276,6 +277,18 @@ final class RoomStore {
         } else {
             isChatExpanded = visible
         }
+        if visible {
+            ChatNotificationManager.shared.clearDeliveredChatNotifications()
+        }
+    }
+
+    func openChatFromNotification() {
+        if isMiniMode {
+            toggleMiniMode()
+        }
+        setChatVisible(true)
+        unreadCount = 0
+        requestChatInputFocus()
     }
 
     func toggleChatVisible() {
@@ -482,7 +495,7 @@ final class RoomStore {
         self.avatar = d.string(forKey: Keys.avatar) ?? "🍿"
         self.themeMode = d.string(forKey: Keys.themeMode).flatMap(ThemeMode.init(rawValue:)) ?? .dark
         self.visualStyle = d.string(forKey: Keys.visualStyle).flatMap(VisualStyle.init(rawValue:)) ?? .liquidGlass
-        self.notificationSound = d.string(forKey: Keys.notificationSound).flatMap(NotificationSoundOption.init(rawValue:)) ?? .glass
+        self.notificationSound = d.string(forKey: Keys.notificationSound).flatMap(NotificationSoundOption.init(rawValue:)) ?? .note
         self.chatMessageStyle = d.string(forKey: Keys.chatMessageStyle).flatMap(ChatMessageStyle.init(rawValue:)) ?? .bubbles
         let savedChatWidth = d.double(forKey: Keys.chatPanelWidth)
         if savedChatWidth > 0 {
@@ -1162,11 +1175,19 @@ final class RoomStore {
                 if self.messages.count > 100 {
                     self.messages.removeFirst(self.messages.count - 100)
                 }
-                let chatVisible = isWindowFullscreen ? showFullscreenChatOverlay : isChatExpanded
+                let chatVisible = !isMiniMode && (isWindowFullscreen ? showFullscreenChatOverlay : isChatExpanded)
                 if !chatVisible {
                     unreadCount += 1
-                    if chatMsg.user.id != userId {
+                }
+                if chatMsg.user.id != userId {
+                    let windowActive = isMainWindowActiveAndVisible()
+                    if !chatVisible || !windowActive {
                         playIncomingMessageSoundIfNeeded()
+                        ChatNotificationManager.shared.postChatMessage(
+                            id: chatMsg.id,
+                            senderName: chatMsg.user.name,
+                            text: chatMsg.text
+                        )
                     }
                 }
             }
@@ -1330,6 +1351,13 @@ final class RoomStore {
         return String(format: "%d:%02d", m, s)
     }
 
+    private func isMainWindowActiveAndVisible() -> Bool {
+        guard NSApp.isActive else { return false }
+        let window = AppDelegate.shared?.mainWindow ?? NSApp.keyWindow
+        guard let window else { return false }
+        return window.isVisible && !window.isMiniaturized && window.isKeyWindow
+    }
+
     private func playIncomingMessageSoundIfNeeded() {
         let now = Date()
         guard now.timeIntervalSince(lastIncomingSoundAt) >= Self.incomingSoundCooldown else {
@@ -1345,8 +1373,17 @@ final class RoomStore {
 
     private func playNotificationSound(_ option: NotificationSoundOption) {
         guard option != .none else { return }
-        guard let baseSound = NSSound(named: NSSound.Name(option.rawValue)) ?? NSSound(named: NSSound.Name("Tink")),
-              let sound = baseSound.copy() as? NSSound else {
+        let baseSound: NSSound?
+        if option == .note {
+            let notePath = "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources/AlertTones/Modern/Note.m4r"
+            baseSound = NSSound(contentsOfFile: notePath, byReference: true)
+                ?? NSSound(named: NSSound.Name("Glass"))
+                ?? NSSound(named: NSSound.Name("Tink"))
+        } else {
+            baseSound = NSSound(named: NSSound.Name(option.rawValue))
+                ?? NSSound(named: NSSound.Name("Tink"))
+        }
+        guard let sound = baseSound?.copy() as? NSSound else {
             return
         }
         sound.volume = 0.45
