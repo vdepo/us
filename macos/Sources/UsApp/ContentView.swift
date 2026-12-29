@@ -17,10 +17,99 @@ struct ContentView: View {
     @State private var isMiniTopHovered: Bool = false
     @State private var isMiniReactionsHovered: Bool = false
     @State private var isResizingChat: Bool = false
+    @State private var playerCanvasSize: CGSize = .zero
     @FocusState private var isURLFieldFocused: Bool
 
     private var palette: AppPalette {
         AppPalette(colorScheme: colorScheme)
+    }
+
+    private var overlaySafeInsets: EdgeInsets {
+        if store.isMiniMode {
+            return EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10)
+        }
+        let chatOnLeading = store.isChatVisible && store.fullscreenChatSide == .leading
+        let chatOnTrailing = store.isChatVisible && store.fullscreenChatSide == .trailing
+        if store.isWindowFullscreen {
+            return EdgeInsets(
+                top: 26,
+                leading: chatOnLeading ? 16 : 14,
+                bottom: 64,
+                trailing: chatOnTrailing ? 16 : 14
+            )
+        }
+        return EdgeInsets(
+            top: 58,
+            leading: chatOnLeading ? 14 : 12,
+            bottom: 64,
+            trailing: chatOnTrailing ? 14 : 12
+        )
+    }
+
+    private var reactionBarPopoverEdge: Edge {
+        let isControlsLeading = store.fullscreenChatSide == .leading
+        let defaultNX: Double = isControlsLeading ? 1.0 : 0.0
+        let defaultNY: Double = 0.5
+        let nx = min(max(store.reactionBarPosition?.x ?? defaultNX, 0), 1)
+        let ny = min(max(store.reactionBarPosition?.y ?? defaultNY, 0), 1)
+
+        let size = playerCanvasSize
+        let insets = overlaySafeInsets
+        let halfW: CGFloat = store.reactionBarVertical ? 22 : 115
+        let halfH: CGFloat = store.reactionBarVertical ? 120 : 22
+
+        if size.width > 100, size.height > 100 {
+            let rawMinX = insets.leading + halfW
+            let rawMaxX = size.width - insets.trailing - halfW
+            let minX = rawMinX <= rawMaxX ? rawMinX : size.width * 0.5
+            let maxX = rawMinX <= rawMaxX ? rawMaxX : size.width * 0.5
+
+            let rawMinY = insets.top + halfH
+            let rawMaxY = size.height - insets.bottom - halfH
+            let minY = rawMinY <= rawMaxY ? rawMinY : size.height * 0.5
+            let maxY = rawMinY <= rawMaxY ? rawMaxY : size.height * 0.5
+
+            let cx = minX + CGFloat(nx) * (maxX - minX)
+            let cy = minY + CGFloat(ny) * (maxY - minY)
+
+            let spaceRight = size.width - (cx + halfW)
+            let spaceLeft = cx - halfW
+            let spaceBottom = size.height - (cy + halfH)
+            let spaceTop = cy - halfH
+
+            let neededWidth: CGFloat = 324
+            let neededHeight: CGFloat = 360
+
+            if store.reactionBarVertical {
+                if max(spaceRight, spaceLeft) >= neededWidth {
+                    return spaceRight >= spaceLeft ? .trailing : .leading
+                }
+                if max(spaceBottom, spaceTop) >= neededHeight {
+                    return spaceBottom >= spaceTop ? .bottom : .top
+                }
+            } else {
+                if max(spaceBottom, spaceTop) >= neededHeight {
+                    return spaceBottom >= spaceTop ? .bottom : .top
+                }
+                if max(spaceRight, spaceLeft) >= neededWidth {
+                    return spaceRight >= spaceLeft ? .trailing : .leading
+                }
+            }
+
+            let candidates: [(Edge, CGFloat)] = [
+                (.trailing, spaceRight),
+                (.leading, spaceLeft),
+                (.bottom, spaceBottom),
+                (.top, spaceTop)
+            ]
+            return candidates.max(by: { $0.1 < $1.1 })?.0 ?? .trailing
+        }
+
+        if store.reactionBarVertical {
+            return nx <= 0.5 ? .trailing : .leading
+        } else {
+            return ny <= 0.5 ? .bottom : .top
+        }
     }
 
     private var shouldPinHUD: Bool {
@@ -113,11 +202,12 @@ struct ContentView: View {
                     .animation(.easeInOut(duration: 0.26), value: effectiveHUDVisible)
                 }
 
-                // Dim backdrop while editing overlay pill positions
+                // Dim backdrop while editing overlay pill positions (blocks clicks into PlayerWebView)
                 if store.isLayoutEditMode && !store.isMiniMode {
                     Color.black.opacity(0.32)
                         .ignoresSafeArea()
-                        .allowsHitTesting(false)
+                        .contentShape(Rectangle())
+                        .allowsHitTesting(true)
                 }
 
                 // Floating auto-hiding corner controls in fullscreen mode (or layout edit preview)
@@ -129,13 +219,8 @@ struct ContentView: View {
                             isEditing: store.isLayoutEditMode,
                             label: "управление",
                             defaultAlignment: isLeading ? .topLeading : .topTrailing,
-                            defaultPadding: EdgeInsets(
-                                top: 38,
-                                leading: isLeading ? 16 : 0,
-                                bottom: 0,
-                                trailing: isLeading ? 0 : 16
-                            ),
-                            edgeMargin: CGSize(width: 110, height: 28)
+                            safeInsets: overlaySafeInsets,
+                            edgeMargin: CGSize(width: 110, height: 22)
                         ) {
                             fullscreenCornerControls
                         }
@@ -149,24 +234,18 @@ struct ContentView: View {
                     miniModeOverlay
                 }
 
-                // Quick video reaction bar (vertical by default, near top-leading HUD; movable in layout edit mode)
+                // Quick video reaction bar (opposite edge from fullscreen controls by default; movable in layout edit mode)
                 if !store.isMiniMode && ((store.hasActiveMedia && store.showVideoReactionsBar) || store.isLayoutEditMode) {
-                    let isLeading = !store.isWindowFullscreen || store.fullscreenChatSide == .leading
-                    let defaultTop: CGFloat = store.isWindowFullscreen ? 82 : 58
+                    let isControlsLeading = store.fullscreenChatSide == .leading
                     DraggableOverlayAnchor(
                         normalizedPosition: $store.reactionBarPosition,
                         isEditing: store.isLayoutEditMode,
                         label: "реакции",
-                        defaultAlignment: isLeading ? .topLeading : .topTrailing,
-                        defaultPadding: EdgeInsets(
-                            top: defaultTop,
-                            leading: isLeading ? 16 : 0,
-                            bottom: 0,
-                            trailing: isLeading ? 0 : 16
-                        ),
+                        defaultAlignment: isControlsLeading ? .trailing : .leading,
+                        safeInsets: overlaySafeInsets,
                         edgeMargin: CGSize(
-                            width: store.reactionBarVertical ? 28 : 115,
-                            height: store.reactionBarVertical ? 120 : 28
+                            width: store.reactionBarVertical ? 22 : 115,
+                            height: store.reactionBarVertical ? 120 : 22
                         )
                     ) {
                         videoReactionBar
@@ -183,13 +262,8 @@ struct ContentView: View {
                         isEditing: store.isLayoutEditMode && !store.isMiniMode,
                         label: "уведомления",
                         defaultAlignment: .bottomLeading,
-                        defaultPadding: EdgeInsets(
-                            top: 0,
-                            leading: store.isMiniMode ? 10 : 18,
-                            bottom: store.isMiniMode ? 10 : 20,
-                            trailing: 0
-                        ),
-                        edgeMargin: CGSize(width: 110, height: 34)
+                        safeInsets: overlaySafeInsets,
+                        edgeMargin: CGSize(width: 110, height: 28)
                     ) {
                         CinemaToastOverlay(toasts: displayToasts)
                     }
@@ -204,6 +278,13 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                if abs(newSize.width - playerCanvasSize.width) > 0.5 || abs(newSize.height - playerCanvasSize.height) > 0.5 {
+                    playerCanvasSize = newSize
+                }
+            }
 
             if !store.isMiniMode && store.isChatVisible && store.fullscreenChatSide == .trailing {
                 ChatResizeDivider(store: store, palette: palette, isResizing: $isResizingChat)
@@ -453,7 +534,7 @@ struct ContentView: View {
                 scheduleHUDHideIfNeeded()
             }
         }
-        .popover(isPresented: $showReactionsEditorPopover, arrowEdge: store.reactionBarVertical ? .trailing : .bottom) {
+        .popover(isPresented: $showReactionsEditorPopover, arrowEdge: reactionBarPopoverEdge) {
             ReactionBarEditorPopover(store: store)
                 .preferredColorScheme(store.themeMode.colorScheme)
                 .tint(AppPalette.accent)

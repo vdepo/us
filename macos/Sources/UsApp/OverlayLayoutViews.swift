@@ -12,11 +12,18 @@ private struct OverlayContentSizeKey: PreferenceKey {
 }
 
 struct DraggableOverlayAnchor<Content: View>: View {
+    private struct SafeBounds {
+        let minX: CGFloat
+        let maxX: CGFloat
+        let minY: CGFloat
+        let maxY: CGFloat
+    }
+
     @Binding var normalizedPosition: RoomStore.NormalizedPosition?
     let isEditing: Bool
     let label: String
     let defaultAlignment: Alignment
-    let defaultPadding: EdgeInsets
+    let safeInsets: EdgeInsets
     let edgeMargin: CGSize
     @ViewBuilder let content: () -> Content
 
@@ -24,14 +31,12 @@ struct DraggableOverlayAnchor<Content: View>: View {
     @State private var isDragging: Bool = false
     @State private var contentSize: CGSize = .zero
 
-    private let safeEdgeInset: CGFloat = 8
-
     init(
         normalizedPosition: Binding<RoomStore.NormalizedPosition?>,
         isEditing: Bool,
         label: String,
         defaultAlignment: Alignment,
-        defaultPadding: EdgeInsets = EdgeInsets(),
+        safeInsets: EdgeInsets = EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12),
         edgeMargin: CGSize = CGSize(width: 34, height: 34),
         @ViewBuilder content: @escaping () -> Content
     ) {
@@ -39,7 +44,7 @@ struct DraggableOverlayAnchor<Content: View>: View {
         self.isEditing = isEditing
         self.label = label
         self.defaultAlignment = defaultAlignment
-        self.defaultPadding = defaultPadding
+        self.safeInsets = safeInsets
         self.edgeMargin = edgeMargin
         self.content = content
     }
@@ -52,41 +57,21 @@ struct DraggableOverlayAnchor<Content: View>: View {
             if useExplicitPosition {
                 let halfW = contentSize.width > 1 ? contentSize.width / 2 : edgeMargin.width
                 let halfH = contentSize.height > 1 ? contentSize.height / 2 : edgeMargin.height
-                let minX = min(size.width / 2, halfW + safeEdgeInset)
-                let maxX = max(size.width / 2, size.width - halfW - safeEdgeInset)
-                let minY = min(size.height / 2, halfH + safeEdgeInset)
-                let maxY = max(size.height / 2, size.height - halfH - safeEdgeInset)
+                let bounds = resolvedBounds(in: size, halfW: halfW, halfH: halfH)
+                let basePoint = resolvedCenter(in: bounds)
+                let clampedX = min(max(bounds.minX, basePoint.x + dragTranslation.width), bounds.maxX)
+                let clampedY = min(max(bounds.minY, basePoint.y + dragTranslation.height), bounds.maxY)
+                let labelBelow = (clampedY - halfH) < (safeInsets.top + 24)
 
-                let basePoint = resolvedCenter(in: size, halfW: halfW, halfH: halfH)
-                let clampedX = min(max(minX, basePoint.x + dragTranslation.width), maxX)
-                let clampedY = min(max(minY, basePoint.y + dragTranslation.height), maxY)
-                let labelBelow = (clampedY - halfH) < 26
-
-                styledContent(labelBelow: labelBelow)
-                    .position(x: clampedX, y: clampedY)
-                    .gesture(
-                        DragGesture(minimumDistance: 2, coordinateSpace: .named("overlayAnchorCanvas"))
-                            .onChanged { value in
-                                guard isEditing else { return }
-                                isDragging = true
-                                dragTranslation = value.translation
-                            }
-                            .onEnded { value in
-                                guard isEditing else { return }
-                                isDragging = false
-                                let finalX = min(max(minX, basePoint.x + value.translation.width), maxX)
-                                let finalY = min(max(minY, basePoint.y + value.translation.height), maxY)
-                                dragTranslation = .zero
-                                guard size.width > 1, size.height > 1 else { return }
-                                normalizedPosition = RoomStore.NormalizedPosition(
-                                    x: Double(finalX / size.width),
-                                    y: Double(finalY / size.height)
-                                )
-                            }
-                    )
+                pillContent(
+                    labelBelow: labelBelow,
+                    bounds: bounds,
+                    basePoint: basePoint
+                )
+                .position(x: clampedX, y: clampedY)
             } else {
                 measuredContent
-                    .padding(defaultPadding)
+                    .padding(safeInsets)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: defaultAlignment)
             }
         }
@@ -94,6 +79,12 @@ struct DraggableOverlayAnchor<Content: View>: View {
         .onPreferenceChange(OverlayContentSizeKey.self) { newSize in
             if abs(newSize.width - contentSize.width) > 0.5 || abs(newSize.height - contentSize.height) > 0.5 {
                 contentSize = newSize
+            }
+        }
+        .onChange(of: isEditing) { _, editing in
+            if !editing {
+                isDragging = false
+                dragTranslation = .zero
             }
         }
     }
@@ -108,7 +99,11 @@ struct DraggableOverlayAnchor<Content: View>: View {
     }
 
     @ViewBuilder
-    private func styledContent(labelBelow: Bool) -> some View {
+    private func pillContent(
+        labelBelow: Bool,
+        bounds: SafeBounds,
+        basePoint: CGPoint
+    ) -> some View {
         if isEditing {
             measuredContent
                 .allowsHitTesting(false)
@@ -136,35 +131,92 @@ struct DraggableOverlayAnchor<Content: View>: View {
                         .offset(y: labelBelow ? 22 : -22)
                         .allowsHitTesting(false)
                 }
-                .contentShape(Rectangle())
+                .padding(4)
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .scaleEffect(isDragging ? 1.03 : 1.0)
                 .animation(.easeOut(duration: 0.14), value: isDragging)
+                .gesture(
+                    DragGesture(minimumDistance: 2, coordinateSpace: .named("overlayAnchorCanvas"))
+                        .onChanged { value in
+                            isDragging = true
+                            dragTranslation = value.translation
+                        }
+                        .onEnded { value in
+                            isDragging = false
+                            let finalX = min(max(bounds.minX, basePoint.x + value.translation.width), bounds.maxX)
+                            let finalY = min(max(bounds.minY, basePoint.y + value.translation.height), bounds.maxY)
+                            dragTranslation = .zero
+                            let spanX = bounds.maxX - bounds.minX
+                            let spanY = bounds.maxY - bounds.minY
+                            let nx = spanX > 1 ? Double((finalX - bounds.minX) / spanX) : 0.5
+                            let ny = spanY > 1 ? Double((finalY - bounds.minY) / spanY) : 0.5
+                            normalizedPosition = RoomStore.NormalizedPosition(
+                                x: min(max(nx, 0), 1),
+                                y: min(max(ny, 0), 1)
+                            )
+                        }
+                )
         } else {
             measuredContent
         }
     }
 
-    private func resolvedCenter(in size: CGSize, halfW: CGFloat, halfH: CGFloat) -> CGPoint {
+    private func resolvedBounds(in size: CGSize, halfW: CGFloat, halfH: CGFloat) -> SafeBounds {
+        let rawMinX = safeInsets.leading + halfW
+        let rawMaxX = size.width - safeInsets.trailing - halfW
+        let minX: CGFloat
+        let maxX: CGFloat
+        if rawMinX <= rawMaxX {
+            minX = rawMinX
+            maxX = rawMaxX
+        } else {
+            let centerX = max(halfW, min(size.width - halfW, (rawMinX + rawMaxX) * 0.5))
+            minX = centerX
+            maxX = centerX
+        }
+
+        let rawMinY = safeInsets.top + halfH
+        let rawMaxY = size.height - safeInsets.bottom - halfH
+        let minY: CGFloat
+        let maxY: CGFloat
+        if rawMinY <= rawMaxY {
+            minY = rawMinY
+            maxY = rawMaxY
+        } else {
+            let centerY = max(halfH, min(size.height - halfH, (rawMinY + rawMaxY) * 0.5))
+            minY = centerY
+            maxY = centerY
+        }
+
+        return SafeBounds(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
+    }
+
+    private func resolvedCenter(in bounds: SafeBounds) -> CGPoint {
         if let pos = normalizedPosition {
-            return CGPoint(x: CGFloat(pos.x) * size.width, y: CGFloat(pos.y) * size.height)
+            let nx = CGFloat(min(max(pos.x, 0), 1))
+            let ny = CGFloat(min(max(pos.y, 0), 1))
+            return CGPoint(
+                x: bounds.minX + nx * (bounds.maxX - bounds.minX),
+                y: bounds.minY + ny * (bounds.maxY - bounds.minY)
+            )
         }
         let x: CGFloat
         switch defaultAlignment.horizontal {
         case .leading:
-            x = defaultPadding.leading + halfW
+            x = bounds.minX
         case .trailing:
-            x = size.width - defaultPadding.trailing - halfW
+            x = bounds.maxX
         default:
-            x = size.width * 0.5
+            x = (bounds.minX + bounds.maxX) * 0.5
         }
         let y: CGFloat
         switch defaultAlignment.vertical {
         case .top:
-            y = defaultPadding.top + halfH
+            y = bounds.minY
         case .bottom:
-            y = size.height - defaultPadding.bottom - halfH
+            y = bounds.maxY
         default:
-            y = size.height * 0.5
+            y = (bounds.minY + bounds.maxY) * 0.5
         }
         return CGPoint(x: x, y: y)
     }

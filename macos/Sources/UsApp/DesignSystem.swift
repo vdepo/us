@@ -130,11 +130,25 @@ struct AppPalette {
     }
 
     var ownBubbleBg: Color {
-        isDark ? Color.white.opacity(0.16) : Color(hex: 0x14161B)
+        isDark ? Color(hex: 0x2B5278) : Color(hex: 0x16181F)
+    }
+
+    var ownBubbleGradient: LinearGradient {
+        LinearGradient(
+            colors: isDark
+                ? [Color(hex: 0x2F5882), Color(hex: 0x274A6E)]
+                : [Color(hex: 0x21242D), Color(hex: 0x14161B)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
     var ownBubbleFg: Color {
         Color.white
+    }
+
+    var ownBubbleBorder: Color {
+        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
     }
 
     var liquidAccentGradient: LinearGradient {
@@ -155,8 +169,20 @@ struct AppPalette {
         isDark ? Color.white.opacity(0.06) : Color.white.opacity(0.88)
     }
 
+    var composerBackground: Color {
+        isDark ? Color(hex: 0x181A22).opacity(0.94) : Color.white.opacity(0.94)
+    }
+
+    var composerBorder: Color {
+        isDark ? Color.white.opacity(0.12) : Color(hex: 0x14161B).opacity(0.10)
+    }
+
     var otherBubble: Color {
-        isDark ? Color.white.opacity(0.08) : Color(hex: 0x14161B).opacity(0.065)
+        isDark ? Color(hex: 0x1F2128) : Color(hex: 0x14161B).opacity(0.068)
+    }
+
+    var otherBubbleBorder: Color {
+        isDark ? Color.white.opacity(0.075) : Color(hex: 0x14161B).opacity(0.085)
     }
 
     var border: Color {

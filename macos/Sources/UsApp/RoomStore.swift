@@ -93,7 +93,11 @@ final class RoomStore {
         static let notificationSound = "us.notificationSound"
         static let chatPanelWidth = "us.chatPanelWidth"
         static let chatMessageStyle = "us.chatMessageStyle"
+        static let chatQuickReactionEmoji = "us.chatQuickReactionEmoji"
     }
+
+    static let defaultChatQuickReactionEmoji = "❤️"
+    static let chatQuickReactionPresets: [String] = ["❤️", "🔥", "😂", "👍", "😍", "😮", "😢"]
 
     static let minChatWidth: CGFloat = 240
     static let maxChatWidth: CGFloat = 520
@@ -127,6 +131,17 @@ final class RoomStore {
     var chatMessageStyle: ChatMessageStyle = .bubbles {
         didSet {
             UserDefaults.standard.set(chatMessageStyle.rawValue, forKey: Keys.chatMessageStyle)
+        }
+    }
+    var chatQuickReactionEmoji: String = RoomStore.defaultChatQuickReactionEmoji {
+        didSet {
+            let trimmed = chatQuickReactionEmoji.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = trimmed.isEmpty ? Self.defaultChatQuickReactionEmoji : trimmed
+            if value != chatQuickReactionEmoji {
+                chatQuickReactionEmoji = value
+                return
+            }
+            UserDefaults.standard.set(value, forKey: Keys.chatQuickReactionEmoji)
         }
     }
     var chatPanelWidth: CGFloat = RoomStore.defaultChatWidth
@@ -322,6 +337,16 @@ final class RoomStore {
         customVideoReactions = Self.quickVideoReactions
     }
 
+    func setChatQuickReactionEmoji(_ emoji: String) {
+        let trimmed = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 32 else { return }
+        chatQuickReactionEmoji = trimmed
+    }
+
+    func resetChatQuickReactionEmoji() {
+        chatQuickReactionEmoji = Self.defaultChatQuickReactionEmoji
+    }
+
     func resetReactionBarPosition() {
         reactionBarPosition = nil
     }
@@ -497,6 +522,11 @@ final class RoomStore {
         self.visualStyle = d.string(forKey: Keys.visualStyle).flatMap(VisualStyle.init(rawValue:)) ?? .liquidGlass
         self.notificationSound = d.string(forKey: Keys.notificationSound).flatMap(NotificationSoundOption.init(rawValue:)) ?? .note
         self.chatMessageStyle = d.string(forKey: Keys.chatMessageStyle).flatMap(ChatMessageStyle.init(rawValue:)) ?? .bubbles
+        if let savedQuickReaction = d.string(forKey: Keys.chatQuickReactionEmoji)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedQuickReaction.isEmpty {
+            self.chatQuickReactionEmoji = savedQuickReaction
+        }
         let savedChatWidth = d.double(forKey: Keys.chatPanelWidth)
         if savedChatWidth > 0 {
             self.chatPanelWidth = min(max(CGFloat(savedChatWidth), Self.minChatWidth), Self.maxChatWidth)

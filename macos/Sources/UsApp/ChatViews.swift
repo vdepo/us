@@ -260,6 +260,7 @@ struct SideChatPanelView: View {
                                     messageStyle: store.chatMessageStyle,
                                     visualStyle: store.visualStyle,
                                     currentUserId: store.userId,
+                                    quickReactionEmoji: store.chatQuickReactionEmoji,
                                     isHighlighted: highlightedMessageId == msg.id,
                                     palette: palette,
                                     onToggleReaction: { emoji in
@@ -275,7 +276,7 @@ struct SideChatPanelView: View {
                                         jumpToMessage(id: targetId, proxy: proxy)
                                     }
                                 )
-                                .padding(.top, idx == 0 ? 0 : (groupedPrev ? 2 : 10))
+                                .padding(.top, idx == 0 ? 0 : (groupedPrev ? 1.5 : 9))
                                 .transition(.asymmetric(
                                     insertion: .opacity.combined(with: .offset(y: 6)),
                                     removal: .opacity
@@ -456,12 +457,18 @@ struct SideChatPanelView: View {
                 } label: {
                     Image(systemName: editingMessage != nil ? "checkmark" : "arrow.up")
                         .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(canSend ? palette.primaryButtonFg : palette.secondary)
+                        .foregroundStyle(canSend ? Color.white : palette.secondary.opacity(0.65))
                         .frame(width: 26, height: 26)
-                        .background(
-                            Circle()
-                                .fill(canSend ? palette.primaryButtonBg : palette.glassControlBg)
-                        )
+                        .background {
+                            if canSend {
+                                Circle()
+                                    .fill(AppPalette.accentGradient)
+                            } else {
+                                Circle()
+                                    .fill(palette.surfaceMuted)
+                            }
+                        }
+                        .shadow(color: canSend ? AppPalette.accent.opacity(0.32) : .clear, radius: 5, y: 2)
                         .scaleEffect(canSend ? 1.0 : 0.92)
                         .contentShape(Circle())
                 }
@@ -473,7 +480,18 @@ struct SideChatPanelView: View {
             .padding(.leading, 8)
             .padding(.trailing, 5)
             .padding(.vertical, 5)
-            .adaptiveGlassCapsule()
+            .background(
+                Capsule()
+                    .fill(palette.composerBackground)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                isDraftFocused ? AppPalette.accent.opacity(0.42) : palette.composerBorder,
+                                lineWidth: 0.8
+                            )
+                    )
+            )
+            .shadow(color: Color.black.opacity(palette.isDark ? 0.28 : 0.06), radius: 8, y: 2)
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
             .padding(.top, (editingMessage != nil || replyingTo != nil) ? 6 : 10)
@@ -914,6 +932,7 @@ private struct ChatMessageBubbleRow: View {
     let messageStyle: ChatMessageStyle
     let visualStyle: VisualStyle
     let currentUserId: String
+    let quickReactionEmoji: String
     let isHighlighted: Bool
     let palette: AppPalette
     let onToggleReaction: (String) -> Void
@@ -950,7 +969,7 @@ private struct ChatMessageBubbleRow: View {
     }
 
     private var bubbleShape: UnevenRoundedRectangle {
-        let outer: CGFloat = 15
+        let outer: CGFloat = 16
         let stacked: CGFloat = 5
         let tail: CGFloat = 5
         if isOwn {
@@ -972,6 +991,17 @@ private struct ChatMessageBubbleRow: View {
         }
     }
 
+    private func handleForceTouchReaction() {
+        let emoji = quickReactionEmoji
+        guard canToggle(emoji) else { return }
+        let alreadyReacted = message.reactions[emoji]?.contains(currentUserId) ?? false
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        if !alreadyReacted {
+            ChatRecentReactionsStore.shared.record(emoji)
+        }
+        onToggleReaction(emoji)
+    }
+
     var body: some View {
         Group {
             if messageStyle == .plain {
@@ -981,7 +1011,7 @@ private struct ChatMessageBubbleRow: View {
             }
         }
         .padding(.horizontal, 4)
-        .padding(.vertical, 2)
+        .padding(.vertical, 1.5)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(isHighlighted ? AppPalette.accent.opacity(0.22) : Color.clear)
@@ -993,7 +1023,9 @@ private struct ChatMessageBubbleRow: View {
                 isRowHovered = hovering
             }
         }
-        .onMessageRightClick { screenPoint, window in
+        .onMessageRightClick(onForceTouch: {
+            handleForceTouchReaction()
+        }) { screenPoint, window in
             ChatContextMenuPresenter.shared.show(
                 request: ChatContextMenuRequest(
                     message: message,
@@ -1084,18 +1116,20 @@ private struct ChatMessageBubbleRow: View {
                 Text(message.user.name)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.secondary)
-                    .padding(.leading, 4)
+                    .padding(.leading, 6)
+                    .padding(.bottom, 1)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 if let reply = message.replyTo {
                     replyQuoteView(reply, insideOwnBubble: isOwn)
                 }
 
-                HStack(alignment: .bottom, spacing: 6) {
+                HStack(alignment: .bottom, spacing: 7) {
                     Text(message.text)
                         .font(.system(size: 13))
-                        .foregroundStyle(isOwn ? Color.white : palette.foreground)
+                        .lineSpacing(1.5)
+                        .foregroundStyle(isOwn ? Color.white.opacity(0.97) : palette.foreground)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
 
@@ -1104,19 +1138,19 @@ private struct ChatMessageBubbleRow: View {
                 }
             }
             .padding(.horizontal, 11)
-            .padding(.vertical, 6)
+            .padding(.vertical, 7)
             .background {
                 if isOwn {
                     bubbleShape
-                        .fill(palette.ownBubbleBg)
+                        .fill(palette.ownBubbleGradient)
                         .overlay(
-                            bubbleShape.strokeBorder(palette.specularBorder.opacity(0.7), lineWidth: 0.6)
+                            bubbleShape.strokeBorder(palette.ownBubbleBorder, lineWidth: 0.65)
                         )
                 } else {
                     bubbleShape
-                        .fill(palette.otherBubble.opacity(visualStyle == .editorial ? 0.94 : 0.78))
+                        .fill(palette.otherBubble)
                         .overlay(
-                            bubbleShape.strokeBorder(palette.border.opacity(0.85), lineWidth: 0.6)
+                            bubbleShape.strokeBorder(palette.otherBubbleBorder, lineWidth: 0.65)
                         )
                 }
             }
@@ -1132,33 +1166,37 @@ private struct ChatMessageBubbleRow: View {
         } label: {
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(insideOwnBubble ? Color.white.opacity(0.9) : AppPalette.accent)
+                    .fill(insideOwnBubble ? Color.white.opacity(0.88) : AppPalette.accent)
                     .frame(width: 2.5)
 
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text(reply.author)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.96) : AppPalette.accent)
                         .lineLimit(1)
                     Text(reply.text)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.82) : palette.secondary)
+                        .foregroundStyle(
+                            insideOwnBubble
+                                ? Color.white.opacity(0.82)
+                                : palette.foreground.opacity(0.72)
+                        )
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(
                         insideOwnBubble
-                            ? Color.white.opacity(isReplyHovered ? 0.22 : 0.14)
+                            ? Color.white.opacity(isReplyHovered ? 0.21 : 0.13)
                             : AppPalette.accent.opacity(isReplyHovered ? 0.18 : 0.11)
                     )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -1174,12 +1212,20 @@ private struct ChatMessageBubbleRow: View {
             if message.isEdited {
                 Text("изм.")
                     .font(.system(size: 9.5).italic())
-                    .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.68) : palette.tertiary)
+                    .foregroundStyle(
+                        insideOwnBubble
+                            ? Color.white.opacity(0.70)
+                            : palette.secondary.opacity(0.82)
+                    )
                     .transition(.opacity)
             }
             Text(Self.timeFormatter.string(from: message.date))
                 .font(.system(size: 10).monospacedDigit())
-                .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.72) : palette.tertiary)
+                .foregroundStyle(
+                    insideOwnBubble
+                        ? Color.white.opacity(0.76)
+                        : palette.secondary.opacity(0.85)
+                )
             if isOwn {
                 readReceiptIcon(insideOwnBubble: insideOwnBubble)
             }
@@ -1190,9 +1236,13 @@ private struct ChatMessageBubbleRow: View {
 
     private func readReceiptIcon(insideOwnBubble: Bool) -> some View {
         let color: Color = if insideOwnBubble {
-            isReadByOthers ? Color.white.opacity(0.95) : Color.white.opacity(0.58)
+            if isReadByOthers {
+                palette.isDark ? Color(hex: 0x9AD8FF) : Color.white.opacity(0.98)
+            } else {
+                Color.white.opacity(0.64)
+            }
         } else {
-            isReadByOthers ? AppPalette.accent : palette.tertiary
+            isReadByOthers ? AppPalette.accent : palette.secondary.opacity(0.75)
         }
         return HStack(spacing: -4.5) {
             Image(systemName: "checkmark")

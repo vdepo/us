@@ -33,6 +33,8 @@ struct SettingsView: View {
     @State private var customBgColor: Color = Color(hex: 0x5C6BC0)
     @State private var vkSignedIn: Bool = false
     @State private var youtubeSignedIn: Bool = false
+    @State private var showQuickReactionPicker: Bool = false
+    @State private var customQuickReactionInput: String = ""
     @State private var activeLoginProvider: AccountProvider?
     @State private var showClearConfirm: Bool = false
     @State private var inviteFeedback: String? = nil
@@ -585,6 +587,118 @@ struct SettingsView: View {
                                 )
                         )
 
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "hand.tap")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(palette.secondary)
+
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("быстрая реакция")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(palette.foreground)
+                                    Text("по Force Touch на сообщении в чате")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.secondary)
+                                }
+
+                                Spacer()
+
+                                if store.chatQuickReactionEmoji != RoomStore.defaultChatQuickReactionEmoji {
+                                    Button {
+                                        store.resetChatQuickReactionEmoji()
+                                    } label: {
+                                        Text("сброс на ❤️")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(palette.secondary)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(
+                                                Capsule()
+                                                    .fill(palette.surfaceMuted)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                Button {
+                                    showQuickReactionPicker.toggle()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(store.chatQuickReactionEmoji)
+                                            .font(.system(size: 16))
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(palette.secondary)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule()
+                                            .fill(palette.glassControlBg)
+                                            .overlay(
+                                                Capsule()
+                                                    .strokeBorder(palette.border, lineWidth: 0.75)
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help("выбрать эмодзи")
+                                .popover(isPresented: $showQuickReactionPicker, arrowEdge: .bottom) {
+                                    quickReactionPickerPopover
+                                }
+                            }
+
+                            HStack(spacing: 6) {
+                                ForEach(RoomStore.chatQuickReactionPresets, id: \.self) { emoji in
+                                    let isSelected = store.chatQuickReactionEmoji == emoji
+                                    Button {
+                                        store.setChatQuickReactionEmoji(emoji)
+                                    } label: {
+                                        Text(emoji)
+                                            .font(.system(size: 15))
+                                            .frame(width: 28, height: 28)
+                                            .background(
+                                                Circle()
+                                                    .fill(isSelected ? AppPalette.accent.opacity(0.24) : palette.surfaceMuted)
+                                            )
+                                            .overlay(
+                                                Circle()
+                                                    .strokeBorder(isSelected ? AppPalette.accent : Color.clear, lineWidth: 1.1)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    showQuickReactionPicker.toggle()
+                                } label: {
+                                    Text("все эмодзи…")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(palette.secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            Capsule()
+                                                .fill(palette.surfaceMuted)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+
                         HStack(spacing: 10) {
                             Image(systemName: "face.smiling")
                                 .font(.system(size: 12.5, weight: .medium))
@@ -1071,6 +1185,96 @@ struct SettingsView: View {
                             .strokeBorder(palette.border, lineWidth: 0.85)
                     )
             )
+    }
+
+    private var quickReactionPickerPopover: some View {
+        let columns = Array(repeating: GridItem(.fixed(32), spacing: 4), count: 8)
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("быстрая реакция")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.foreground)
+                Spacer()
+                Button {
+                    store.resetChatQuickReactionEmoji()
+                    showQuickReactionPicker = false
+                } label: {
+                    Text("сброс на ❤️")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 4) {
+                    ForEach(RoomStore.videoReactionPalette, id: \.self) { emoji in
+                        let isSelected = store.chatQuickReactionEmoji == emoji
+                        Button {
+                            store.setChatQuickReactionEmoji(emoji)
+                            showQuickReactionPicker = false
+                        } label: {
+                            Text(emoji)
+                                .font(.system(size: 17))
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isSelected ? AppPalette.accent.opacity(0.24) : Color.clear)
+                                )
+                                .subtleHoverBackground(cornerRadius: 8)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(height: 170)
+
+            HStack(spacing: 6) {
+                TextField("свой эмодзи (⌃⌘Space)", text: $customQuickReactionInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(palette.inputBackground)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(palette.border, lineWidth: 0.8)
+                            )
+                    )
+                    .onSubmit {
+                        applyCustomQuickReaction()
+                    }
+
+                Button {
+                    applyCustomQuickReaction()
+                } label: {
+                    Text("поставить")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(AppPalette.accentGradient))
+                }
+                .buttonStyle(.plain)
+                .disabled(customQuickReactionInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .frame(width: 304)
+        .background(palette.background)
+        .foregroundStyle(palette.foreground)
+        .preferredColorScheme(store.themeMode.colorScheme)
+        .tint(AppPalette.accent)
+    }
+
+    private func applyCustomQuickReaction() {
+        let trimmed = customQuickReactionInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.setChatQuickReactionEmoji(trimmed)
+        customQuickReactionInput = ""
+        showQuickReactionPicker = false
     }
 
     private func pickAvatarImage() {

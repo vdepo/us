@@ -356,22 +356,32 @@ private struct ChatContextMenuPopupView: View {
         isReacted(emoji) || myReactionCount < RoomStore.maxReactionsPerUser
     }
 
-    private var cardTint: Color {
+    private var glassTint: Color {
         request.colorScheme == .dark
-            ? Color(red: 0.12, green: 0.125, blue: 0.145).opacity(0.84)
-            : Color(red: 0.985, green: 0.985, blue: 0.992).opacity(0.88)
+            ? Color(hex: 0x0E1016).opacity(0.22)
+            : Color.white.opacity(0.22)
     }
 
     private var cardBorder: Color {
         request.colorScheme == .dark
-            ? Color.white.opacity(0.13)
-            : Color.black.opacity(0.09)
+            ? Color.white.opacity(0.14)
+            : Color.black.opacity(0.10)
+    }
+
+    private var cardDivider: Color {
+        request.colorScheme == .dark
+            ? Color.white.opacity(0.10)
+            : Color.black.opacity(0.08)
     }
 
     private var hoverFill: Color {
         request.colorScheme == .dark
             ? Color.white.opacity(0.11)
             : Color.black.opacity(0.07)
+    }
+
+    private var shadowColor: Color {
+        Color.black.opacity(request.colorScheme == .dark ? 0.36 : 0.14)
     }
 
     var body: some View {
@@ -398,17 +408,21 @@ private struct ChatContextMenuPopupView: View {
             quickReactionsStrip(expanded: false)
                 .padding(.horizontal, 8)
                 .frame(height: 44)
-                .background(
+                .background {
                     ZStack {
-                        Capsule().fill(.ultraThinMaterial)
-                        Capsule().fill(cardTint)
+                        NativeGlassBackground(
+                            colorScheme: request.colorScheme,
+                            cornerRadius: 22
+                        )
+                        Capsule().fill(glassTint)
                     }
-                )
+                    .clipShape(Capsule())
+                }
                 .overlay(
                     Capsule()
-                        .strokeBorder(cardBorder, lineWidth: 0.85)
+                        .strokeBorder(cardBorder, lineWidth: 0.65)
                 )
-                .shadow(color: .black.opacity(request.colorScheme == .dark ? 0.42 : 0.16), radius: 12, x: 0, y: 5)
+                .shadow(color: shadowColor, radius: 13, x: 0, y: 5)
 
             VStack(spacing: 2) {
                 actionRow(
@@ -441,17 +455,22 @@ private struct ChatContextMenuPopupView: View {
                 }
             }
             .padding(6)
-            .background(
+            .background {
+                let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
                 ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(cardTint)
+                    NativeGlassBackground(
+                        colorScheme: request.colorScheme,
+                        cornerRadius: 14
+                    )
+                    shape.fill(glassTint)
                 }
-            )
+                .clipShape(shape)
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(cardBorder, lineWidth: 0.85)
+                    .strokeBorder(cardBorder, lineWidth: 0.65)
             )
-            .shadow(color: .black.opacity(request.colorScheme == .dark ? 0.42 : 0.16), radius: 12, x: 0, y: 6)
+            .shadow(color: shadowColor, radius: 14, x: 0, y: 6)
         }
     }
 
@@ -462,8 +481,8 @@ private struct ChatContextMenuPopupView: View {
                 .frame(height: 44)
 
             Rectangle()
-                .fill(cardBorder)
-                .frame(height: 1)
+                .fill(cardDivider)
+                .frame(height: 0.65)
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -479,17 +498,22 @@ private struct ChatContextMenuPopupView: View {
                 .padding(.vertical, 10)
             }
         }
-        .background(
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
             ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial)
-                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(cardTint)
+                NativeGlassBackground(
+                    colorScheme: request.colorScheme,
+                    cornerRadius: 16
+                )
+                shape.fill(glassTint)
             }
-        )
+            .clipShape(shape)
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: 0.85)
+                .strokeBorder(cardBorder, lineWidth: 0.65)
         )
-        .shadow(color: .black.opacity(request.colorScheme == .dark ? 0.46 : 0.18), radius: 14, x: 0, y: 7)
+        .shadow(color: shadowColor, radius: 16, x: 0, y: 7)
     }
 
     private func quickReactionsStrip(expanded: Bool) -> some View {
@@ -620,33 +644,180 @@ private struct ChatContextMenuPopupView: View {
     }
 }
 
+private struct NativeGlassBackground: NSViewRepresentable {
+    let colorScheme: ColorScheme
+    let cornerRadius: CGFloat
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.wantsLayer = true
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.isEmphasized = true
+        configure(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        configure(nsView)
+    }
+
+    private func configure(_ view: NSVisualEffectView) {
+        view.material = colorScheme == .dark ? .hudWindow : .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
+    }
+}
+
 extension View {
-    func onMessageRightClick(_ handler: @escaping (NSPoint, NSWindow) -> Void) -> some View {
+    func onMessageRightClick(
+        onForceTouch: (() -> Void)? = nil,
+        _ handler: @escaping (NSPoint, NSWindow) -> Void
+    ) -> some View {
         overlay {
-            MessageRightClickCatcher(onRightClick: handler)
+            MessageRightClickCatcher(onRightClick: handler, onForceTouch: onForceTouch)
         }
     }
 }
 
 private struct MessageRightClickCatcher: NSViewRepresentable {
     let onRightClick: (NSPoint, NSWindow) -> Void
+    let onForceTouch: (() -> Void)?
 
     func makeNSView(context: Context) -> RightClickCatcherNSView {
         let view = RightClickCatcherNSView()
         view.onRightClick = onRightClick
+        view.onForceTouch = onForceTouch
         return view
     }
 
     func updateNSView(_ nsView: RightClickCatcherNSView, context: Context) {
         nsView.onRightClick = onRightClick
+        nsView.onForceTouch = onForceTouch
+    }
+}
+
+@MainActor
+private final class MessageForceTouchCoordinator {
+    static let shared = MessageForceTouchCoordinator()
+
+    private final class WeakBox {
+        weak var view: RightClickCatcherNSView?
+        init(_ view: RightClickCatcherNSView) { self.view = view }
+    }
+
+    private var boxes: [ObjectIdentifier: WeakBox] = [:]
+    private var localMonitor: Any?
+    private var triggeredInCurrentPress: Bool = false
+
+    func register(_ view: RightClickCatcherNSView) {
+        boxes[ObjectIdentifier(view)] = WeakBox(view)
+        pruneDead()
+        ensureMonitor()
+    }
+
+    func unregister(_ view: RightClickCatcherNSView) {
+        boxes.removeValue(forKey: ObjectIdentifier(view))
+        pruneDead()
+        if boxes.isEmpty {
+            removeMonitor()
+        }
+    }
+
+    private func pruneDead() {
+        boxes = boxes.filter { $0.value.view != nil }
+    }
+
+    private func ensureMonitor() {
+        guard localMonitor == nil else { return }
+        localMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.pressure, .leftMouseDown, .leftMouseUp]
+        ) { [weak self] event in
+            guard let self else { return event }
+            return self.handle(event)
+        }
+    }
+
+    private func removeMonitor() {
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+        triggeredInCurrentPress = false
+    }
+
+    private func handle(_ event: NSEvent) -> NSEvent? {
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp:
+            triggeredInCurrentPress = false
+            return event
+        case .pressure:
+            if event.stage == 0 {
+                triggeredInCurrentPress = false
+                return event
+            }
+            guard event.stage >= 2 else {
+                return event
+            }
+            guard let targetWindow = event.window, targetWindow.attachedSheet == nil else {
+                return event
+            }
+            if triggeredInCurrentPress {
+                return nil
+            }
+            guard let targetView = hitView(at: event.locationInWindow, in: targetWindow) else {
+                return event
+            }
+            triggeredInCurrentPress = true
+            targetView.triggerForceTouch()
+            return nil
+        default:
+            return event
+        }
+    }
+
+    private func hitView(at locationInWindow: NSPoint, in window: NSWindow) -> RightClickCatcherNSView? {
+        pruneDead()
+        for box in boxes.values {
+            guard let view = box.view,
+                  view.onForceTouch != nil,
+                  view.window === window,
+                  !view.isHiddenOrHasHiddenAncestor else {
+                continue
+            }
+            let localPoint = view.convert(locationInWindow, from: nil)
+            if view.visibleRect.contains(localPoint) {
+                return view
+            }
+        }
+        return nil
     }
 }
 
 @MainActor
 private final class RightClickCatcherNSView: NSView {
     var onRightClick: (NSPoint, NSWindow) -> Void = { _, _ in }
+    var onForceTouch: (() -> Void)?
 
     override var mouseDownCanMoveWindow: Bool { false }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            MessageForceTouchCoordinator.shared.unregister(self)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            MessageForceTouchCoordinator.shared.register(self)
+        }
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let event = NSApp.currentEvent else { return nil }
@@ -666,6 +837,10 @@ private final class RightClickCatcherNSView: NSView {
         } else {
             super.mouseDown(with: event)
         }
+    }
+
+    func triggerForceTouch() {
+        onForceTouch?()
     }
 
     private func trigger(with event: NSEvent) {
