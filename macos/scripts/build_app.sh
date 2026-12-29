@@ -20,11 +20,33 @@ swift build -c release --arch arm64
 BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
 BIN_PATH="$BIN_DIR/us"
 
+if [ -z "${APP_VERSION:-}" ]; then
+    GIT_TAG="$(git -C "$ROOT_DIR/.." describe --tags --abbrev=0 2>/dev/null || true)"
+    APP_VERSION="${GIT_TAG#v}"
+    if [ -z "$APP_VERSION" ]; then
+        APP_VERSION="0.0.0"
+    fi
+fi
+APP_BUILD="${APP_BUILD:-$APP_VERSION}"
+
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/us"
 chmod +x "$APP_DIR/Contents/MacOS/us"
+
+SPARKLE_FRAMEWORK=""
+if [ -d "$BIN_DIR/Sparkle.framework" ]; then
+    SPARKLE_FRAMEWORK="$BIN_DIR/Sparkle.framework"
+else
+    SPARKLE_FRAMEWORK="$(find "$ROOT_DIR/.build" -path "*macos*/Sparkle.framework" -type d 2>/dev/null | head -n 1 || true)"
+fi
+if [ -z "$SPARKLE_FRAMEWORK" ] || [ ! -d "$SPARKLE_FRAMEWORK" ]; then
+    echo "Missing Sparkle.framework in SwiftPM build output" >&2
+    exit 1
+fi
+ditto "$SPARKLE_FRAMEWORK" "$APP_DIR/Contents/Frameworks/Sparkle.framework"
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/us" 2>/dev/null || true
 
 if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
@@ -37,7 +59,7 @@ if [ ! -f "$BRIDGE_JS" ]; then
 fi
 cp "$BRIDGE_JS" "$APP_DIR/Contents/Resources/direct_site_bridge.js"
 
-cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+cat > "$APP_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -59,12 +81,18 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${APP_BUILD}</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>SUFeedURL</key>
+    <string>https://github.com/vdepo/us/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>+5ZgIJTzcm83BdZIVLrcdO5d8RRrl/l2bNzLuaaI39A=</string>
+    <key>SUEnableAutomaticChecks</key>
     <true/>
     <key>NSAppTransportSecurity</key>
     <dict>
@@ -76,5 +104,5 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 EOF
 
 codesign --force --deep --sign - "$APP_DIR"
-echo "Built: $APP_DIR"
+echo "Built: $APP_DIR (version ${APP_VERSION}, build ${APP_BUILD})"
 file "$APP_DIR/Contents/MacOS/us"

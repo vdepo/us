@@ -28,6 +28,7 @@
           <button type="button" class="icon-btn" data-emoji="🔥">🔥</button>
           <button type="button" class="icon-btn" data-emoji="😮">😮</button>
         </div>
+        <button type="button" id="update-pill" class="btn update-pill hidden" title="Доступно обновление">Обновить</button>
         <span class="pill" id="sync-pill">offline</span>
         <button type="button" id="toggle-sidebar-btn" class="btn" title="Скрыть/показать панель">Чат</button>
         <button type="button" id="settings-btn" class="btn" title="Настройки">⚙</button>
@@ -92,6 +93,17 @@
         <div class="login-row">
           <button type="button" id="login-yt-btn" class="btn">Войти в YouTube</button>
           <button type="button" id="login-vk-btn" class="btn">Войти в VK</button>
+        </div>
+
+        <div class="update-section">
+          <div class="update-head">
+            <span id="app-version" class="update-version">версия —</span>
+            <div class="update-actions">
+              <button type="button" id="check-update-btn" class="btn">Проверить обновления</button>
+              <button type="button" id="install-update-btn" class="btn primary hidden">Установить</button>
+            </div>
+          </div>
+          <div id="update-status" class="invite-status"></div>
         </div>
 
         <div class="modal-actions">

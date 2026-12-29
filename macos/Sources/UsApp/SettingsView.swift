@@ -19,6 +19,7 @@ struct SettingsView: View {
     }
 
     @Bindable var store: RoomStore
+    @Environment(AppUpdater.self) private var updater
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
@@ -38,6 +39,19 @@ struct SettingsView: View {
 
     private var palette: AppPalette {
         AppPalette(colorScheme: colorScheme)
+    }
+
+    private var appVersionText: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+        switch (short, build) {
+        case let (s?, b?) where !s.isEmpty && !b.isEmpty && b != s:
+            return "v\(s) (\(b))"
+        case let (s?, _) where !s.isEmpty:
+            return "v\(s)"
+        default:
+            return "dev"
+        }
     }
 
     private var isPhotoAvatar: Bool {
@@ -547,6 +561,47 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(!store.hasActiveMedia)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+                    }
+
+                    settingsCard("обновления") {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("us \(appVersionText)")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(palette.foreground)
+                                Text(updater.isPackagedApp ? "автообновление через GitHub Releases" : "доступно в собранном .app")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                updater.checkForUpdates()
+                            } label: {
+                                Text("проверить обновления")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.foreground)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule()
+                                            .fill(palette.surfaceMuted)
+                                            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!updater.canCheckForUpdates)
+                            .opacity(updater.canCheckForUpdates ? 1.0 : 0.45)
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 8)

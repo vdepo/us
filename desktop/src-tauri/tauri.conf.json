@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "us",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "identifier": "dev.uswatch.us",
   "build": {
     "frontendDist": "../ui"
@@ -15,9 +15,18 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA4RThCQzJEODE2OEMxNUYKUldSZndXaUJMYnpvQ0cvVzAwaFphbnhTOWpDdk9sU2N6SzFEbnRicTRNT0ZoZ0JNMDNXZDdSa2sK",
+      "endpoints": [
+        "https://github.com/vdepo/us/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

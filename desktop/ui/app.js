@@ -648,7 +648,117 @@
     invoke("open_login_window", { provider: "vk" }).catch(() => {});
   });
 
+  // Updates (tauri-plugin-updater + tauri-plugin-process)
+  let pendingUpdateVersion = null;
+  let updateBusy = false;
+
+  function setUpdateStatus(text) {
+    const el = $("update-status");
+    if (el) el.textContent = text || "";
+  }
+
+  function renderUpdateControls() {
+    const checkBtn = $("check-update-btn");
+    const installBtn = $("install-update-btn");
+    const pill = $("update-pill");
+    if (checkBtn) checkBtn.disabled = updateBusy;
+    if (installBtn) {
+      installBtn.disabled = updateBusy;
+      if (pendingUpdateVersion) {
+        installBtn.textContent = `Установить v${pendingUpdateVersion}`;
+        installBtn.classList.remove("hidden");
+      } else {
+        installBtn.classList.add("hidden");
+      }
+    }
+    if (pill) {
+      if (pendingUpdateVersion) {
+        pill.textContent = `Обновить до v${pendingUpdateVersion}`;
+        pill.classList.remove("hidden");
+      } else {
+        pill.classList.add("hidden");
+      }
+    }
+  }
+
+  async function loadAppVersion() {
+    const el = $("app-version");
+    if (!el) return;
+    try {
+      const ver = await tauri?.app?.getVersion?.();
+      if (ver) {
+        el.textContent = `версия v${ver}`;
+        return;
+      }
+    } catch (_) {}
+    el.textContent = "версия —";
+  }
+
+  async function checkForUpdates({ silent = false } = {}) {
+    if (updateBusy || !tauri?.core?.invoke) return;
+    updateBusy = true;
+    renderUpdateControls();
+    if (!silent) setUpdateStatus("проверяю обновления...");
+    try {
+      const info = await invoke("check_update");
+      if (info?.currentVersion) {
+        const el = $("app-version");
+        if (el) el.textContent = `версия v${info.currentVersion}`;
+      }
+      if (info?.available && info.version) {
+        pendingUpdateVersion = info.version;
+        setUpdateStatus(`доступна версия v${info.version}`);
+      } else {
+        pendingUpdateVersion = null;
+        if (!silent) setUpdateStatus("установлена последняя версия");
+      }
+    } catch (err) {
+      if (!silent) {
+        const msg = typeof err === "string" ? err : err?.message || "не удалось проверить обновления";
+        setUpdateStatus(`ошибка: ${msg}`);
+      }
+    } finally {
+      updateBusy = false;
+      renderUpdateControls();
+    }
+  }
+
+  async function installAvailableUpdate() {
+    if (updateBusy || !tauri?.core?.invoke) return;
+    updateBusy = true;
+    renderUpdateControls();
+    setUpdateStatus("скачиваю и устанавливаю обновление...");
+    try {
+      const installed = await invoke("install_update");
+      if (installed) {
+        setUpdateStatus("обновление установлено, перезапуск...");
+        await invoke("plugin:process|restart");
+      } else {
+        pendingUpdateVersion = null;
+        setUpdateStatus("обновлений нет");
+      }
+    } catch (err) {
+      const msg = typeof err === "string" ? err : err?.message || "не удалось установить обновление";
+      setUpdateStatus(`ошибка установки: ${msg}`);
+    } finally {
+      updateBusy = false;
+      renderUpdateControls();
+    }
+  }
+
+  $("check-update-btn")?.addEventListener("click", () => {
+    checkForUpdates({ silent: false });
+  });
+  $("install-update-btn")?.addEventListener("click", () => {
+    installAvailableUpdate();
+  });
+  $("update-pill")?.addEventListener("click", () => {
+    openSettings();
+  });
+
   // Init
   requestAnimationFrame(syncPlayerBounds);
+  loadAppVersion();
+  setTimeout(() => checkForUpdates({ silent: true }), 2500);
   connect();
 })();

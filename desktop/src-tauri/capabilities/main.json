@@ -4,6 +4,8 @@
   "description": "Capabilities for the main us UI webview",
   "webviews": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "updater:default",
+    "process:default"
   ]
 }

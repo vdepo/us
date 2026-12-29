@@ -344,3 +344,42 @@ input:focus {
   font-size: 11px;
   color: var(--muted);
 }
+
+.update-pill {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+  background: rgba(108, 140, 255, 0.18);
+  border-color: rgba(108, 140, 255, 0.45);
+  color: #dce5ff;
+}
+
+.update-pill.hidden,
+.hidden {
+  display: none;
+}
+
+.update-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-version {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.update-actions {
+  display: flex;
+  gap: 6px;
+}
