@@ -1,6 +1,6 @@
+import AppKit
 import SwiftUI
 
-private let quickReactions = ["❤️", "😂", "🔥", "👍", "😮", "😢"]
 private let quickEmojis = ["🍿", "❤️", "😂", "🔥", "👍", "😮", "😢", "🎉", "👀", "🥰", "😭", "✨"]
 
 struct CinemaToastOverlay: View {
@@ -99,8 +99,6 @@ struct SideChatPanelView: View {
     @State private var isNearBottom: Bool = true
     @State private var unreadWhileScrolledUp: Int = 0
     @State private var lastHandledFocusRequestID: Int = 0
-    @State private var dragStartWidth: CGFloat? = nil
-    @State private var isResizeHovered: Bool = false
     @FocusState private var isDraftFocused: Bool
 
     private var chatToggleHelp: String {
@@ -137,9 +135,6 @@ struct SideChatPanelView: View {
         chatPanelContent
             .frame(width: store.chatPanelWidth)
             .frame(maxHeight: .infinity)
-            .overlay(alignment: store.fullscreenChatSide == .leading ? .trailing : .leading) {
-                chatResizeHandle
-            }
             .onAppear {
                 handlePendingChatFocus()
             }
@@ -591,42 +586,210 @@ struct SideChatPanelView: View {
         lastHandledFocusRequestID = store.chatFocusRequestID
         focusDraft()
     }
+}
 
-    private var chatResizeHandle: some View {
+struct ChatResizeDivider: View {
+    @Bindable var store: RoomStore
+    let palette: AppPalette
+    @Binding var isResizing: Bool
+    @State private var isHovered: Bool = false
+
+    private var isEditorial: Bool {
+        store.visualStyle == .editorial
+    }
+
+    private var hitWidth: CGFloat {
+        isEditorial ? 12 : 16
+    }
+
+    private var hitOffsetX: CGFloat {
+        guard !isEditorial else { return 0 }
+        return store.fullscreenChatSide == .trailing ? 6 : -6
+    }
+
+    var body: some View {
         ZStack {
-            Color.clear
-            if isResizeHovered || dragStartWidth != nil {
+            if isEditorial {
                 Rectangle()
-                    .fill(AppPalette.accent.opacity(dragStartWidth != nil ? 0.75 : 0.45))
+                    .fill(palette.divider)
+                    .frame(width: 1)
+            }
+            if isHovered || isResizing {
+                Rectangle()
+                    .fill(AppPalette.accent.opacity(isResizing ? 0.8 : 0.45))
                     .frame(width: 2)
                     .padding(.vertical, 12)
+                    .offset(x: hitOffsetX)
+                    .allowsHitTesting(false)
             }
         }
-        .frame(width: 8)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isResizeHovered = hovering
-            if hovering {
-                NSCursor.resizeLeftRight.push()
-            } else {
-                NSCursor.pop()
-            }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { value in
-                    if dragStartWidth == nil {
-                        dragStartWidth = store.chatPanelWidth
+        .frame(width: isEditorial ? 1 : 0)
+        .frame(maxHeight: .infinity)
+        .overlay {
+            ChatResizeMouseArea(
+                isTrailing: store.fullscreenChatSide == .trailing,
+                currentWidth: { store.chatPanelWidth },
+                onHoverChange: { hovering in
+                    isHovered = hovering
+                },
+                onDragStart: {
+                    isResizing = true
+                },
+                onWidthChange: { newWidth in
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        store.chatPanelWidth = newWidth
                     }
-                    let base = dragStartWidth ?? store.chatPanelWidth
-                    let delta = store.fullscreenChatSide == .trailing ? -value.translation.width : value.translation.width
-                    store.chatPanelWidth = min(max(base + delta, RoomStore.minChatWidth), RoomStore.maxChatWidth)
-                }
-                .onEnded { _ in
-                    dragStartWidth = nil
+                },
+                onDragEnd: {
+                    isResizing = false
                     store.saveChatPanelWidth()
                 }
+            )
+            .frame(width: hitWidth)
+            .frame(maxHeight: .infinity)
+            .offset(x: hitOffsetX)
+        }
+        .zIndex(20)
+    }
+}
+
+private struct ChatResizeMouseArea: NSViewRepresentable {
+    let isTrailing: Bool
+    let currentWidth: () -> CGFloat
+    let onHoverChange: (Bool) -> Void
+    let onDragStart: () -> Void
+    let onWidthChange: (CGFloat) -> Void
+    let onDragEnd: () -> Void
+
+    func makeNSView(context: Context) -> ChatResizeHandleNSView {
+        let view = ChatResizeHandleNSView()
+        applyCallbacks(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: ChatResizeHandleNSView, context: Context) {
+        applyCallbacks(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: ChatResizeHandleNSView, coordinator: ()) {
+        nsView.cleanup()
+    }
+
+    private func applyCallbacks(to view: ChatResizeHandleNSView) {
+        view.isTrailing = isTrailing
+        view.currentWidth = currentWidth
+        view.onHoverChange = onHoverChange
+        view.onDragStart = onDragStart
+        view.onWidthChange = onWidthChange
+        view.onDragEnd = onDragEnd
+    }
+}
+
+@MainActor
+private final class ChatResizeHandleNSView: NSView {
+    var isTrailing: Bool = true
+    var currentWidth: () -> CGFloat = { RoomStore.defaultChatWidth }
+    var onHoverChange: (Bool) -> Void = { _ in }
+    var onDragStart: () -> Void = {}
+    var onWidthChange: (CGFloat) -> Void = { _ in }
+    var onDragEnd: () -> Void = {}
+
+    private var trackingArea: NSTrackingArea?
+    private var isDragging: Bool = false
+    private var isCursorPushed: Bool = false
+    private var dragStartScreenX: CGFloat = 0
+    private var dragStartWidth: CGFloat = RoomStore.defaultChatWidth
+    private var lastAppliedWidth: CGFloat = -1
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
         )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChange(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !isDragging {
+            onHoverChange(false)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isDragging = true
+        dragStartScreenX = NSEvent.mouseLocation.x
+        dragStartWidth = currentWidth()
+        lastAppliedWidth = dragStartWidth
+        if !isCursorPushed {
+            NSCursor.resizeLeftRight.push()
+            isCursorPushed = true
+        }
+        onHoverChange(true)
+        onDragStart()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        NSCursor.resizeLeftRight.set()
+        let dx = NSEvent.mouseLocation.x - dragStartScreenX
+        let delta = isTrailing ? -dx : dx
+        let clamped = min(max(dragStartWidth + delta, RoomStore.minChatWidth), RoomStore.maxChatWidth)
+        if abs(clamped - lastAppliedWidth) >= 0.5 {
+            lastAppliedWidth = clamped
+            onWidthChange(clamped)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        finishDrag(stillHovered: bounds.contains(convert(event.locationInWindow, from: nil)))
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            cleanup()
+        }
+    }
+
+    func cleanup() {
+        finishDrag(stillHovered: false)
+    }
+
+    private func finishDrag(stillHovered: Bool) {
+        if isCursorPushed {
+            NSCursor.pop()
+            isCursorPushed = false
+        }
+        let wasDragging = isDragging
+        isDragging = false
+        onHoverChange(stillHovered)
+        if wasDragging {
+            onDragEnd()
+        }
     }
 }
 
@@ -663,6 +826,7 @@ private struct ChatMessageBubbleRow: View {
     let onJumpToReply: (String) -> Void
 
     @State private var isRowHovered = false
+    @Environment(\.colorScheme) private var colorScheme
 
     private var sortedReactions: [(emoji: String, users: [String])] {
         message.reactions
@@ -715,40 +879,24 @@ private struct ChatMessageBubbleRow: View {
                 isRowHovered = hovering
             }
         }
-        .contextMenu {
-            ForEach(quickReactions, id: \.self) { emoji in
-                let reacted = message.reactions[emoji]?.contains(currentUserId) ?? false
-                let allowed = canToggle(emoji)
-                Button {
-                    onToggleReaction(emoji)
-                } label: {
-                    Text(reacted ? "\(emoji)  убрать реакцию" : emoji)
-                }
-                .disabled(!allowed)
-            }
-
-            Divider()
-
-            Button {
-                onReply()
-            } label: {
-                Label("ответить", systemImage: "arrowshape.turn.up.left")
-            }
-
-            if isOwn {
-                Button {
-                    onEdit()
-                } label: {
-                    Label("редактировать", systemImage: "pencil")
-                }
-            }
-
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(message.text, forType: .string)
-            } label: {
-                Label("копировать текст", systemImage: "doc.on.doc")
-            }
+        .onMessageRightClick { screenPoint, window in
+            ChatContextMenuPresenter.shared.show(
+                request: ChatContextMenuRequest(
+                    message: message,
+                    isOwn: isOwn,
+                    currentUserId: currentUserId,
+                    colorScheme: colorScheme,
+                    onToggleReaction: onToggleReaction,
+                    onReply: onReply,
+                    onEdit: onEdit,
+                    onCopy: {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(message.text, forType: .string)
+                    }
+                ),
+                at: screenPoint,
+                in: window
+            )
         }
     }
 

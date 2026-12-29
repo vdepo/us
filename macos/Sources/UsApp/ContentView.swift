@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var isReactionBarHovered: Bool = false
     @State private var isMiniTopHovered: Bool = false
     @State private var isMiniReactionsHovered: Bool = false
+    @State private var isResizingChat: Bool = false
     @FocusState private var isURLFieldFocused: Bool
 
     private var palette: AppPalette {
@@ -48,17 +49,19 @@ struct ContentView: View {
                 SideChatPanelView(store: store, isFullscreen: store.isWindowFullscreen)
                     .transition(.move(edge: .leading))
 
-                if store.visualStyle == .editorial {
-                    Rectangle()
-                        .fill(palette.divider)
-                        .frame(width: 1)
-                }
+                ChatResizeDivider(store: store, palette: palette, isResizing: $isResizingChat)
             }
 
             ZStack {
                 PlayerWebView(bridge: store.playerBridge, playerURL: store.playerURL)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(palette.cinemaStage)
+                    .allowsHitTesting(!isResizingChat)
+
+                if isResizingChat {
+                    Color.clear
+                        .contentShape(Rectangle())
+                }
 
                 if !store.hasActiveMedia {
                     EmptyCinemaView(store: store, palette: palette)
@@ -203,11 +206,7 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if !store.isMiniMode && store.isChatVisible && store.fullscreenChatSide == .trailing {
-                if store.visualStyle == .editorial {
-                    Rectangle()
-                        .fill(palette.divider)
-                        .frame(width: 1)
-                }
+                ChatResizeDivider(store: store, palette: palette, isResizing: $isResizingChat)
 
                 SideChatPanelView(store: store, isFullscreen: store.isWindowFullscreen)
                     .transition(.move(edge: .trailing))
