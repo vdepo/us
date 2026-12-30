@@ -20,6 +20,12 @@
   let currentVideo = null;
   let suppressUntil = 0;
   let lastRemoteTarget = null;
+  let programmaticSeek = null;
+  let programmaticSeekGraceUntil = 0;
+  let lastProgrammaticSeekTarget = 0;
+  let lastHardSeekAt = 0;
+  let catchupStart = null;
+  let rateCatchupDisabledUntil = 0;
   let isBuffering = false;
   let rateResetTimer = null;
   let seekDebounceTimer = null;
@@ -83,45 +89,72 @@
         window.__usPostNative(payload);
       } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.usPlayer) {
         window.webkit.messageHandlers.usPlayer.postMessage(payload);
-      } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
-        window.chrome.webview.postMessage(payload);
       } else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
         window.__TAURI_INTERNALS__.invoke('player_event', { payload }).catch(() => {});
+      } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+        window.chrome.webview.postMessage(payload);
       }
     } catch (_) {}
   }
 
+  function nowMs() {
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+      ? performance.now()
+      : Date.now();
+  }
+
   function suppress(ms) {
-    const until = Date.now() + (ms || 900);
+    const until = nowMs() + (ms || 450);
     if (until > suppressUntil) suppressUntil = until;
   }
 
   function isSuppressed() {
-    return Date.now() < suppressUntil;
+    return nowMs() < suppressUntil;
   }
 
   function markRemoteTarget(action, time) {
     lastRemoteTarget = {
       action,
       time: Number(time) || 0,
-      at: Date.now()
+      at: nowMs()
+    };
+  }
+
+  function clampVideoTime(video, time) {
+    const clean = Math.max(0, Number(time) || 0);
+    if (video && Number.isFinite(video.duration) && video.duration > 0) {
+      return Math.min(video.duration, clean);
+    }
+    return clean;
+  }
+
+  function seekVideoProgrammatically(video, targetTime) {
+    if (!video) return;
+    const t = clampVideoTime(video, targetTime);
+    const now = nowMs();
+    lastProgrammaticSeekTarget = t;
+    try { video.currentTime = t; } catch (_) {}
+    programmaticSeek = {
+      target: t,
+      startedAt: now,
+      expiresAt: now + (video.seeking ? 3500 : 450)
     };
   }
 
   function isEchoEvent(action, time) {
     if (!lastRemoteTarget) return false;
-    const age = Date.now() - lastRemoteTarget.at;
-    if (age > 1500) return false;
+    const age = nowMs() - lastRemoteTarget.at;
+    if (age > 1100) return false;
     if (lastRemoteTarget.action !== action) return false;
-    return Math.abs((Number(time) || 0) - lastRemoteTarget.time) < 1.3;
+    return Math.abs((Number(time) || 0) - lastRemoteTarget.time) < 1.2;
   }
 
   function emitLocalPlayback(action, time) {
     const t = Math.max(0, Number(time) || 0);
     if (isSuppressed() || isYouTubeAd() || isEchoEvent(action, t)) return;
-    const now = Date.now();
+    const now = nowMs();
     if (lastLocalEmit && lastLocalEmit.action === action &&
-        (now - lastLocalEmit.at) < 350 && Math.abs(t - lastLocalEmit.time) < 0.6) {
+        (now - lastLocalEmit.at) < 180 && Math.abs(t - lastLocalEmit.time) < 0.35) {
       return;
     }
     lastLocalEmit = { action, time: t, at: now };
@@ -129,6 +162,7 @@
   }
 
   function resetPlaybackRate(video) {
+    catchupStart = null;
     if (rateResetTimer) {
       clearTimeout(rateResetTimer);
       rateResetTimer = null;
@@ -141,7 +175,7 @@
 
   function computeCatchupRate(drift) {
     const abs = Math.abs(drift);
-    const delta = Math.min(0.08, Math.max(0.03, abs * 0.08));
+    const delta = Math.min(0.18, Math.max(0.05, abs * 0.25));
     return drift >= 0 ? (1.0 + delta) : (1.0 - delta);
   }
 
@@ -366,20 +400,22 @@
     const targetTime = Math.max(0, Number(time) || 0);
     resetPlaybackRate(video);
     markRemoteTarget(action, targetTime);
-    suppress(950);
+    suppress(450);
     if (action === 'play') {
-      if (Math.abs((video.currentTime || 0) - targetTime) > 0.5) {
-        try { video.currentTime = targetTime; } catch (_) {}
+      const playSeekThreshold = isVK ? 0.5 : 0.25;
+      if (Math.abs((video.currentTime || 0) - targetTime) > playSeekThreshold) {
+        seekVideoProgrammatically(video, isVK ? targetTime + 0.25 : targetTime);
       }
       safePlay(video);
     } else if (action === 'pause') {
       safePause(video);
-      if (Math.abs((video.currentTime || 0) - targetTime) > 0.5) {
-        try { video.currentTime = targetTime; } catch (_) {}
+      if (Math.abs((video.currentTime || 0) - targetTime) > 0.15) {
+        seekVideoProgrammatically(video, targetTime);
       }
     } else if (action === 'seek') {
-      if (Math.abs((video.currentTime || 0) - targetTime) > 0.35) {
-        try { video.currentTime = targetTime; } catch (_) {}
+      if (Math.abs((video.currentTime || 0) - targetTime) > 0.15) {
+        const lead = (!video.paused && isVK) ? 0.25 : 0;
+        seekVideoProgrammatically(video, targetTime + lead);
       }
     }
   }
@@ -388,13 +424,18 @@
     if (!video) return;
     if (pendingInit && !initApplied && video.readyState >= 1) {
       initApplied = true;
-      const { startSeconds, shouldPlay } = pendingInit;
+      const { startSeconds, shouldPlay, receivedAt } = pendingInit;
       pendingInit = null;
+      let targetStart = Math.max(0, Number(startSeconds) || 0);
+      if (shouldPlay && receivedAt > 0) {
+        const elapsed = Math.min(Math.max((nowMs() - receivedAt) / 1000, 0), 15);
+        targetStart += elapsed;
+      }
       resetPlaybackRate(video);
-      markRemoteTarget(shouldPlay ? 'play' : 'pause', startSeconds);
-      suppress(1200);
-      if (startSeconds > 0.5) {
-        try { video.currentTime = startSeconds; } catch (_) {}
+      markRemoteTarget(shouldPlay ? 'play' : 'pause', targetStart);
+      suppress(550);
+      if (Math.abs((video.currentTime || 0) - targetStart) > 0.2) {
+        seekVideoProgrammatically(video, shouldPlay && isVK ? targetStart + 0.25 : targetStart);
       }
       if (shouldPlay) {
         safePlay(video);
@@ -405,7 +446,12 @@
     if (pendingPlayback && video.readyState >= 1) {
       const pb = pendingPlayback;
       pendingPlayback = null;
-      applyPlaybackToVideo(video, pb.action, pb.time);
+      let targetTime = Math.max(0, Number(pb.time) || 0);
+      if (pb.action === 'play' && pb.receivedAt > 0) {
+        const elapsed = Math.min(Math.max((nowMs() - pb.receivedAt) / 1000, 0), 15);
+        targetTime += elapsed;
+      }
+      applyPlaybackToVideo(video, pb.action, targetTime);
     }
   }
 
@@ -421,6 +467,7 @@
     if (video.__usHooked) return;
     video.__usHooked = true;
     let lastProgressSentAt = 0;
+    let lastObservedTime = video.currentTime || 0;
 
     function emitProgress(ended) {
       if (isYouTubeAd()) return;
@@ -445,6 +492,9 @@
     });
 
     video.addEventListener('canplay', () => {
+      if (video === currentVideo) {
+        isBuffering = false;
+      }
       activateCinemaIfReady(video);
       tryApplyPending(video);
     });
@@ -458,6 +508,7 @@
 
     video.addEventListener('stalled', () => {
       if (video !== currentVideo) return;
+      if (video.readyState >= 3 && !video.paused) return;
       isBuffering = true;
       resetPlaybackRate(video);
     });
@@ -473,6 +524,11 @@
     });
 
     video.addEventListener('timeupdate', () => {
+      const cur = video.currentTime || 0;
+      if (video === currentVideo && isBuffering && !video.paused && Math.abs(cur - lastObservedTime) > 0.04) {
+        isBuffering = false;
+      }
+      lastObservedTime = cur;
       emitProgress(false);
     });
 
@@ -496,13 +552,13 @@
       lastProgressSentAt = 0;
       emitProgress(false);
       if (isSuppressed() || isYouTubeAd() || video.ended || video.seeking) return;
-      if (isBuffering || video.readyState < 3) {
+      if (isBuffering || video.readyState < 2) {
         if (pauseDebounceTimer) clearTimeout(pauseDebounceTimer);
         pauseDebounceTimer = setTimeout(() => {
           pauseDebounceTimer = null;
           if (!video || !video.paused || video.seeking || video.ended || isSuppressed() || isYouTubeAd()) return;
           emitLocalPlayback('pause', video.currentTime || 0);
-        }, 280);
+        }, 120);
         return;
       }
       emitLocalPlayback('pause', video.currentTime || 0);
@@ -511,13 +567,38 @@
     video.addEventListener('seeked', () => {
       lastProgressSentAt = 0;
       emitProgress(false);
+      const now = nowMs();
+      const cur = video.currentTime || 0;
+      if (programmaticSeek) {
+        if (now <= programmaticSeek.expiresAt && Math.abs(cur - programmaticSeek.target) < 4.0) {
+          programmaticSeek = null;
+          programmaticSeekGraceUntil = Math.max(programmaticSeekGraceUntil, now + 450);
+          if (seekDebounceTimer) {
+            clearTimeout(seekDebounceTimer);
+            seekDebounceTimer = null;
+          }
+          return;
+        }
+        if (now > programmaticSeek.expiresAt) {
+          programmaticSeek = null;
+        }
+      }
+      if (now < programmaticSeekGraceUntil && Math.abs(cur - lastProgrammaticSeekTarget) < 3.0) {
+        if (seekDebounceTimer) {
+          clearTimeout(seekDebounceTimer);
+          seekDebounceTimer = null;
+        }
+        return;
+      }
       if (isSuppressed() || isYouTubeAd()) return;
       if (seekDebounceTimer) clearTimeout(seekDebounceTimer);
       seekDebounceTimer = setTimeout(() => {
         seekDebounceTimer = null;
-        if (!video || isSuppressed() || isYouTubeAd()) return;
-        emitLocalPlayback('seek', video.currentTime || 0);
-      }, 220);
+        if (!video || video.seeking || isSuppressed() || isYouTubeAd()) return;
+        const t = video.currentTime || 0;
+        if (nowMs() < programmaticSeekGraceUntil && Math.abs(t - lastProgrammaticSeekTarget) < 3.0) return;
+        emitLocalPlayback('seek', t);
+      }, 120);
     });
   }
 
@@ -556,7 +637,11 @@
 
   function handleSetInitialState(startSeconds, shouldPlay) {
     initApplied = false;
-    pendingInit = { startSeconds: Number(startSeconds) || 0, shouldPlay: !!shouldPlay };
+    pendingInit = {
+      startSeconds: Number(startSeconds) || 0,
+      shouldPlay: !!shouldPlay,
+      receivedAt: nowMs()
+    };
     scan();
     if (currentVideo) tryApplyPending(currentVideo);
     relayToChildFrames({
@@ -568,15 +653,17 @@
   }
 
   function handleApplyPlayback(action, time) {
-    scan();
+    if (!isVideoHealthy(currentVideo)) {
+      scan();
+    }
     if (currentVideo && currentVideo.readyState >= 1) {
       applyPlaybackToVideo(currentVideo, action, time);
     } else if (currentVideo) {
       // Even if readyState is 0, store pending and attempt immediate apply
-      pendingPlayback = { action, time };
+      pendingPlayback = { action, time: Number(time) || 0, receivedAt: nowMs() };
       applyPlaybackToVideo(currentVideo, action, time);
     } else {
-      pendingPlayback = { action, time };
+      pendingPlayback = { action, time: Number(time) || 0, receivedAt: nowMs() };
     }
     relayToChildFrames({
       __usDirectRelay: true,
@@ -603,6 +690,10 @@
     }
 
     if (isYouTubeAd() || isSuppressed()) return;
+    if (video.seeking) {
+      resetPlaybackRate(video);
+      return;
+    }
     if (isBuffering || video.readyState < 2) {
       resetPlaybackRate(video);
       post({ type: 'sync_status', mode: 'buffering', drift: 0, rate: 1 });
@@ -617,18 +708,19 @@
     if (shouldPlay && video.paused) {
       resetPlaybackRate(video);
       markRemoteTarget('play', target);
-      suppress(950);
-      if (absDrift > 1.8) {
-        try { video.currentTime = target; } catch (_) {}
+      suppress(450);
+      if (absDrift > (isVK ? 0.5 : 0.2)) {
+        seekVideoProgrammatically(video, isVK ? target + 0.25 : target);
       }
       safePlay(video);
+      return;
     } else if (!shouldPlay && !video.paused) {
       resetPlaybackRate(video);
       markRemoteTarget('pause', target);
-      suppress(950);
+      suppress(450);
       safePause(video);
-      if (absDrift > 0.35) {
-        try { video.currentTime = target; } catch (_) {}
+      if (absDrift > 0.15) {
+        seekVideoProgrammatically(video, target);
       }
       post({ type: 'sync_status', mode: 'synced', drift: 0, rate: 1 });
       return;
@@ -640,10 +732,10 @@
 
     if (!shouldPlay) {
       resetPlaybackRate(video);
-      if (absDrift > 0.35) {
+      if (absDrift > 0.15) {
         markRemoteTarget('seek', target);
-        suppress(950);
-        try { video.currentTime = target; } catch (_) {}
+        suppress(450);
+        seekVideoProgrammatically(video, target);
         post({ type: 'sync_status', mode: 'seeking', drift, rate: 1 });
       } else {
         post({ type: 'sync_status', mode: 'synced', drift, rate: 1 });
@@ -651,23 +743,78 @@
       return;
     }
 
-    if (absDrift < 0.35) {
+    const now = nowMs();
+    const hardSeekThreshold = forceStateSync ? 0.55 : 0.75;
+    const rateCatchupAllowed = !isVK && now >= rateCatchupDisabledUntil;
+
+    if (!rateCatchupAllowed) {
+      if (absDrift <= hardSeekThreshold) {
+        resetPlaybackRate(video);
+        post({ type: 'sync_status', mode: 'synced', drift, rate: 1 });
+        return;
+      }
+      if (!forceStateSync && (now - lastHardSeekAt) < 2500 && absDrift < 2.5) {
+        resetPlaybackRate(video);
+        post({ type: 'sync_status', mode: 'seeking', drift, rate: 1 });
+        return;
+      }
+      lastHardSeekAt = now;
+      resetPlaybackRate(video);
+      markRemoteTarget('seek', target);
+      suppress(450);
+      seekVideoProgrammatically(video, target + (isVK ? 0.25 : 0.15));
+      post({ type: 'sync_status', mode: 'seeking', drift, rate: 1 });
+      return;
+    }
+
+    const syncedThreshold = catchupStart ? 0.12 : 0.20;
+    if (absDrift < syncedThreshold) {
       resetPlaybackRate(video);
       post({ type: 'sync_status', mode: 'synced', drift, rate: 1 });
-    } else if (absDrift <= 1.8) {
-      const rate = computeCatchupRate(drift);
-      try { video.playbackRate = rate; } catch (_) {}
+    } else if (absDrift <= hardSeekThreshold) {
+      if (!catchupStart) {
+        catchupStart = { at: now, initialAbsDrift: absDrift };
+      }
+      const catchupElapsed = now - catchupStart.at;
+      const catchupStalled =
+        (catchupElapsed >= 2500 && absDrift >= catchupStart.initialAbsDrift - 0.08) ||
+        catchupElapsed >= 5000;
+      if (catchupStalled) {
+        rateCatchupDisabledUntil = now + 15000;
+        resetPlaybackRate(video);
+        if (absDrift > 0.35) {
+          lastHardSeekAt = now;
+          markRemoteTarget('seek', target);
+          suppress(450);
+          seekVideoProgrammatically(video, target + 0.15);
+          post({ type: 'sync_status', mode: 'seeking', drift, rate: 1 });
+        } else {
+          post({ type: 'sync_status', mode: 'synced', drift, rate: 1 });
+        }
+        return;
+      }
+      const rate = Math.round(computeCatchupRate(drift) * 20) / 20;
+      if (Math.abs((video.playbackRate || 1) - rate) >= 0.025) {
+        try { video.playbackRate = rate; } catch (_) {}
+      }
       if (rateResetTimer) clearTimeout(rateResetTimer);
-      const catchupMs = Math.min(5500, Math.max(1200, Math.round((absDrift / Math.abs(rate - 1.0)) * 1000)));
+      const rateDelta = Math.max(0.05, Math.abs(rate - 1.0));
+      const catchupMs = Math.min(3500, Math.max(700, Math.round((absDrift / rateDelta) * 1000)));
       rateResetTimer = setTimeout(() => {
         resetPlaybackRate(video);
       }, catchupMs);
       post({ type: 'sync_status', mode: 'catching_up', drift, rate });
     } else {
+      if (!forceStateSync && (now - lastHardSeekAt) < 2000 && absDrift < 2.5) {
+        resetPlaybackRate(video);
+        post({ type: 'sync_status', mode: 'seeking', drift, rate: 1 });
+        return;
+      }
+      lastHardSeekAt = now;
       resetPlaybackRate(video);
       markRemoteTarget('seek', target);
-      suppress(1000);
-      try { video.currentTime = target; } catch (_) {}
+      suppress(450);
+      seekVideoProgrammatically(video, target + 0.15);
       post({ type: 'sync_status', mode: 'seeking', drift, rate: 1 });
     }
   }
@@ -724,7 +871,9 @@
       const cur = Number(video.currentTime) || 0;
       const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
       const next = Math.max(0, Math.min(dur, cur + (Number(delta) || 0)));
-      try { video.currentTime = next; } catch (_) {}
+      markRemoteTarget('seek', next);
+      suppress(450);
+      seekVideoProgrammatically(video, next);
       post({ type: 'playback', action: 'seek', time: next });
       return;
     }

@@ -35,7 +35,7 @@ final class AppUpdater {
         )
         ctrl.updater.automaticallyChecksForUpdates = savedAuto
         ctrl.updater.automaticallyDownloadsUpdates = savedAuto
-        if packaged {
+        if packaged && !RoomStore.isSnapshotMock {
             ctrl.startUpdater()
         }
         self.controller = ctrl
@@ -127,10 +127,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
     weak var mainWindow: NSWindow?
 
+    override init() {
+        super.init()
+        Self.shared = self
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        if RoomStore.isSnapshotMock, mainWindow == nil,
+           let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
+            registerMainWindow(win)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -144,12 +153,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    private var didConfigureSnapshotWindow = false
+
     func registerMainWindow(_ window: NSWindow) {
         mainWindow = window
         if let closeButton = window.standardWindowButton(.closeButton) {
             closeButton.target = self
             closeButton.action = #selector(hideMainWindow(_:))
         }
+        if RoomStore.isSnapshotMock && !didConfigureSnapshotWindow {
+            didConfigureSnapshotWindow = true
+            window.isRestorable = false
+            let isNarrow = RoomStore.snapshotScreen == "narrow"
+            let size = isNarrow ? NSSize(width: 760, height: 520) : NSSize(width: 1120, height: 760)
+            window.setContentSize(size)
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            DispatchQueue.main.async { [weak window] in
+                guard let window else { return }
+                window.setContentSize(size)
+                window.center()
+            }
+            print("WINDOW_ID=\(window.windowNumber)")
+            fflush(stdout)
+            let isSettings = RoomStore.snapshotScreen == "settings"
+            let snapOut = ProcessInfo.processInfo.environment["US_SNAP_OUT"]
+            DispatchQueue.main.asyncAfter(deadline: .now() + (isSettings ? 0.9 : 0.6)) { [weak window] in
+                guard let window else { return }
+                let targetWindow = (isSettings ? window.attachedSheet : nil) ?? window
+                if isSettings, let sheetWin = window.attachedSheet {
+                    print("SHEET_WINDOW_ID=\(sheetWin.windowNumber)")
+                    fflush(stdout)
+                }
+                if let snapOut, !snapOut.isEmpty {
+                    Self.renderWindowToPNG(targetWindow, path: snapOut)
+                    print("SNAP_SAVED=\(snapOut)")
+                    fflush(stdout)
+                }
+            }
+        }
+    }
+
+    private static func renderWindowToPNG(_ window: NSWindow, path: String) {
+        guard let rootView = window.contentView?.superview ?? window.contentView else { return }
+        rootView.layoutSubtreeIfNeeded()
+        let bounds = rootView.bounds
+        guard bounds.width > 1, bounds.height > 1,
+              let rep = rootView.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+        rootView.cacheDisplay(in: bounds, to: rep)
+        guard let data = rep.representation(using: .png, properties: [:]) else { return }
+        try? data.write(to: URL(fileURLWithPath: path))
     }
 
     @objc func hideMainWindow(_ sender: Any?) {

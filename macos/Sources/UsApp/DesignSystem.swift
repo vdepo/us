@@ -15,7 +15,7 @@ enum VisualStyle: String, CaseIterable, Identifiable {
     }
 }
 
-enum ThemeMode: String, CaseIterable, Identifiable {
+enum ThemeMode: String, CaseIterable, Identifiable, Sendable {
     case dark
     case light
     case system
@@ -39,6 +39,218 @@ enum ThemeMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum AccentTheme: String, CaseIterable, Identifiable, Sendable {
+    case blue
+    case monochrome
+    case green
+    case purple
+    case orange
+    case pink
+    case teal
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .blue: return "синий"
+        case .monochrome: return "монохром"
+        case .green: return "зелёный"
+        case .purple: return "фиолетовый"
+        case .orange: return "оранжевый"
+        case .pink: return "розовый"
+        case .teal: return "бирюзовый"
+        }
+    }
+
+    func accentHex(isDark: Bool) -> UInt32 {
+        switch self {
+        case .blue: return isDark ? 0x5EA8FF : 0x2481CC
+        case .monochrome: return isDark ? 0xDCE0E8 : 0x262A33
+        case .green: return isDark ? 0x4CD97B : 0x1F9450
+        case .purple: return isDark ? 0xA98CFF : 0x7652D9
+        case .orange: return isDark ? 0xF08B67 : 0xD4623B
+        case .pink: return isDark ? 0xF472B6 : 0xCC3B81
+        case .teal: return isDark ? 0x45D0D8 : 0x138A94
+        }
+    }
+
+    func accentForeground(isDark: Bool) -> Color {
+        if self == .monochrome && isDark {
+            return Color(hex: 0x111318)
+        }
+        return .white
+    }
+
+    func accentFillTopHex(isDark: Bool) -> UInt32 {
+        switch self {
+        case .blue: return isDark ? 0x4A96F8 : 0x3A95E5
+        case .monochrome: return isDark ? 0x626877 : 0x383D4A
+        case .green: return isDark ? 0x39B965 : 0x2EA860
+        case .purple: return isDark ? 0x8F6DF8 : 0x8B68EB
+        case .orange: return isDark ? 0xE67E59 : 0xE2724B
+        case .pink: return isDark ? 0xE35D9F : 0xDF5296
+        case .teal: return isDark ? 0x2FB5BF : 0x209FA9
+        }
+    }
+
+    func accentFillBottomHex(isDark: Bool) -> UInt32 {
+        switch self {
+        case .blue: return isDark ? 0x2F7BE0 : 0x2377C4
+        case .monochrome: return isDark ? 0x4B515E : 0x222630
+        case .green: return isDark ? 0x28984F : 0x1F8A4B
+        case .purple: return isDark ? 0x714EE0 : 0x6B48C9
+        case .orange: return isDark ? 0xC96240 : 0xC45631
+        case .pink: return isDark ? 0xC64384 : 0xBE3678
+        case .teal: return isDark ? 0x1F95A0 : 0x12818B
+        }
+    }
+
+    func ownBubbleTopHex(isDark: Bool) -> UInt32 {
+        switch self {
+        case .blue: return isDark ? 0x2B5784 : 0x3888E0
+        case .monochrome: return isDark ? 0x3A3F4B : 0x2C303B
+        case .green: return isDark ? 0x235B3D : 0x279B56
+        case .purple: return isDark ? 0x4B3678 : 0x825EE5
+        case .orange: return isDark ? 0x6E3D2E : 0xD86840
+        case .pink: return isDark ? 0x6C2D4F : 0xDC4E92
+        case .teal: return isDark ? 0x1E545C : 0x1B939E
+        }
+    }
+
+    func ownBubbleBottomHex(isDark: Bool) -> UInt32 {
+        switch self {
+        case .blue: return isDark ? 0x23476E : 0x2B74CC
+        case .monochrome: return isDark ? 0x2E323C : 0x1E2129
+        case .green: return isDark ? 0x1C4B32 : 0x1E8547
+        case .purple: return isDark ? 0x3C2B62 : 0x6B48C9
+        case .orange: return isDark ? 0x5B3124 : 0xBE522C
+        case .pink: return isDark ? 0x592440 : 0xC0397A
+        case .teal: return isDark ? 0x17444B : 0x127E88
+        }
+    }
+
+    func ownBubbleReadReceiptColor(isDark: Bool) -> Color {
+        guard isDark else { return Color.white.opacity(0.98) }
+        switch self {
+        case .blue: return Color(hex: 0x9BD6FF)
+        case .monochrome: return Color.white.opacity(0.96)
+        case .green: return Color(hex: 0x98F0B4)
+        case .purple: return Color(hex: 0xD5C5FF)
+        case .orange: return Color(hex: 0xFFC5AE)
+        case .pink: return Color(hex: 0xFFB8DB)
+        case .teal: return Color(hex: 0x9AECEF)
+        }
+    }
+
+    func ownBubbleBorderColor(isDark: Bool) -> Color {
+        if isDark {
+            return Color.white.opacity(self == .monochrome ? 0.14 : 0.10)
+        }
+        return Color(hex: ownBubbleBottomHex(isDark: false)).opacity(0.28)
+    }
+
+    func ownBubbleShadowColor(isDark: Bool) -> Color {
+        guard !isDark else { return .clear }
+        return Color(hex: ownBubbleBottomHex(isDark: false)).opacity(self == .monochrome ? 0.18 : 0.15)
+    }
+
+    func accent(isDark: Bool) -> Color {
+        Color(hex: accentHex(isDark: isDark))
+    }
+
+    func accentFillTop(isDark: Bool) -> Color {
+        Color(hex: accentFillTopHex(isDark: isDark))
+    }
+
+    func accentFillBottom(isDark: Bool) -> Color {
+        Color(hex: accentFillBottomHex(isDark: isDark))
+    }
+
+    func swatchGradient(isDark: Bool) -> LinearGradient {
+        if self == .monochrome {
+            return LinearGradient(
+                stops: [
+                    .init(color: Color(hex: 0xEAECEF), location: 0.0),
+                    .init(color: Color(hex: 0xEAECEF), location: 0.49),
+                    .init(color: Color(hex: 0x262A33), location: 0.51),
+                    .init(color: Color(hex: 0x262A33), location: 1.0),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        return LinearGradient(
+            colors: [accentFillTop(isDark: isDark), accentFillBottom(isDark: isDark)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    func liquidGradientColors(isDark: Bool) -> [Color] {
+        [accent(isDark: isDark), accentFillBottom(isDark: isDark)]
+    }
+
+    private static func nsColor(hex: UInt32) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+
+    private static func resolveIsDark(mode: ThemeMode, appearance: NSAppearance) -> Bool {
+        switch mode {
+        case .dark: return true
+        case .light: return false
+        case .system: return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+    }
+
+    func dynamicAccentColor(mode: ThemeMode) -> Color {
+        let theme = self
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = Self.resolveIsDark(mode: mode, appearance: appearance)
+            return Self.nsColor(hex: theme.accentHex(isDark: isDark))
+        })
+    }
+
+    func dynamicAccentFillTop(mode: ThemeMode) -> Color {
+        let theme = self
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = Self.resolveIsDark(mode: mode, appearance: appearance)
+            return Self.nsColor(hex: theme.accentFillTopHex(isDark: isDark))
+        })
+    }
+
+    func dynamicAccentFillBottom(mode: ThemeMode) -> Color {
+        let theme = self
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = Self.resolveIsDark(mode: mode, appearance: appearance)
+            return Self.nsColor(hex: theme.accentFillBottomHex(isDark: isDark))
+        })
+    }
+}
+
+@MainActor
+@Observable
+final class AppThemeState {
+    static let shared = AppThemeState()
+    static let accentStorageKey = "us.accentTheme"
+    static let themeModeStorageKey = "us.themeMode"
+
+    var accentTheme: AccentTheme
+    var themeMode: ThemeMode
+
+    private init() {
+        let defaults = UserDefaults.standard
+        self.accentTheme = defaults.string(forKey: Self.accentStorageKey)
+            .flatMap(AccentTheme.init(rawValue:)) ?? .blue
+        self.themeMode = defaults.string(forKey: Self.themeModeStorageKey)
+            .flatMap(ThemeMode.init(rawValue:)) ?? .dark
+    }
+}
+
 enum AppTypography {
     static let lobbyTitle = Font.system(size: 32, weight: .semibold, design: .rounded)
     static let sheetTitle = Font.system(size: 18, weight: .semibold, design: .rounded)
@@ -54,16 +266,61 @@ enum AppTypography {
 
 struct AppPalette {
     let colorScheme: ColorScheme
+    let accentTheme: AccentTheme
 
-    static let accent = Color(hex: 0xE07A5F)
-    static let accentTop = Color(hex: 0xE88B72)
-    static let accentBottom = Color(hex: 0xC9644B)
+    @MainActor
+    init(colorScheme: ColorScheme, accentTheme: AccentTheme? = nil) {
+        self.colorScheme = colorScheme
+        self.accentTheme = accentTheme ?? AppThemeState.shared.accentTheme
+    }
+
+    @MainActor
+    static var accent: Color {
+        let state = AppThemeState.shared
+        return state.accentTheme.dynamicAccentColor(mode: state.themeMode)
+    }
+
+    @MainActor
+    static var accentTop: Color {
+        let state = AppThemeState.shared
+        return state.accentTheme.dynamicAccentFillTop(mode: state.themeMode)
+    }
+
+    @MainActor
+    static var accentBottom: Color {
+        let state = AppThemeState.shared
+        return state.accentTheme.dynamicAccentFillBottom(mode: state.themeMode)
+    }
 
     static let success = Color(hex: 0x30D158)
     static let warning = Color(hex: 0xE8A85A)
     static let danger = Color(hex: 0xFF453A)
 
     var isDark: Bool { colorScheme == .dark }
+
+    var accent: Color {
+        accentTheme.accent(isDark: isDark)
+    }
+
+    var accentForeground: Color {
+        accentTheme.accentForeground(isDark: isDark)
+    }
+
+    var accentTop: Color {
+        accentTheme.accentFillTop(isDark: isDark)
+    }
+
+    var accentBottom: Color {
+        accentTheme.accentFillBottom(isDark: isDark)
+    }
+
+    var accentGradient: LinearGradient {
+        LinearGradient(
+            colors: [accentTop, accentBottom],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
 
     var background: Color {
         isDark ? Color(hex: 0x111216) : Color(hex: 0xF5F6F9)
@@ -106,7 +363,7 @@ struct AppPalette {
     }
 
     var accentSoft: Color {
-        Color(hex: isDark ? 0x5C8DFF : 0x326BFF).opacity(isDark ? 0.20 : 0.12)
+        accent.opacity(isDark ? 0.20 : 0.12)
     }
 
     var primaryButtonBg: Color {
@@ -130,32 +387,39 @@ struct AppPalette {
     }
 
     var ownBubbleBg: Color {
-        isDark ? Color(hex: 0x2B5278) : Color(hex: 0x16181F)
+        Color(hex: accentTheme.ownBubbleBottomHex(isDark: isDark))
     }
 
     var ownBubbleGradient: LinearGradient {
         LinearGradient(
-            colors: isDark
-                ? [Color(hex: 0x2F5882), Color(hex: 0x274A6E)]
-                : [Color(hex: 0x21242D), Color(hex: 0x14161B)],
+            colors: [
+                Color(hex: accentTheme.ownBubbleTopHex(isDark: isDark)),
+                Color(hex: accentTheme.ownBubbleBottomHex(isDark: isDark))
+            ],
             startPoint: .top,
             endPoint: .bottom
         )
     }
 
     var ownBubbleFg: Color {
-        Color.white
+        Color.white.opacity(0.98)
     }
 
     var ownBubbleBorder: Color {
-        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
+        accentTheme.ownBubbleBorderColor(isDark: isDark)
+    }
+
+    var ownBubbleShadow: Color {
+        accentTheme.ownBubbleShadowColor(isDark: isDark)
+    }
+
+    func ownBubbleReadReceipt(isRead: Bool) -> Color {
+        isRead ? accentTheme.ownBubbleReadReceiptColor(isDark: isDark) : Color.white.opacity(0.64)
     }
 
     var liquidAccentGradient: LinearGradient {
         LinearGradient(
-            colors: isDark
-                ? [Color(hex: 0x5C8DFF), Color(hex: 0xFF8E5B)]
-                : [Color(hex: 0x326BFF), Color(hex: 0xFF7D42)],
+            colors: accentTheme.liquidGradientColors(isDark: isDark),
             startPoint: .leading,
             endPoint: .trailing
         )
@@ -178,11 +442,23 @@ struct AppPalette {
     }
 
     var otherBubble: Color {
-        isDark ? Color(hex: 0x1F2128) : Color(hex: 0x14161B).opacity(0.068)
+        isDark ? Color(hex: 0x20232B) : Color.white
     }
 
     var otherBubbleBorder: Color {
-        isDark ? Color.white.opacity(0.075) : Color(hex: 0x14161B).opacity(0.085)
+        isDark ? Color.white.opacity(0.075) : Color(hex: 0x14161B).opacity(0.075)
+    }
+
+    var datePillFg: Color {
+        isDark ? Color.white.opacity(0.82) : foreground.opacity(0.75)
+    }
+
+    var datePillBg: Color {
+        isDark ? Color(hex: 0x1A1D24).opacity(0.86) : Color(hex: 0xEFF1F5).opacity(0.92)
+    }
+
+    var scrollToBottomBg: Color {
+        isDark ? Color(hex: 0x1D212A).opacity(0.94) : Color.white.opacity(0.96)
     }
 
     var border: Color {
@@ -213,6 +489,10 @@ struct AppPalette {
         isDark ? Color(hex: 0x18181B).opacity(0.46) : Color(hex: 0xF3F4F6).opacity(0.50)
     }
 
+    var prominentGlassTint: Color {
+        isDark ? Color(hex: 0x18181B).opacity(0.68) : Color(hex: 0xFFFFFF).opacity(0.72)
+    }
+
     var hudPillBackground: Color {
         isDark ? Color(hex: 0x141417).opacity(0.78) : Color.white.opacity(0.84)
     }
@@ -225,6 +505,7 @@ struct AppPalette {
         isDark ? Color.white.opacity(0.14) : Color(hex: 0x1C1F24).opacity(0.12)
     }
 
+    @MainActor
     static var accentGradient: LinearGradient {
         LinearGradient(
             colors: [accentTop, accentBottom],
@@ -253,10 +534,7 @@ struct AdaptiveGlassSurface<S: InsettableShape>: ViewModifier {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             content
-                .glassEffect(.regular.tint(palette.glassTint), in: shape)
-                .overlay(
-                    shape.strokeBorder(palette.specularBorder, lineWidth: 0.75)
-                )
+                .glassEffect(.regular.tint(prominent ? palette.prominentGlassTint : palette.glassTint), in: shape)
         } else {
             content
                 .background(.ultraThinMaterial, in: shape)
@@ -468,6 +746,7 @@ struct WindowDragArea: NSViewRepresentable {
 
 struct WindowFullscreenObserver: NSViewRepresentable {
     var isMiniMode: Bool = false
+    var colorScheme: ColorScheme = .dark
     let onChange: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -477,7 +756,7 @@ struct WindowFullscreenObserver: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = ObserverView()
         view.onAttach = { [weak coordinator = context.coordinator] window in
-            coordinator?.attach(to: window)
+            coordinator?.attach(to: window, colorScheme: colorScheme)
             coordinator?.applyMiniMode(isMiniMode)
         }
         return view
@@ -486,6 +765,7 @@ struct WindowFullscreenObserver: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.onChange = onChange
         context.coordinator.applyMiniMode(isMiniMode)
+        context.coordinator.updateWindowBackground(colorScheme: colorScheme)
     }
 
     @MainActor
@@ -508,8 +788,11 @@ struct WindowFullscreenObserver: NSViewRepresentable {
             }
         }
 
-        func attach(to window: NSWindow?) {
-            guard observedWindow !== window else { return }
+        func attach(to window: NSWindow?, colorScheme: ColorScheme) {
+            guard observedWindow !== window else {
+                updateWindowBackground(colorScheme: colorScheme)
+                return
+            }
             let nc = NotificationCenter.default
             for token in tokens {
                 nc.removeObserver(token)
@@ -518,22 +801,49 @@ struct WindowFullscreenObserver: NSViewRepresentable {
             observedWindow = window
             guard let window else { return }
 
-            configureCinemaWindow(window)
+            configureCinemaWindow(window, colorScheme: colorScheme)
             AppDelegate.shared?.registerMainWindow(window)
-            onChange(window.styleMask.contains(.fullScreen))
+            let isFullScreen = window.styleMask.contains(.fullScreen)
+            updateToolbarVisibility(for: window, isFullScreen: isFullScreen)
+            onChange(isFullScreen)
 
             tokens.append(nc.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.onChange(true) }
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.observedWindow else { return }
+                    self.updateToolbarVisibility(for: window, isFullScreen: true)
+                    self.onChange(true)
+                }
             })
             tokens.append(nc.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.onChange(true) }
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.observedWindow else { return }
+                    self.updateToolbarVisibility(for: window, isFullScreen: true)
+                    self.onChange(true)
+                }
             })
             tokens.append(nc.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.onChange(false) }
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.observedWindow else { return }
+                    self.updateToolbarVisibility(for: window, isFullScreen: false)
+                    self.onChange(false)
+                }
             })
             tokens.append(nc.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.onChange(false) }
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.observedWindow else { return }
+                    self.updateToolbarVisibility(for: window, isFullScreen: false)
+                    self.onChange(false)
+                }
             })
+        }
+
+        private func updateToolbarVisibility(for window: NSWindow, isFullScreen: Bool) {
+            if #available(macOS 26.0, *) {
+                let shouldShow = !isFullScreen && !currentMiniMode
+                if window.toolbar?.isVisible != shouldShow {
+                    window.toolbar?.isVisible = shouldShow
+                }
+            }
         }
 
         func applyMiniMode(_ mini: Bool) {
@@ -548,6 +858,7 @@ struct WindowFullscreenObserver: NSViewRepresentable {
                 window.standardWindowButton(.closeButton)?.isHidden = true
                 window.standardWindowButton(.miniaturizeButton)?.isHidden = true
                 window.standardWindowButton(.zoomButton)?.isHidden = true
+                updateToolbarVisibility(for: window, isFullScreen: false)
                 window.minSize = NSSize(width: 320, height: 180)
 
                 let targetFrame: NSRect
@@ -573,6 +884,7 @@ struct WindowFullscreenObserver: NSViewRepresentable {
                 window.standardWindowButton(.closeButton)?.isHidden = false
                 window.standardWindowButton(.miniaturizeButton)?.isHidden = false
                 window.standardWindowButton(.zoomButton)?.isHidden = false
+                updateToolbarVisibility(for: window, isFullScreen: window.styleMask.contains(.fullScreen))
                 window.minSize = NSSize(width: 760, height: 520)
 
                 if let normalFrame = savedNormalFrame {
@@ -581,12 +893,33 @@ struct WindowFullscreenObserver: NSViewRepresentable {
             }
         }
 
-        private func configureCinemaWindow(_ window: NSWindow) {
+        func updateWindowBackground(colorScheme: ColorScheme) {
+            guard let window = observedWindow else { return }
+            window.backgroundColor = Self.windowBackgroundColor(for: colorScheme)
+        }
+
+        private static func windowBackgroundColor(for colorScheme: ColorScheme) -> NSColor {
+            if colorScheme == .light {
+                return NSColor(srgbRed: 0xF5 / 255.0, green: 0xF6 / 255.0, blue: 0xF9 / 255.0, alpha: 1.0)
+            }
+            return NSColor(srgbRed: 0x11 / 255.0, green: 0x12 / 255.0, blue: 0x16 / 255.0, alpha: 1.0)
+        }
+
+        private func configureCinemaWindow(_ window: NSWindow, colorScheme: ColorScheme) {
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
             window.styleMask.insert(.fullSizeContentView)
+            if #available(macOS 26.0, *) {
+                if window.toolbar == nil {
+                    let toolbar = NSToolbar(identifier: "us.main.toolbar")
+                    toolbar.allowsUserCustomization = false
+                    window.toolbar = toolbar
+                }
+                window.toolbarStyle = .unified
+                window.titlebarSeparatorStyle = .none
+            }
             window.isOpaque = true
-            window.backgroundColor = NSColor(srgbRed: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0E / 255.0, alpha: 1.0)
+            window.backgroundColor = Self.windowBackgroundColor(for: colorScheme)
         }
     }
 
@@ -769,13 +1102,18 @@ struct AvatarView: View {
     var size: CGFloat = 28
     var showPulse: Bool = false
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var pulseActive = false
+
+    private var accent: Color {
+        AppPalette(colorScheme: colorScheme).accent
+    }
 
     var body: some View {
         ZStack {
             if showPulse {
                 Circle()
-                    .stroke(AppPalette.accent.opacity(pulseActive ? 0.0 : 0.65), lineWidth: 1.5)
+                    .stroke(accent.opacity(pulseActive ? 0.0 : 0.65), lineWidth: 1.5)
                     .frame(width: size + 6, height: size + 6)
                     .scaleEffect(pulseActive ? 1.24 : 0.96)
                     .animation(.easeOut(duration: 1.8).repeatForever(autoreverses: false), value: pulseActive)
@@ -801,7 +1139,7 @@ struct AvatarView: View {
             .clipShape(Circle())
             .overlay(
                 Circle().stroke(
-                    showPulse ? AppPalette.accent.opacity(0.85) : Color.white.opacity(0.22),
+                    showPulse ? accent.opacity(0.85) : Color.white.opacity(0.22),
                     lineWidth: showPulse ? 1.25 : 0.85
                 )
             )

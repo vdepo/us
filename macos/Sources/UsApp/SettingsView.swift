@@ -239,6 +239,59 @@ struct SettingsView: View {
                         Divider().opacity(0.35)
 
                         HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text("акцент")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(palette.foreground.opacity(0.9))
+                                Text(store.accentTheme.label)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(palette.secondary)
+                            }
+                            Spacer()
+                            HStack(spacing: 8) {
+                                ForEach(AccentTheme.allCases) { accent in
+                                    let isSelected = store.accentTheme == accent
+                                    Button {
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                                            store.accentTheme = accent
+                                        }
+                                    } label: {
+                                        ZStack {
+                                            Circle()
+                                                .fill(accent.swatchGradient(isDark: palette.isDark))
+                                                .frame(width: 22, height: 22)
+                                                .overlay(
+                                                    Circle()
+                                                        .strokeBorder(
+                                                            Color.white.opacity(palette.isDark ? 0.16 : 0.35),
+                                                            lineWidth: 0.7
+                                                        )
+                                                )
+                                            if isSelected {
+                                                Circle()
+                                                    .strokeBorder(
+                                                        accent == .monochrome ? palette.foreground : accent.accent(isDark: palette.isDark),
+                                                        lineWidth: 1.8
+                                                    )
+                                                    .frame(width: 28, height: 28)
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 9.5, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .shadow(color: Color.black.opacity(0.45), radius: 1.5)
+                                            }
+                                        }
+                                        .frame(width: 28, height: 28)
+                                        .contentShape(Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(accent.label)
+                                }
+                            }
+                        }
+
+                        Divider().opacity(0.35)
+
+                        HStack(spacing: 12) {
                             Text("стиль")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(palette.foreground.opacity(0.9))
@@ -393,7 +446,7 @@ struct SettingsView: View {
 
                                         ForEach(AvatarStyleHelper.colorPresets, id: \.self) { hex in
                                             let selected = avatarBgHex?.uppercased() == hex.uppercased()
-                                            let swatch = AvatarStyleHelper.color(fromHex: hex) ?? AppPalette.accent
+                                            let swatch = AvatarStyleHelper.color(fromHex: hex) ?? palette.accent
                                             Button {
                                                 avatarBgHex = hex
                                                 customBgColor = swatch
@@ -405,9 +458,14 @@ struct SettingsView: View {
                                                     .frame(width: 17, height: 17)
                                                     .overlay(
                                                         Circle()
-                                                            .strokeBorder(selected ? Color.white : Color.clear, lineWidth: 1.8)
+                                                            .strokeBorder(selected ? palette.background : Color.clear, lineWidth: 1.6)
                                                     )
-                                                    .shadow(color: selected ? swatch.opacity(0.55) : .clear, radius: 3)
+                                                    .overlay(
+                                                        Circle()
+                                                            .stroke(selected ? palette.foreground.opacity(0.85) : Color.clear, lineWidth: 1.5)
+                                                            .padding(-1.5)
+                                                    )
+                                                    .shadow(color: selected ? swatch.opacity(0.45) : .clear, radius: 3)
                                             }
                                             .buttonStyle(.plain)
                                         }
@@ -447,7 +505,7 @@ struct SettingsView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
                                 .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(AppPalette.accent)
+                                .foregroundStyle(palette.accent)
 
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("расположение таблеток")
@@ -660,11 +718,11 @@ struct SettingsView: View {
                                             .frame(width: 28, height: 28)
                                             .background(
                                                 Circle()
-                                                    .fill(isSelected ? AppPalette.accent.opacity(0.24) : palette.surfaceMuted)
+                                                    .fill(isSelected ? palette.accent.opacity(0.24) : palette.surfaceMuted)
                                             )
                                             .overlay(
                                                 Circle()
-                                                    .strokeBorder(isSelected ? AppPalette.accent : Color.clear, lineWidth: 1.1)
+                                                    .strokeBorder(isSelected ? palette.accent : Color.clear, lineWidth: 1.1)
                                             )
                                     }
                                     .buttonStyle(.plain)
@@ -960,15 +1018,16 @@ struct SettingsView: View {
         } message: {
             Text("текущее видео будет убрано у всех участников комнаты")
         }
-        .sheet(item: $activeLoginProvider) { provider in
-            AccountLoginSheet(provider: provider) {
-                Task {
-                    await refreshAccountStatuses()
-                    store.reloadPlayerForAccounts()
-                }
+        .sheet(item: $activeLoginProvider, onDismiss: {
+            Task {
+                await refreshAccountStatuses()
+                store.reloadPlayerForAccounts()
             }
+        }) { provider in
+            let alreadySignedIn = provider == .vk ? vkSignedIn : youtubeSignedIn
+            AccountLoginSheet(provider: provider, initialSignedIn: alreadySignedIn) {}
             .preferredColorScheme(store.themeMode.colorScheme)
-            .tint(AppPalette.accent)
+            .tint(palette.accent)
         }
         .onAppear {
             address = store.serverAddress
@@ -1126,10 +1185,10 @@ struct SettingsView: View {
                                 .frame(minWidth: 76)
                                 .background(
                                     Capsule()
-                                        .fill(isRecording ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(palette.surfaceMuted))
+                                        .fill(isRecording ? AnyShapeStyle(palette.accentGradient) : AnyShapeStyle(palette.surfaceMuted))
                                         .overlay(
                                             Capsule()
-                                                .strokeBorder(isRecording ? AppPalette.accent : palette.border, lineWidth: isRecording ? 1.2 : 0.8)
+                                                .strokeBorder(isRecording ? palette.accent : palette.border, lineWidth: isRecording ? 1.2 : 0.8)
                                         )
                                 )
                         }
@@ -1158,7 +1217,7 @@ struct SettingsView: View {
                             .fill(palette.inputBackground)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(isRecording ? AppPalette.accent.opacity(0.7) : palette.border, lineWidth: 0.85)
+                                    .strokeBorder(isRecording ? palette.accent.opacity(0.7) : palette.border, lineWidth: 0.85)
                             )
                     )
                 }
@@ -1219,7 +1278,7 @@ struct SettingsView: View {
                                 .frame(width: 32, height: 32)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(isSelected ? AppPalette.accent.opacity(0.24) : Color.clear)
+                                        .fill(isSelected ? palette.accent.opacity(0.24) : Color.clear)
                                 )
                                 .subtleHoverBackground(cornerRadius: 8)
                         }
@@ -1255,7 +1314,7 @@ struct SettingsView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Capsule().fill(AppPalette.accentGradient))
+                        .background(Capsule().fill(palette.accentGradient))
                 }
                 .buttonStyle(.plain)
                 .disabled(customQuickReactionInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1266,7 +1325,7 @@ struct SettingsView: View {
         .background(palette.background)
         .foregroundStyle(palette.foreground)
         .preferredColorScheme(store.themeMode.colorScheme)
-        .tint(AppPalette.accent)
+        .tint(palette.accent)
     }
 
     private func applyCustomQuickReaction() {

@@ -35,6 +35,16 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Conte
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/us"
 chmod +x "$APP_DIR/Contents/MacOS/us"
 
+# SwiftPM stamps LC_BUILD_VERSION sdk=15.0 from Package.swift platforms(.v15),
+# which forces macOS 26/27 into macOS 15 compatibility mode (legacy traffic lights/chrome).
+# Stamp the actual SDK version when building with macOS 26+ SDK while keeping minos=15.0.
+SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || true)"
+SDK_MAJOR="${SDK_VER%%.*}"
+if [ -n "$SDK_MAJOR" ] && [ "$SDK_MAJOR" -ge 26 ] 2>/dev/null && command -v vtool >/dev/null 2>&1; then
+    vtool -set-build-version macos 15.0 "$SDK_VER" -replace \
+        -output "$APP_DIR/Contents/MacOS/us" "$APP_DIR/Contents/MacOS/us"
+fi
+
 SPARKLE_FRAMEWORK=""
 if [ -d "$BIN_DIR/Sparkle.framework" ]; then
     SPARKLE_FRAMEWORK="$BIN_DIR/Sparkle.framework"

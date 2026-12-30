@@ -19,6 +19,7 @@ struct DraggableOverlayAnchor<Content: View>: View {
         let maxY: CGFloat
     }
 
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var normalizedPosition: RoomStore.NormalizedPosition?
     let isEditing: Bool
     let label: String
@@ -123,7 +124,7 @@ struct DraggableOverlayAnchor<Content: View>: View {
                 .overlay(alignment: labelBelow ? .bottom : .top) {
                     Text(label)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(AppPalette(colorScheme: colorScheme).accentForeground)
                         .fixedSize()
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -225,8 +226,8 @@ struct DraggableOverlayAnchor<Content: View>: View {
 struct LayoutEditBanner: View {
     @Bindable var store: RoomStore
 
-    var body: some View {
-        HStack(spacing: 10) {
+    private var titleRow: some View {
+        HStack(spacing: 8) {
             Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(AppPalette.accent)
@@ -234,11 +235,12 @@ struct LayoutEditBanner: View {
             Text("перетащи таблетки куда удобно")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+    }
 
-            Divider()
-                .frame(height: 14)
-                .overlay(Color.white.opacity(0.2))
-
+    private var actionButtons: some View {
+        HStack(spacing: 8) {
             Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     store.reactionBarVertical.toggle()
@@ -249,6 +251,7 @@ struct LayoutEditBanner: View {
                         .font(.system(size: 11, weight: .semibold))
                     Text(store.reactionBarVertical ? "вертикально" : "горизонтально")
                         .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(.white.opacity(0.92))
                 .padding(.horizontal, 9)
@@ -265,6 +268,7 @@ struct LayoutEditBanner: View {
                 Text("сбросить")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(1)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(Color.white.opacity(0.12)))
@@ -279,11 +283,30 @@ struct LayoutEditBanner: View {
                 Text("готово")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(AppPalette.accentGradient))
             }
             .buttonStyle(.plain)
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                titleRow
+                Divider()
+                    .frame(height: 14)
+                    .overlay(Color.white.opacity(0.2))
+                actionButtons
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            VStack(spacing: 7) {
+                titleRow
+                actionButtons
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

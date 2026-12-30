@@ -18,7 +18,26 @@ struct ContentView: View {
     @State private var isMiniReactionsHovered: Bool = false
     @State private var isResizingChat: Bool = false
     @State private var playerCanvasSize: CGSize = .zero
+    @State private var windowWidth: CGFloat = 0
     @FocusState private var isURLFieldFocused: Bool
+
+    private var maxChatWidthForWindow: CGFloat {
+        RoomStore.maxChatWidth(forWindowWidth: windowWidth)
+    }
+
+    private var effectiveChatPanelWidth: CGFloat {
+        min(store.chatPanelWidth, maxChatWidthForWindow)
+    }
+
+    private var availableStageWidth: CGFloat {
+        guard windowWidth > 0 else { return playerCanvasSize.width }
+        let chatW = (!store.isMiniMode && store.isChatVisible) ? effectiveChatPanelWidth : 0
+        return max(0, windowWidth - chatW)
+    }
+
+    private var isCompactTopBar: Bool {
+        availableStageWidth > 0 && availableStageWidth < 620
+    }
 
     private var palette: AppPalette {
         AppPalette(colorScheme: colorScheme)
@@ -126,6 +145,7 @@ struct ContentView: View {
             || isURLFieldFocused
             || store.showSettings
             || store.isLayoutEditMode
+            || RoomStore.isSnapshotMock
     }
 
     private var effectiveHUDVisible: Bool {
@@ -135,17 +155,31 @@ struct ContentView: View {
     var body: some View {
         HStack(spacing: 0) {
             if !store.isMiniMode && store.isChatVisible && store.fullscreenChatSide == .leading {
-                SideChatPanelView(store: store, isFullscreen: store.isWindowFullscreen)
+                SideChatPanelView(
+                    store: store,
+                    isFullscreen: store.isWindowFullscreen,
+                    panelWidth: effectiveChatPanelWidth
+                )
                     .transition(.move(edge: .leading))
 
-                ChatResizeDivider(store: store, palette: palette, isResizing: $isResizingChat)
+                ChatResizeDivider(
+                    store: store,
+                    palette: palette,
+                    isResizing: $isResizingChat,
+                    maxWidth: maxChatWidthForWindow
+                )
             }
 
             ZStack {
-                PlayerWebView(bridge: store.playerBridge, playerURL: store.playerURL)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(palette.cinemaStage)
-                    .allowsHitTesting(!isResizingChat)
+                if RoomStore.isSnapshotMock && store.hasActiveMedia {
+                    snapshotMockPlayerStage
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    PlayerWebView(bridge: store.playerBridge, playerURL: store.playerURL)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(palette.cinemaStage)
+                        .allowsHitTesting(!isResizingChat)
+                }
 
                 if isResizingChat {
                     Color.clear
@@ -193,6 +227,23 @@ struct ContentView: View {
                                     scheduleHUDHideIfNeeded()
                                 }
                             }
+
+                        if let err = store.urlError {
+                            Text(err)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(AppPalette.danger.opacity(0.9))
+                                )
+                                .shadow(color: Color.black.opacity(0.24), radius: 8, y: 3)
+                                .padding(.top, 4)
+                                .padding(.horizontal, 16)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
 
                         Spacer(minLength: 0)
                     }
@@ -272,6 +323,7 @@ struct ContentView: View {
                 // Top banner while positioning HUD pills
                 if store.isLayoutEditMode && !store.isMiniMode {
                     LayoutEditBanner(store: store)
+                        .padding(.horizontal, 12)
                         .padding(.top, store.isWindowFullscreen ? 18 : 60)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -287,18 +339,35 @@ struct ContentView: View {
             }
 
             if !store.isMiniMode && store.isChatVisible && store.fullscreenChatSide == .trailing {
-                ChatResizeDivider(store: store, palette: palette, isResizing: $isResizingChat)
+                ChatResizeDivider(
+                    store: store,
+                    palette: palette,
+                    isResizing: $isResizingChat,
+                    maxWidth: maxChatWidthForWindow
+                )
 
-                SideChatPanelView(store: store, isFullscreen: store.isWindowFullscreen)
+                SideChatPanelView(
+                    store: store,
+                    isFullscreen: store.isWindowFullscreen,
+                    panelWidth: effectiveChatPanelWidth
+                )
                     .transition(.move(edge: .trailing))
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(newWidth - windowWidth) > 0.5 {
+                windowWidth = newWidth
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.isChatVisible)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.fullscreenChatSide)
         .animation(.easeInOut(duration: 0.22), value: store.hasActiveMedia)
+        .modifier(NativeToolbarTopSafeAreaModifier())
         .background(palette.background)
         .background(
-            WindowFullscreenObserver(isMiniMode: store.isMiniMode) { full in
+            WindowFullscreenObserver(isMiniMode: store.isMiniMode, colorScheme: colorScheme) { full in
                 if store.isWindowFullscreen != full {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         store.isWindowFullscreen = full
@@ -328,6 +397,7 @@ struct ContentView: View {
         }
         .onDisappear {
             hudHideTask?.cancel()
+            NSCursor.setHiddenUntilMouseMoves(false)
             store.stop()
         }
         .onChange(of: store.hasActiveMedia) { _, hasMedia in
@@ -367,11 +437,26 @@ struct ContentView: View {
                 scheduleHUDHideIfNeeded()
             }
         }
-        .onChange(of: store.showSettings) { _, _ in
+        .onChange(of: store.showSettings) { _, open in
+            if open {
+                NSCursor.setHiddenUntilMouseMoves(false)
+            }
             scheduleHUDHideIfNeeded()
         }
-        .onChange(of: store.isWindowFullscreen) { _, _ in
-            registerHUDActivity()
+        .onChange(of: store.isWindowFullscreen) { _, isFull in
+            if isFull && store.isMediaPlaying {
+                scheduleHUDHideIfNeeded()
+            } else {
+                NSCursor.setHiddenUntilMouseMoves(false)
+                registerHUDActivity()
+            }
+        }
+        .onChange(of: store.isMediaPlaying) { _, playing in
+            if playing {
+                scheduleHUDHideIfNeeded()
+            } else {
+                NSCursor.setHiddenUntilMouseMoves(false)
+            }
         }
     }
 
@@ -469,8 +554,20 @@ struct ContentView: View {
             return true
         case .playPause:
             guard store.hasActiveMedia else { return false }
+            let willPlay = !store.isMediaPlaying
             store.togglePlayPauseFromHotkey()
-            registerHUDActivity()
+            if willPlay {
+                hudHideTask?.cancel()
+                if !shouldPinHUD {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        isHUDVisible = false
+                    }
+                    hideCursorOverPlayerIfEligible(requirePlaying: false)
+                }
+            } else {
+                NSCursor.setHiddenUntilMouseMoves(false)
+                registerHUDActivity()
+            }
             return true
         case .seekBack:
             guard store.hasActiveMedia else { return false }
@@ -501,7 +598,7 @@ struct ContentView: View {
                     videoReactionButtons
                     Divider()
                         .frame(width: 18)
-                        .overlay(Color.white.opacity(0.16))
+                        .overlay(palette.foreground.opacity(0.18))
                         .padding(.vertical, 1)
                     reactionEditorButton
                 }
@@ -512,7 +609,7 @@ struct ContentView: View {
                     videoReactionButtons
                     Divider()
                         .frame(height: 18)
-                        .overlay(Color.white.opacity(0.16))
+                        .overlay(palette.foreground.opacity(0.18))
                         .padding(.horizontal, 1)
                     reactionEditorButton
                 }
@@ -521,7 +618,7 @@ struct ContentView: View {
             }
         }
         .adaptiveGlassCapsule(prominent: true)
-        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.28 : 0.14), radius: 10, y: 4)
         .opacity(effectiveHUDVisible ? 1 : 0)
         .offset(y: effectiveHUDVisible ? 0 : -6)
         .allowsHitTesting(effectiveHUDVisible)
@@ -565,7 +662,7 @@ struct ContentView: View {
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(palette.foreground.opacity(0.8))
                 .frame(width: 26, height: 24)
                 .subtleHoverBackground(cornerRadius: 12)
         }
@@ -725,6 +822,7 @@ struct ContentView: View {
     }
 
     private func registerHUDActivity() {
+        NSCursor.setHiddenUntilMouseMoves(false)
         let now = Date()
         if !isHUDVisible {
             lastHUDActivityDate = now
@@ -748,7 +846,39 @@ struct ContentView: View {
             withAnimation(.easeInOut(duration: 0.34)) {
                 isHUDVisible = false
             }
+            hideCursorOverPlayerIfEligible()
         }
+    }
+
+    private func hideCursorOverPlayerIfEligible(requirePlaying: Bool = true) {
+        guard store.hasActiveMedia,
+              !shouldPinHUD,
+              !store.isMiniMode,
+              (!requirePlaying || store.isMediaPlaying),
+              isPointerInsidePlayerArea() else {
+            return
+        }
+        NSCursor.setHiddenUntilMouseMoves(true)
+    }
+
+    private func isPointerInsidePlayerArea() -> Bool {
+        guard NSApp.isActive,
+              let window = NSApp.keyWindow,
+              window.isVisible else {
+            return false
+        }
+        let mouse = NSEvent.mouseLocation
+        let frame = window.frame
+        guard frame.contains(mouse) else { return false }
+        if !store.isMiniMode && store.isChatVisible {
+            let chatWidth = store.chatPanelWidth
+            if store.fullscreenChatSide == .leading {
+                return mouse.x >= frame.minX + chatWidth
+            } else {
+                return mouse.x <= frame.maxX - chatWidth
+            }
+        }
+        return true
     }
 
     private var fullscreenCornerControls: some View {
@@ -841,7 +971,12 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .adaptiveGlassCapsule(prominent: true)
-        .help("открыть чат (⌘K)")
+        .help({
+            if let key = store.shortcut(for: .toggleChat)?.displayString {
+                return "открыть чат (\(key))"
+            }
+            return "открыть чат"
+        }())
     }
 
     private var fullscreenExitButton: some View {
@@ -870,15 +1005,18 @@ struct ContentView: View {
 
     private var topBar: some View {
         let needsTrafficLightInset = !(store.isChatVisible && store.fullscreenChatSide == .leading)
+        let compact = isCompactTopBar
 
         return ZStack {
             WindowDragArea()
 
-            HStack(spacing: 8) {
-                HeaderStarsDecor()
+            HStack(spacing: compact ? 6 : 8) {
+                if !compact {
+                    HeaderStarsDecor()
+                }
 
                 // URL capsule with inline watch history trigger
-                HStack(spacing: 8) {
+                HStack(spacing: compact ? 6 : 8) {
                     Image(systemName: "play.circle.fill")
                         .foregroundStyle(canSubmitURL ? AppPalette.accent : palette.secondary)
                         .font(.system(size: 14))
@@ -887,18 +1025,12 @@ struct ContentView: View {
                         .textFieldStyle(.plain)
                         .font(AppTypography.body)
                         .foregroundStyle(palette.foreground)
+                        .frame(minWidth: 40, maxWidth: .infinity)
                         .focused($isURLFieldFocused)
                         .onSubmit {
                             store.submitVideoURL()
                             isURLFieldFocused = false
                         }
-
-                    if let err = store.urlError {
-                        Text(err)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.red)
-                            .lineLimit(1)
-                    }
 
                     WatchHistoryButtonView(
                         store: store,
@@ -956,16 +1088,21 @@ struct ContentView: View {
                 .adaptiveGlassCapsule()
 
                 // Compact sync status indicator (live drift / reconnect / synced)
-                SyncStatusPillView(store: store, palette: palette, isVisible: effectiveHUDVisible)
+                SyncStatusPillView(
+                    store: store,
+                    palette: palette,
+                    isVisible: effectiveHUDVisible,
+                    compact: compact
+                )
 
                 // Connection status + avatars pill
-                HStack(spacing: 7) {
+                HStack(spacing: compact ? 5 : 7) {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 7, height: 7)
                         .shadow(color: statusColor.opacity(0.55), radius: 3)
 
-                    if !store.hasActiveMedia {
+                    if !store.hasActiveMedia && !compact {
                         Text(store.connectionState.label)
                             .font(AppTypography.caption)
                             .foregroundStyle(palette.secondary)
@@ -973,12 +1110,12 @@ struct ContentView: View {
 
                     if !store.users.isEmpty {
                         HStack(spacing: -6) {
-                            ForEach(store.users.prefix(4)) { u in
+                            ForEach(store.users.prefix(compact ? 2 : 4)) { u in
                                 AvatarView(avatar: u.avatar, name: u.name, size: 22)
                                     .help(u.name)
                             }
                         }
-                        .padding(.leading, store.hasActiveMedia ? 0 : 2)
+                        .padding(.leading, (store.hasActiveMedia || compact) ? 0 : 2)
                     }
 
                     if case .error = store.connectionState {
@@ -993,7 +1130,7 @@ struct ContentView: View {
                         .help("переподключиться")
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, compact ? 8 : 10)
                 .padding(.vertical, 5)
                 .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
 
@@ -1003,14 +1140,16 @@ struct ContentView: View {
                         store.toggleChatVisible()
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: compact ? 4 : 6) {
                         Image(systemName: store.fullscreenChatSide == .leading ? "sidebar.left" : "sidebar.right")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(store.isChatExpanded ? AppPalette.accent : palette.foreground.opacity(0.85))
 
-                        Text("чат")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(store.isChatExpanded ? palette.foreground : palette.foreground.opacity(0.85))
+                        if !compact {
+                            Text("чат")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(store.isChatExpanded ? palette.foreground : palette.foreground.opacity(0.85))
+                        }
 
                         if !store.isChatExpanded && store.unreadCount > 0 {
                             Text("\(store.unreadCount)")
@@ -1021,7 +1160,7 @@ struct ContentView: View {
                                 .background(Capsule().fill(AppPalette.accentGradient))
                         }
                     }
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, compact ? 9 : 11)
                     .padding(.vertical, 6)
                     .background(
                         Capsule()
@@ -1030,7 +1169,7 @@ struct ContentView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .adaptiveGlassCapsule()
+                .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
                 .help({
                     let base = store.isChatExpanded ? "скрыть чат" : "открыть чат"
                     if let key = store.shortcut(for: .toggleChat)?.displayString {
@@ -1050,7 +1189,7 @@ struct ContentView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .adaptiveGlassCapsule()
+                .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
                 .help("компактное мини-окно поверх всех окон")
 
                 // Fullscreen window button
@@ -1064,7 +1203,7 @@ struct ContentView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .adaptiveGlassCapsule()
+                .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
                 .help("на весь экран")
 
                 // Settings button (includes accounts & clear player)
@@ -1081,12 +1220,46 @@ struct ContentView: View {
                 .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
                 .help("настройки, аккаунты и плеер")
             }
-            .padding(.leading, needsTrafficLightInset ? 76 : 14)
+            .padding(.leading, needsTrafficLightInset ? trafficLightLeadingInset : 14)
             .padding(.trailing, 14)
             .padding(.top, 6)
             .padding(.bottom, 8)
         }
+        .frame(maxWidth: availableStageWidth > 0 ? availableStageWidth : .infinity)
         .frame(height: 54)
+    }
+
+    private var trafficLightLeadingInset: CGFloat {
+        if #available(macOS 26.0, *) {
+            return 92
+        }
+        return 76
+    }
+
+    private var snapshotMockPlayerStage: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(hex: 0x0E121B),
+                    Color(hex: 0x171E2E),
+                    Color(hex: 0x0B0D14)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            VStack(spacing: 12) {
+                Image(systemName: "play.rectangle.fill")
+                    .font(.system(size: 46, weight: .light))
+                    .foregroundStyle(Color.white.opacity(0.35))
+                Text("Космическая одиссея · S01E08")
+                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Color.white.opacity(0.82))
+                Text("23:40 / 48:00 · синхронизировано")
+                    .font(AppTypography.monoMicro)
+                    .foregroundStyle(Color.white.opacity(0.5))
+            }
+        }
     }
 
     private var statusColor: Color {
@@ -1098,10 +1271,21 @@ struct ContentView: View {
     }
 }
 
+private struct NativeToolbarTopSafeAreaModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.ignoresSafeArea(.container, edges: .top)
+        } else {
+            content
+        }
+    }
+}
+
 private struct SyncStatusPillView: View {
     let store: RoomStore
     let palette: AppPalette
     let isVisible: Bool
+    var compact: Bool = false
 
     private var partner: UserProfile? {
         store.users.first(where: { $0.id != store.userId })
@@ -1125,7 +1309,7 @@ private struct SyncStatusPillView: View {
             Button {
                 store.forceResyncNow()
             } label: {
-                HStack(spacing: 7) {
+                HStack(spacing: compact ? 0 : 7) {
                     if indicator.isActive && isVisible {
                         ProgressView()
                             .controlSize(.mini)
@@ -1139,23 +1323,25 @@ private struct SyncStatusPillView: View {
                             .shadow(color: dotColor.opacity(0.6), radius: 3)
                     }
 
-                    Text(indicator.text)
-                        .font(AppTypography.monoMicro)
-                        .foregroundStyle(palette.foreground.opacity(0.92))
-                        .lineLimit(1)
+                    if !compact {
+                        Text(indicator.text)
+                            .font(AppTypography.monoMicro)
+                            .foregroundStyle(palette.foreground.opacity(0.92))
+                            .lineLimit(1)
 
-                    if let partner {
-                        AvatarView(
-                            avatar: partner.avatar,
-                            name: partner.name,
-                            size: 18,
-                            showPulse: true
-                        )
+                        if let partner {
+                            AvatarView(
+                                avatar: partner.avatar,
+                                name: partner.name,
+                                size: 18,
+                                showPulse: true
+                            )
+                        }
                     }
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, partner == nil ? 10 : 5)
-                .padding(.vertical, 5)
+                .padding(.leading, compact ? 9 : 10)
+                .padding(.trailing, compact ? 9 : (partner == nil ? 10 : 5))
+                .padding(.vertical, compact ? 8 : 5)
                 .adaptiveGlassCapsule(prominent: true)
             }
             .buttonStyle(.plain)
@@ -1207,6 +1393,8 @@ private struct WatchHistoryButtonView: View {
                 isPresented: $showHistoryPopover,
                 palette: palette
             )
+            .preferredColorScheme(store.themeMode.colorScheme)
+            .tint(AppPalette.accent)
         }
     }
 }
@@ -1230,7 +1418,7 @@ private struct QueueButtonView: View {
                 if !store.queue.isEmpty {
                     Text("\(min(store.queue.count, 99))")
                         .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.accentForeground)
                         .padding(.horizontal, 3.5)
                         .padding(.vertical, 0.5)
                         .background(Capsule().fill(AppPalette.accent))
@@ -1246,6 +1434,8 @@ private struct QueueButtonView: View {
                 isPresented: $showQueuePopover,
                 palette: palette
             )
+            .preferredColorScheme(store.themeMode.colorScheme)
+            .tint(AppPalette.accent)
         }
     }
 }
@@ -1392,7 +1582,7 @@ private struct EmptyCinemaView: View {
                                     } else {
                                         Text("открыть →")
                                             .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(palette.primaryButtonFg)
+                                            .foregroundStyle(canSubmit ? palette.primaryButtonFg : palette.secondary)
                                     }
                                 }
                                 .padding(.horizontal, 14)
@@ -1699,7 +1889,7 @@ private struct EmptyCinemaView: View {
             Text(providerShortLabel(provider))
                 .font(AppTypography.micro)
                 .foregroundStyle(Color.white.opacity(0.32))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 .padding(8)
         }
     }

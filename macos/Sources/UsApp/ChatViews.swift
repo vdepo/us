@@ -36,7 +36,7 @@ private struct CinemaToastRow: View {
     private var toneColor: Color {
         switch toast.tone {
         case .neutral: return palette.secondary
-        case .accent: return AppPalette.accent
+        case .accent: return palette.accent
         case .success: return AppPalette.success
         case .warning: return AppPalette.warning
         }
@@ -90,7 +90,314 @@ private struct ChatScrollMetrics: Equatable {
     let distanceFromBottom: CGFloat
 
     var isAtBottom: Bool {
-        distanceFromBottom <= 18
+        distanceFromBottom <= 60
+    }
+}
+
+private struct ChatDaySection: Identifiable {
+    let day: Date
+    let items: [(index: Int, message: ChatMessage)]
+    var id: Date { day }
+}
+
+private enum ChatMessageTextHelper {
+    struct TextSegment: Identifiable, Equatable {
+        let id: Int
+        let text: String
+        let isSpoiler: Bool
+    }
+
+    /// Returns 1...3 if the message consists purely of 1..3 emoji graphemes (and has no replyTo or spoiler syntax).
+    static func bigEmojiCount(for message: ChatMessage) -> Int? {
+        guard message.replyTo == nil, !message.text.contains("||") else { return nil }
+        return emojiOnlyCount(for: message.text)
+    }
+
+    /// Fast-path spoiler parser: returns nil with 0 allocations if text contains no valid `||...||` pair.
+    static func parseSpoilers(in text: String) -> [TextSegment]? {
+        guard text.contains("||") else { return nil }
+        var segments: [TextSegment] = []
+        var cursor = text.startIndex
+        var nextId = 0
+        var hasSpoiler = false
+
+        while cursor < text.endIndex {
+            guard let openRange = text.range(of: "||", range: cursor..<text.endIndex) else {
+                let tail = String(text[cursor..<text.endIndex])
+                if !tail.isEmpty {
+                    segments.append(TextSegment(id: nextId, text: tail, isSpoiler: false))
+                }
+                break
+            }
+            guard let closeRange = text.range(of: "||", range: openRange.upperBound..<text.endIndex) else {
+                let tail = String(text[cursor..<text.endIndex])
+                if !tail.isEmpty {
+                    segments.append(TextSegment(id: nextId, text: tail, isSpoiler: false))
+                }
+                break
+            }
+            let inner = String(text[openRange.upperBound..<closeRange.lowerBound])
+            if inner.isEmpty {
+                let literal = String(text[cursor..<closeRange.upperBound])
+                if !literal.isEmpty {
+                    segments.append(TextSegment(id: nextId, text: literal, isSpoiler: false))
+                    nextId += 1
+                }
+                cursor = closeRange.upperBound
+                continue
+            }
+            if cursor < openRange.lowerBound {
+                let before = String(text[cursor..<openRange.lowerBound])
+                segments.append(TextSegment(id: nextId, text: before, isSpoiler: false))
+                nextId += 1
+            }
+            segments.append(TextSegment(id: nextId, text: inner, isSpoiler: true))
+            nextId += 1
+            hasSpoiler = true
+            cursor = closeRange.upperBound
+        }
+
+        return hasSpoiler ? segments : nil
+    }
+
+    static func plainTextWithoutSpoilers(_ text: String) -> String {
+        guard let segments = parseSpoilers(in: text) else { return text }
+        return segments.map(\.text).joined()
+    }
+
+    static func emojiOnlyCount(for text: String) -> Int? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var count = 0
+        for ch in trimmed {
+            if ch.isWhitespace { continue }
+            guard isEmojiGrapheme(ch) else { return nil }
+            count += 1
+            if count > 3 { return nil }
+        }
+        return count > 0 ? count : nil
+    }
+
+    private static func isEmojiGrapheme(_ ch: Character) -> Bool {
+        let scalars = ch.unicodeScalars
+        guard !scalars.isEmpty else { return false }
+        var hasEmoji = false
+        for s in scalars {
+            if s.value == 0x200D || s.value == 0xFE0F || s.value == 0x20E3 {
+                continue
+            }
+            if s.properties.isEmojiPresentation || (s.properties.isEmoji && scalars.count > 1) {
+                hasEmoji = true
+            } else if s.properties.isEmoji && s.value >= 0x2300 {
+                hasEmoji = true
+            } else if s.properties.isEmojiModifier {
+                continue
+            } else {
+                return false
+            }
+        }
+        return hasEmoji
+    }
+}
+
+private struct ChatBubbleShape: InsettableShape {
+    let isOwn: Bool
+    let isGroupedWithPrevious: Bool
+    let isGroupedWithNext: Bool
+    var insetAmount: CGFloat = 0
+
+    static let tailWidth: CGFloat = 5.5
+
+    func inset(by amount: CGFloat) -> ChatBubbleShape {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        guard r.width > Self.tailWidth + 6, r.height > 6 else {
+            return Path(roundedRect: r, cornerRadius: 8)
+        }
+
+        let tailW = Self.tailWidth
+        let minX = r.minX
+        let maxX = r.maxX - tailW
+        let minY = r.minY
+        let maxY = r.maxY
+        let bodyW = maxX - minX
+        let bodyH = maxY - minY
+
+        let mainR = min(15, bodyW * 0.5, bodyH * 0.5)
+        let auxR = min(5, bodyW * 0.5, bodyH * 0.5)
+
+        let tl = mainR
+        let bl = mainR
+        let tr = isGroupedWithPrevious ? auxR : mainR
+        let hasTail = !isGroupedWithNext
+        let br = hasTail ? 0 : auxR
+
+        var p = Path()
+        p.move(to: CGPoint(x: minX + tl, y: minY))
+        p.addLine(to: CGPoint(x: maxX - tr, y: minY))
+        p.addQuadCurve(to: CGPoint(x: maxX, y: minY + tr), control: CGPoint(x: maxX, y: minY))
+
+        if hasTail {
+            let tailStartY = max(minY + tr, maxY - 10)
+            p.addLine(to: CGPoint(x: maxX, y: tailStartY))
+            p.addCurve(
+                to: CGPoint(x: r.maxX - 0.5, y: maxY - 0.8),
+                control1: CGPoint(x: maxX, y: maxY - 3.6),
+                control2: CGPoint(x: maxX + tailW * 0.55, y: maxY - 1.4)
+            )
+            p.addQuadCurve(
+                to: CGPoint(x: r.maxX - 1.0, y: maxY),
+                control: CGPoint(x: r.maxX, y: maxY)
+            )
+            let baseJoinX = max(minX + bl, maxX - 7)
+            p.addCurve(
+                to: CGPoint(x: baseJoinX, y: maxY),
+                control1: CGPoint(x: maxX + tailW * 0.15, y: maxY),
+                control2: CGPoint(x: maxX - 2.2, y: maxY)
+            )
+        } else {
+            p.addLine(to: CGPoint(x: maxX, y: maxY - br))
+            p.addQuadCurve(to: CGPoint(x: maxX - br, y: maxY), control: CGPoint(x: maxX, y: maxY))
+        }
+
+        p.addLine(to: CGPoint(x: minX + bl, y: maxY))
+        p.addQuadCurve(to: CGPoint(x: minX, y: maxY - bl), control: CGPoint(x: minX, y: maxY))
+        p.addLine(to: CGPoint(x: minX, y: minY + tl))
+        p.addQuadCurve(to: CGPoint(x: minX + tl, y: minY), control: CGPoint(x: minX, y: minY))
+        p.closeSubpath()
+
+        if !isOwn {
+            let flip = CGAffineTransform(translationX: r.minX + r.maxX, y: 0).scaledBy(x: -1, y: 1)
+            return p.applying(flip)
+        }
+        return p
+    }
+}
+
+/// Telegram-style bubble interior layout:
+/// - Optional reply quote at the top stretched cleanly to the bubble's natural content width.
+/// - Single-line text shares the row with trailing metadata; multi-line text uses full width
+///   with metadata tucked flush bottom-right below it.
+private struct ChatBubbleBodyLayout: Layout {
+    let hasReply: Bool
+    let quoteSpacing: CGFloat = 5
+    let inlineMetaSpacing: CGFloat = 8
+    let stackedMetaSpacing: CGFloat = 2
+
+    struct Cache {
+        var replyHeight: CGFloat = 0
+        var textSize: CGSize = .zero
+        var metaSize: CGSize = .zero
+        var isMetaInline: Bool = true
+        var contentWidth: CGFloat = 0
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let maxW: CGFloat = if let w = proposal.width, w.isFinite, w > 0 { w } else { 260 }
+        let replyView: LayoutSubview? = hasReply && subviews.count >= 3 ? subviews[0] : nil
+        let textView: LayoutSubview? = hasReply
+            ? (subviews.count >= 3 ? subviews[1] : subviews.first)
+            : subviews.first
+        let metaView: LayoutSubview? = subviews.count >= (hasReply ? 3 : 2) ? subviews.last : nil
+
+        let metaSize = metaView?.sizeThatFits(.unspecified) ?? .zero
+
+        var naturalReplyW: CGFloat = 0
+        var replyH: CGFloat = 0
+        if let replyView {
+            let idealReply = replyView.sizeThatFits(.unspecified)
+            naturalReplyW = min(idealReply.width, maxW)
+            let measured = replyView.sizeThatFits(ProposedViewSize(width: naturalReplyW, height: nil))
+            replyH = measured.height
+        }
+
+        let textIdeal = textView?.sizeThatFits(.unspecified) ?? .zero
+        let isSingleLine = textIdeal.height <= 22
+        let fitsInline = isSingleLine && (textIdeal.width + inlineMetaSpacing + metaSize.width <= maxW)
+
+        let textSize: CGSize
+        let bodyW: CGFloat
+        let bodyH: CGFloat
+
+        if fitsInline {
+            textSize = textIdeal
+            bodyW = textIdeal.width + inlineMetaSpacing + metaSize.width
+            bodyH = max(textIdeal.height, metaSize.height)
+        } else {
+            let wrapped = textView?.sizeThatFits(ProposedViewSize(width: maxW, height: nil)) ?? .zero
+            textSize = wrapped
+            bodyW = max(wrapped.width, metaSize.width)
+            bodyH = wrapped.height + stackedMetaSpacing + metaSize.height
+        }
+
+        let finalW = min(maxW, max(naturalReplyW, bodyW))
+        let totalH = (replyView != nil ? replyH + quoteSpacing : 0) + bodyH
+
+        cache = Cache(
+            replyHeight: replyH,
+            textSize: textSize,
+            metaSize: metaSize,
+            isMetaInline: fitsInline,
+            contentWidth: finalW
+        )
+        return CGSize(width: finalW, height: totalH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let replyView: LayoutSubview? = hasReply && subviews.count >= 3 ? subviews[0] : nil
+        let textView: LayoutSubview? = hasReply
+            ? (subviews.count >= 3 ? subviews[1] : subviews.first)
+            : subviews.first
+        let metaView: LayoutSubview? = subviews.count >= (hasReply ? 3 : 2) ? subviews.last : nil
+
+        var y = bounds.minY
+        if let replyView {
+            let replyMeasured = replyView.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            replyView.place(
+                at: CGPoint(x: bounds.minX, y: y),
+                proposal: ProposedViewSize(width: bounds.width, height: replyMeasured.height)
+            )
+            y += replyMeasured.height + quoteSpacing
+        }
+
+        if cache.isMetaInline {
+            let rowH = max(cache.textSize.height, cache.metaSize.height)
+            if let textView {
+                textView.place(
+                    at: CGPoint(x: bounds.minX, y: y + (rowH - cache.textSize.height) * 0.5),
+                    proposal: ProposedViewSize(width: cache.textSize.width, height: cache.textSize.height)
+                )
+            }
+            if let metaView {
+                metaView.place(
+                    at: CGPoint(x: bounds.maxX - cache.metaSize.width, y: y + rowH - cache.metaSize.height - 0.5),
+                    proposal: ProposedViewSize(width: cache.metaSize.width, height: cache.metaSize.height)
+                )
+            }
+        } else {
+            if let textView {
+                textView.place(
+                    at: CGPoint(x: bounds.minX, y: y),
+                    proposal: ProposedViewSize(width: bounds.width, height: cache.textSize.height)
+                )
+            }
+            y += cache.textSize.height + stackedMetaSpacing
+            if let metaView {
+                metaView.place(
+                    at: CGPoint(x: bounds.maxX - cache.metaSize.width, y: y),
+                    proposal: ProposedViewSize(width: cache.metaSize.width, height: cache.metaSize.height)
+                )
+            }
+        }
     }
 }
 
@@ -102,11 +409,21 @@ private final class ChatScrollMemory {
     var savedOffsetY: CGFloat? = nil
 }
 
+private struct ComposerBannerState: Equatable {
+    let id: String
+    let icon: String
+    let title: String
+    let preview: String
+}
+
 struct SideChatPanelView: View {
     private static let bottomAnchorID = "chat-bottom-anchor"
+    private static let composerBannerAnimation: Animation = .spring(response: 0.28, dampingFraction: 0.86)
+    private static let messageAppearAnimation: Animation = .spring(response: 0.30, dampingFraction: 0.86)
 
     @Bindable var store: RoomStore
     let isFullscreen: Bool
+    var panelWidth: CGFloat? = nil
     @Environment(\.colorScheme) private var colorScheme
     @State private var draftText: String = ""
     @State private var replyingTo: ChatMessage? = nil
@@ -114,13 +431,38 @@ struct SideChatPanelView: View {
     @State private var highlightedMessageId: String? = nil
     @State private var highlightClearTask: Task<Void, Never>? = nil
     @State private var sendError: String? = nil
-    @State private var showEmojiPicker: Bool = false
+    @State private var emojiButtonAnchor = MessageBubbleAnchorBox()
     @State private var isNearBottom: Bool = ChatScrollMemory.shared.wasAtBottom
     @State private var unreadWhileScrolledUp: Int = 0
     @State private var lastHandledFocusRequestID: Int = 0
+    @State private var lastObservedMessageCount: Int = 0
     @State private var scrollPosition: ScrollPosition = ScrollPosition(edge: .bottom)
     @State private var isRestoringScroll: Bool = false
     @FocusState private var isDraftFocused: Bool
+
+    private var activeComposerBanner: ComposerBannerState? {
+        if let editing = editingMessage {
+            return ComposerBannerState(
+                id: "edit:\(editing.id)",
+                icon: "pencil",
+                title: "редактирование",
+                preview: editing.text
+            )
+        }
+        if let reply = replyingTo {
+            return ComposerBannerState(
+                id: "reply:\(reply.id)",
+                icon: "arrowshape.turn.up.left.fill",
+                title: "ответ · \(reply.user.id == store.userId ? "ты" : reply.user.name)",
+                preview: ChatMessageTextHelper.plainTextWithoutSpoilers(reply.text)
+            )
+        }
+        return nil
+    }
+
+    private var shouldAnimateMessageInsertion: Bool {
+        abs(store.messages.count - lastObservedMessageCount) <= 1
+    }
 
     private var chatToggleHelp: String {
         if let key = store.shortcut(for: .toggleChat)?.displayString {
@@ -145,31 +487,124 @@ struct SideChatPanelView: View {
         !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var shouldShowIncomingSenderName: Bool {
+        let otherMessageSenders = Set(store.messages.lazy.filter { $0.user.id != store.userId }.map(\.user.id))
+        let otherOnlineUsers = Set(store.users.lazy.filter { $0.id != store.userId }.map(\.id))
+        return otherMessageSenders.union(otherOnlineUsers).count > 1
+    }
+
     private func isGroupedWithPrevious(at index: Int) -> Bool {
         guard index > 0 else { return false }
         let prev = store.messages[index - 1]
         let curr = store.messages[index]
-        return prev.user.id == curr.user.id && curr.date.timeIntervalSince(prev.date) <= 180
+        guard Calendar.current.isDate(prev.date, inSameDayAs: curr.date) else { return false }
+        guard ChatMessageTextHelper.bigEmojiCount(for: prev) == nil,
+              ChatMessageTextHelper.bigEmojiCount(for: curr) == nil else { return false }
+        return prev.user.id == curr.user.id && curr.date.timeIntervalSince(prev.date) <= 300
     }
 
     private func isGroupedWithNext(at index: Int) -> Bool {
         guard index + 1 < store.messages.count else { return false }
         let curr = store.messages[index]
         let next = store.messages[index + 1]
-        return curr.user.id == next.user.id && next.date.timeIntervalSince(curr.date) <= 180
+        guard Calendar.current.isDate(curr.date, inSameDayAs: next.date) else { return false }
+        guard ChatMessageTextHelper.bigEmojiCount(for: curr) == nil,
+              ChatMessageTextHelper.bigEmojiCount(for: next) == nil else { return false }
+        return curr.user.id == next.user.id && next.date.timeIntervalSince(curr.date) <= 300
+    }
+
+    private var daySections: [ChatDaySection] {
+        let cal = Calendar.current
+        var sections: [ChatDaySection] = []
+        for (idx, msg) in store.messages.enumerated() {
+            let day = cal.startOfDay(for: msg.date)
+            if let last = sections.last, last.day == day {
+                sections[sections.count - 1] = ChatDaySection(
+                    day: day,
+                    items: last.items + [(index: idx, message: msg)]
+                )
+            } else {
+                sections.append(ChatDaySection(day: day, items: [(index: idx, message: msg)]))
+            }
+        }
+        return sections
+    }
+
+    private static let dayMonthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ru_RU")
+        f.dateFormat = "d MMMM"
+        return f
+    }()
+
+    private static let dayMonthYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ru_RU")
+        f.dateFormat = "d MMMM yyyy"
+        return f
+    }()
+
+    private func dateSectionLabel(for day: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(day) { return "сегодня" }
+        if cal.isDateInYesterday(day) { return "вчера" }
+        if cal.component(.year, from: day) == cal.component(.year, from: Date()) {
+            return Self.dayMonthFormatter.string(from: day).lowercased()
+        }
+        return Self.dayMonthYearFormatter.string(from: day).lowercased()
+    }
+
+    private func dateHeaderPill(for day: Date) -> some View {
+        let isMenuActive = ChatContextMenuState.shared.activeMessageId != nil
+        return HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            Text(dateSectionLabel(for: day))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(palette.datePillFg)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule()
+                        .fill(palette.datePillBg)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(palette.border.opacity(0.9), lineWidth: 0.6)
+                        )
+                )
+                .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.06), radius: 4, y: 1.5)
+                .fixedSize()
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .opacity(isMenuActive ? 0.42 : 1.0)
+        .blur(radius: isMenuActive ? 1.5 : 0)
+        .animation(.easeOut(duration: 0.16), value: isMenuActive)
+        .allowsHitTesting(false)
+        .zIndex(10)
     }
 
     var body: some View {
         chatPanelContent
-            .frame(width: store.chatPanelWidth)
+            .tint(palette.accent)
+            .frame(width: panelWidth ?? store.chatPanelWidth)
             .frame(maxHeight: .infinity)
             .onAppear {
                 handlePendingChatFocus()
             }
+            .onDisappear {
+                ComposerEmojiPanelPresenter.shared.dismiss(animated: false)
+            }
             .onChange(of: store.chatFocusRequestID) { _, _ in
                 handlePendingChatFocus()
             }
-            .modifier(ChatPanelContainerModifier(isLiquidGlass: isLiquidGlass, palette: palette))
+            .modifier(
+                ChatPanelContainerModifier(
+                    isLiquidGlass: isLiquidGlass,
+                    needsTrafficLightClearance: !isFullscreen,
+                    palette: palette
+                )
+            )
     }
 
     private var chatPanelContent: some View {
@@ -189,7 +624,7 @@ struct SideChatPanelView: View {
                 } else {
                     Image(systemName: "bubble.left.and.bubble.right")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(AppPalette.accent)
+                        .foregroundStyle(palette.accent)
 
                     Text("чат")
                         .font(.system(size: 13, weight: .semibold))
@@ -227,7 +662,7 @@ struct SideChatPanelView: View {
                 .help(chatToggleHelp)
             }
             .padding(.horizontal, 12)
-            .padding(.top, (!isLiquidGlass && (isFullscreen || store.fullscreenChatSide == .leading)) ? 38 : 12)
+            .padding(.top, (!isLiquidGlass && !isFullscreen) ? 38 : 12)
             .padding(.bottom, 10)
 
             Rectangle()
@@ -235,8 +670,9 @@ struct SideChatPanelView: View {
                 .frame(height: 1)
 
             ScrollViewReader { proxy in
+                let focusedMenuMessageId = ChatContextMenuState.shared.activeMessageId
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .center, spacing: 0, pinnedViews: [.sectionHeaders]) {
                         if store.messages.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "bubble.left.and.bubble.right")
@@ -249,39 +685,59 @@ struct SideChatPanelView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.vertical, 48)
                         } else {
-                            ForEach(Array(store.messages.enumerated()), id: \.element.id) { idx, msg in
-                                let groupedPrev = isGroupedWithPrevious(at: idx)
-                                let groupedNext = isGroupedWithNext(at: idx)
-                                ChatMessageBubbleRow(
-                                    message: msg,
-                                    isOwn: msg.user.id == store.userId,
-                                    isGroupedWithPrevious: groupedPrev,
-                                    isGroupedWithNext: groupedNext,
-                                    messageStyle: store.chatMessageStyle,
-                                    visualStyle: store.visualStyle,
-                                    currentUserId: store.userId,
-                                    quickReactionEmoji: store.chatQuickReactionEmoji,
-                                    isHighlighted: highlightedMessageId == msg.id,
-                                    palette: palette,
-                                    onToggleReaction: { emoji in
-                                        store.toggleReaction(messageId: msg.id, emoji: emoji)
-                                    },
-                                    onReply: {
-                                        startReply(to: msg)
-                                    },
-                                    onEdit: {
-                                        startEditing(msg)
-                                    },
-                                    onJumpToReply: { targetId in
-                                        jumpToMessage(id: targetId, proxy: proxy)
+                            ForEach(daySections) { section in
+                                Section {
+                                    ForEach(section.items, id: \.message.id) { item in
+                                        let idx = item.index
+                                        let msg = item.message
+                                        let isFirstInSection = idx == section.items.first?.index
+                                        let groupedPrev = isGroupedWithPrevious(at: idx)
+                                        let groupedNext = isGroupedWithNext(at: idx)
+                                        let isOwn = msg.user.id == store.userId
+                                        let isMenuFocused = focusedMenuMessageId == msg.id
+                                        let isMenuDimmed = focusedMenuMessageId != nil && !isMenuFocused
+                                        ChatMessageBubbleRow(
+                                            message: msg,
+                                            isOwn: isOwn,
+                                            isGroupedWithPrevious: groupedPrev,
+                                            isGroupedWithNext: groupedNext,
+                                            showIncomingSenderName: shouldShowIncomingSenderName,
+                                            messageStyle: store.chatMessageStyle,
+                                            visualStyle: store.visualStyle,
+                                            currentUserId: store.userId,
+                                            quickReactionEmoji: store.chatQuickReactionEmoji,
+                                            isHighlighted: highlightedMessageId == msg.id,
+                                            isContextMenuFocused: isMenuFocused,
+                                            palette: palette,
+                                            onToggleReaction: { emoji in
+                                                store.toggleReaction(messageId: msg.id, emoji: emoji)
+                                            },
+                                            onReply: {
+                                                startReply(to: msg)
+                                            },
+                                            onEdit: {
+                                                startEditing(msg)
+                                            },
+                                            onJumpToReply: { targetId in
+                                                jumpToMessage(id: targetId, proxy: proxy)
+                                            }
+                                        )
+                                        .opacity(isMenuDimmed ? 0.42 : 1.0)
+                                        .blur(radius: isMenuDimmed ? 1.8 : 0)
+                                        .zIndex(isMenuFocused ? 5 : 0)
+                                        .animation(.easeOut(duration: 0.16), value: focusedMenuMessageId)
+                                        .padding(.top, isFirstInSection ? 4 : (groupedPrev ? 1.5 : 8))
+                                        .transition(.asymmetric(
+                                            insertion: .opacity
+                                                .combined(with: .offset(y: 12))
+                                                .combined(with: .scale(scale: 0.94, anchor: isOwn ? .bottomTrailing : .bottomLeading)),
+                                            removal: .opacity
+                                        ))
+                                        .id(msg.id)
                                     }
-                                )
-                                .padding(.top, idx == 0 ? 0 : (groupedPrev ? 1.5 : 9))
-                                .transition(.asymmetric(
-                                    insertion: .opacity.combined(with: .offset(y: 6)),
-                                    removal: .opacity
-                                ))
-                                .id(msg.id)
+                                } header: {
+                                    dateHeaderPill(for: section.day)
+                                }
                             }
                         }
 
@@ -289,10 +745,11 @@ struct SideChatPanelView: View {
                             .frame(height: 1)
                             .id(Self.bottomAnchorID)
                     }
+                    .frame(maxWidth: .infinity)
                     .padding(.horizontal, 10)
-                    .padding(.top, 14)
+                    .padding(.top, 10)
                     .padding(.bottom, 8)
-                    .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.messages.count)
+                    .animation(shouldAnimateMessageInsertion ? Self.messageAppearAnimation : nil, value: store.messages.last?.id)
                 }
                 .defaultScrollAnchor(.bottom)
                 .scrollPosition($scrollPosition)
@@ -321,36 +778,70 @@ struct SideChatPanelView: View {
                         markVisibleMessagesRead()
                     }
                 }
-                .overlay(alignment: .bottom) {
-                    if !isNearBottom && unreadWhileScrolledUp > 0 {
+                .overlay(alignment: .bottomTrailing) {
+                    if !isNearBottom {
                         Button {
                             withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
                                 unreadWhileScrolledUp = 0
                             }
                             scrollToBottom(proxy: proxy, animated: true)
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("новые (\(unreadWhileScrolledUp))")
-                                    .font(.system(size: 11, weight: .semibold))
+                            ZStack(alignment: .top) {
+                                Circle()
+                                    .fill(palette.scrollToBottomBg)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(palette.border, lineWidth: 0.8)
+                                    )
+                                    .frame(width: 36, height: 36)
+                                    .shadow(color: Color.black.opacity(palette.isDark ? 0.34 : 0.14), radius: 8, y: 3)
+                                    .overlay {
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(palette.foreground.opacity(0.85))
+                                            .offset(y: 1)
+                                    }
+
+                                if unreadWhileScrolledUp > 0 {
+                                    Text(unreadWhileScrolledUp > 99 ? "99+" : "\(unreadWhileScrolledUp)")
+                                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 5.5)
+                                        .frame(minWidth: 18, minHeight: 18)
+                                        .background(Capsule().fill(palette.accentGradient))
+                                        .shadow(color: palette.accent.opacity(0.35), radius: 4, y: 1.5)
+                                        .offset(y: -10)
+                                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                                }
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5.5)
-                            .background(Capsule().fill(AppPalette.accentGradient))
-                            .shadow(color: Color.black.opacity(0.28), radius: 8, y: 3)
+                            .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .padding(.bottom, 8)
-                        .transition(.opacity.combined(with: .scale(scale: 0.88)).combined(with: .move(edge: .bottom)))
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                        .help("к последним сообщениям")
+                        .transition(.opacity.combined(with: .scale(scale: 0.82)).combined(with: .offset(y: 8)))
                     }
                 }
-                .animation(.spring(response: 0.26, dampingFraction: 0.84), value: !isNearBottom && unreadWhileScrolledUp > 0)
+                .animation(.spring(response: 0.26, dampingFraction: 0.84), value: isNearBottom)
+                .animation(.spring(response: 0.24, dampingFraction: 0.78), value: unreadWhileScrolledUp)
                 .onAppear {
+                    lastObservedMessageCount = store.messages.count
                     restoreScrollPosition(proxy: proxy)
                 }
-                .onChange(of: store.messages.last?.id) { _, _ in
+                .onChange(of: store.messages.last?.id) { oldId, newId in
+                    let isBulkLoad = (oldId == nil && store.messages.count > 1)
+                        || (store.messages.count - lastObservedMessageCount > 1)
+                    lastObservedMessageCount = store.messages.count
+                    guard newId != nil else { return }
+                    if isBulkLoad {
+                        if isNearBottom {
+                            unreadWhileScrolledUp = 0
+                            scrollToBottom(proxy: proxy, animated: false)
+                            markVisibleMessagesRead()
+                        }
+                        return
+                    }
                     let isOwnLast = store.messages.last?.user.id == store.userId
                     if isNearBottom || isOwnLast {
                         unreadWhileScrolledUp = 0
@@ -358,6 +849,11 @@ struct SideChatPanelView: View {
                         markVisibleMessagesRead()
                     } else {
                         unreadWhileScrolledUp += 1
+                    }
+                }
+                .onChange(of: activeComposerBanner != nil) { _, _ in
+                    if isNearBottom {
+                        scrollToBottom(proxy: proxy, animated: true)
                     }
                 }
                 .onChange(of: store.isChatVisible) { _, visible in
@@ -368,7 +864,9 @@ struct SideChatPanelView: View {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     markVisibleMessagesRead()
                 }
+                .scrollClipDisabled(false)
             }
+            .clipped()
 
             if let statusMessage = sendError ?? (store.connectionState != .connected ? "нет связи (\(store.connectionState.label))" : nil) {
                 HStack(spacing: 5) {
@@ -378,63 +876,67 @@ struct SideChatPanelView: View {
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
                 }
-                .foregroundStyle(.orange)
+                .foregroundStyle(AppPalette.warning)
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
             }
 
-            if let editing = editingMessage {
-                composerBanner(
-                    icon: "pencil",
-                    title: "редактирование",
-                    preview: editing.text
-                )
-            } else if let reply = replyingTo {
-                composerBanner(
-                    icon: "arrowshape.turn.up.left.fill",
-                    title: "ответ · \(reply.user.id == store.userId ? "ты" : reply.user.name)",
-                    preview: reply.text
-                )
+            VStack(spacing: 0) {
+                if let banner = activeComposerBanner {
+                    composerBanner(banner)
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .bottom).combined(with: .opacity),
+                                removal: .move(edge: .bottom).combined(with: .opacity)
+                            )
+                        )
+                }
             }
+            .frame(maxWidth: .infinity)
+            .clipped()
+            .zIndex(0)
+            .animation(Self.composerBannerAnimation, value: activeComposerBanner != nil)
 
-            HStack(spacing: 8) {
+            HStack(alignment: .bottom, spacing: 8) {
                 Button {
-                    showEmojiPicker.toggle()
+                    if let anchorView = emojiButtonAnchor.view {
+                        ComposerEmojiPanelPresenter.shared.toggle(
+                            anchorView: anchorView,
+                            colorScheme: colorScheme
+                        ) { emoji in
+                            draftText += emoji
+                        }
+                    }
                 } label: {
                     Image(systemName: "face.smiling")
                         .font(.system(size: 15))
-                        .foregroundStyle(palette.secondary)
+                        .foregroundStyle(ComposerEmojiPanelState.shared.isPresented ? palette.accent : palette.secondary)
                         .frame(width: 26, height: 26)
+                        .background(
+                            Circle()
+                                .fill(ComposerEmojiPanelState.shared.isPresented ? palette.accent.opacity(0.14) : Color.clear)
+                        )
+                        .background(MessageBubbleAnchorView(box: emojiButtonAnchor))
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(32)), count: 6), spacing: 6) {
-                        ForEach(quickEmojis, id: \.self) { emoji in
-                            Button {
-                                draftText += emoji
-                                showEmojiPicker = false
-                            } label: {
-                                Text(emoji)
-                                    .font(.system(size: 18))
-                                    .frame(width: 28, height: 28)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(10)
-                    .background(palette.background)
-                }
+                .help("эмодзи")
 
-                TextField(editingMessage != nil ? "изменить сообщение..." : "написать сообщение...", text: $draftText)
+                TextField(
+                    editingMessage != nil ? "изменить сообщение..." : "написать сообщение...",
+                    text: $draftText,
+                    axis: .vertical
+                )
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .foregroundStyle(palette.foreground)
+                    .lineLimit(1...5)
+                    .padding(.vertical, 4)
                     .focused($isDraftFocused)
                     .onSubmit {
                         sendDraft()
                     }
-                    .onKeyPress(.upArrow) {
+                    .onKeyPress(.upArrow, phases: .down) { _ in
                         guard draftText.isEmpty, editingMessage == nil else {
                             return .ignored
                         }
@@ -462,13 +964,13 @@ struct SideChatPanelView: View {
                         .background {
                             if canSend {
                                 Circle()
-                                    .fill(AppPalette.accentGradient)
+                                    .fill(palette.accentGradient)
                             } else {
                                 Circle()
                                     .fill(palette.surfaceMuted)
                             }
                         }
-                        .shadow(color: canSend ? AppPalette.accent.opacity(0.32) : .clear, radius: 5, y: 2)
+                        .shadow(color: canSend ? palette.accent.opacity(0.32) : .clear, radius: 5, y: 2)
                         .scaleEffect(canSend ? 1.0 : 0.92)
                         .contentShape(Circle())
                 }
@@ -481,12 +983,12 @@ struct SideChatPanelView: View {
             .padding(.trailing, 5)
             .padding(.vertical, 5)
             .background(
-                Capsule()
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(palette.composerBackground)
                     .overlay(
-                        Capsule()
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .strokeBorder(
-                                isDraftFocused ? AppPalette.accent.opacity(0.42) : palette.composerBorder,
+                                isDraftFocused ? palette.accent.opacity(0.42) : palette.composerBorder,
                                 lineWidth: 0.8
                             )
                     )
@@ -494,8 +996,9 @@ struct SideChatPanelView: View {
             .shadow(color: Color.black.opacity(palette.isDark ? 0.28 : 0.06), radius: 8, y: 2)
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
-            .padding(.top, (editingMessage != nil || replyingTo != nil) ? 6 : 10)
-            .animation(.spring(response: 0.26, dampingFraction: 0.86), value: editingMessage != nil || replyingTo != nil)
+            .padding(.top, activeComposerBanner != nil ? 6 : 10)
+            .zIndex(1)
+            .animation(Self.composerBannerAnimation, value: activeComposerBanner != nil)
             .onChange(of: store.connectionState) { _, state in
                 if state == .connected {
                     sendError = nil
@@ -505,26 +1008,29 @@ struct SideChatPanelView: View {
         }
     }
 
-    private func composerBanner(icon: String, title: String, preview: String) -> some View {
+    private func composerBanner(_ banner: ComposerBannerState) -> some View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(AppPalette.accent)
+                .fill(palette.accent)
                 .frame(width: 2.5, height: 28)
 
-            Image(systemName: icon)
+            Image(systemName: banner.icon)
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(AppPalette.accent)
+                .foregroundStyle(palette.accent)
 
             VStack(alignment: .leading, spacing: 1.5) {
-                Text(title)
+                Text(banner.title)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(AppPalette.accent)
+                    .foregroundStyle(palette.accent)
                     .lineLimit(1)
-                Text(preview)
+                Text(banner.preview)
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
+            .id(banner.id)
+            .transition(.opacity)
+            .animation(.easeInOut(duration: 0.16), value: banner.id)
 
             Spacer(minLength: 4)
 
@@ -536,6 +1042,7 @@ struct SideChatPanelView: View {
                     .foregroundStyle(palette.secondary)
                     .frame(width: 22, height: 22)
                     .background(Circle().fill(palette.surfaceMuted.opacity(0.6)))
+                    .subtleHoverBackground(cornerRadius: 11)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -553,7 +1060,6 @@ struct SideChatPanelView: View {
         )
         .padding(.horizontal, 12)
         .padding(.top, 8)
-        .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.98, anchor: .bottom)))
     }
 
     private func restoreScrollPosition(proxy: ScrollViewProxy) {
@@ -583,7 +1089,8 @@ struct SideChatPanelView: View {
         ChatScrollMemory.shared.wasAtBottom = true
         ChatScrollMemory.shared.savedOffsetY = nil
         if animated {
-            withAnimation(.easeOut(duration: 0.24)) {
+            withAnimation(Self.messageAppearAnimation) {
+                scrollPosition.scrollTo(edge: .bottom)
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
             }
         } else {
@@ -600,7 +1107,7 @@ struct SideChatPanelView: View {
     }
 
     private func startReply(to message: ChatMessage) {
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+        withAnimation(Self.composerBannerAnimation) {
             editingMessage = nil
             replyingTo = message
         }
@@ -608,16 +1115,16 @@ struct SideChatPanelView: View {
     }
 
     private func startEditing(_ message: ChatMessage) {
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+        withAnimation(Self.composerBannerAnimation) {
             replyingTo = nil
             editingMessage = message
             draftText = message.text
         }
-        focusDraft()
+        focusDraft(moveCursorToEnd: true)
     }
 
     private func cancelComposerMode() {
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+        withAnimation(Self.composerBannerAnimation) {
             if editingMessage != nil {
                 editingMessage = nil
                 draftText = ""
@@ -629,26 +1136,34 @@ struct SideChatPanelView: View {
         focusDraft()
     }
 
-    private func focusDraft() {
+    private func focusDraft(moveCursorToEnd: Bool = false) {
         DispatchQueue.main.async {
             isDraftFocused = true
+            if moveCursorToEnd {
+                DispatchQueue.main.async {
+                    if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
+                        let length = (textView.string as NSString).length
+                        textView.setSelectedRange(NSRange(location: length, length: 0))
+                    }
+                }
+            }
         }
     }
 
     private func jumpToMessage(id: String, proxy: ScrollViewProxy) {
         guard store.messages.contains(where: { $0.id == id }) else { return }
-        withAnimation(.easeInOut(duration: 0.26)) {
+        withAnimation(.easeInOut(duration: 0.30)) {
             proxy.scrollTo(id, anchor: .center)
         }
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(.easeOut(duration: 0.20)) {
             highlightedMessageId = id
         }
         highlightClearTask?.cancel()
         highlightClearTask = Task {
-            try? await Task.sleep(for: .milliseconds(1150))
+            try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeOut(duration: 0.35)) {
+                withAnimation(.easeOut(duration: 0.32)) {
                     if highlightedMessageId == id {
                         highlightedMessageId = nil
                     }
@@ -662,7 +1177,7 @@ struct SideChatPanelView: View {
         guard !text.isEmpty else { return }
         if let editing = editingMessage {
             if text == editing.text {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                withAnimation(Self.composerBannerAnimation) {
                     editingMessage = nil
                     sendError = nil
                     draftText = ""
@@ -674,7 +1189,7 @@ struct SideChatPanelView: View {
                 sendError = "нет связи — изменение не сохранено"
                 return
             }
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            withAnimation(Self.composerBannerAnimation) {
                 editingMessage = nil
                 sendError = nil
                 draftText = ""
@@ -686,7 +1201,7 @@ struct SideChatPanelView: View {
             sendError = "нет связи — сообщение не отправлено"
             return
         }
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+        withAnimation(Self.composerBannerAnimation) {
             replyingTo = nil
             sendError = nil
             draftText = ""
@@ -705,6 +1220,7 @@ struct ChatResizeDivider: View {
     @Bindable var store: RoomStore
     let palette: AppPalette
     @Binding var isResizing: Bool
+    var maxWidth: CGFloat = RoomStore.maxChatWidth
     @State private var isHovered: Bool = false
 
     private var isEditorial: Bool {
@@ -729,7 +1245,7 @@ struct ChatResizeDivider: View {
             }
             if isHovered || isResizing {
                 Rectangle()
-                    .fill(AppPalette.accent.opacity(isResizing ? 0.8 : 0.45))
+                    .fill(palette.accent.opacity(isResizing ? 0.8 : 0.45))
                     .frame(width: 2)
                     .padding(.vertical, 12)
                     .offset(x: hitOffsetX)
@@ -741,7 +1257,8 @@ struct ChatResizeDivider: View {
         .overlay {
             ChatResizeMouseArea(
                 isTrailing: store.fullscreenChatSide == .trailing,
-                currentWidth: { store.chatPanelWidth },
+                maxWidth: maxWidth,
+                currentWidth: { min(store.chatPanelWidth, maxWidth) },
                 onHoverChange: { hovering in
                     isHovered = hovering
                 },
@@ -770,6 +1287,7 @@ struct ChatResizeDivider: View {
 
 private struct ChatResizeMouseArea: NSViewRepresentable {
     let isTrailing: Bool
+    let maxWidth: CGFloat
     let currentWidth: () -> CGFloat
     let onHoverChange: (Bool) -> Void
     let onDragStart: () -> Void
@@ -792,6 +1310,7 @@ private struct ChatResizeMouseArea: NSViewRepresentable {
 
     private func applyCallbacks(to view: ChatResizeHandleNSView) {
         view.isTrailing = isTrailing
+        view.maxWidth = maxWidth
         view.currentWidth = currentWidth
         view.onHoverChange = onHoverChange
         view.onDragStart = onDragStart
@@ -803,6 +1322,7 @@ private struct ChatResizeMouseArea: NSViewRepresentable {
 @MainActor
 private final class ChatResizeHandleNSView: NSView {
     var isTrailing: Bool = true
+    var maxWidth: CGFloat = RoomStore.maxChatWidth
     var currentWidth: () -> CGFloat = { RoomStore.defaultChatWidth }
     var onHoverChange: (Bool) -> Void = { _ in }
     var onDragStart: () -> Void = {}
@@ -870,7 +1390,8 @@ private final class ChatResizeHandleNSView: NSView {
         NSCursor.resizeLeftRight.set()
         let dx = NSEvent.mouseLocation.x - dragStartScreenX
         let delta = isTrailing ? -dx : dx
-        let clamped = min(max(dragStartWidth + delta, RoomStore.minChatWidth), RoomStore.maxChatWidth)
+        let effectiveMax = max(RoomStore.minChatWidth, min(RoomStore.maxChatWidth, maxWidth))
+        let clamped = min(max(dragStartWidth + delta, RoomStore.minChatWidth), effectiveMax)
         if abs(clamped - lastAppliedWidth) >= 0.5 {
             lastAppliedWidth = clamped
             onWidthChange(clamped)
@@ -908,6 +1429,7 @@ private final class ChatResizeHandleNSView: NSView {
 
 private struct ChatPanelContainerModifier: ViewModifier {
     let isLiquidGlass: Bool
+    let needsTrafficLightClearance: Bool
     let palette: AppPalette
 
     func body(content: Content) -> some View {
@@ -915,7 +1437,8 @@ private struct ChatPanelContainerModifier: ViewModifier {
             content
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .adaptiveGlass(cornerRadius: 18, prominent: true)
-                .padding(.vertical, 10)
+                .padding(.top, needsTrafficLightClearance ? 40 : 10)
+                .padding(.bottom, 10)
                 .padding(.horizontal, 10)
         } else {
             content
@@ -929,26 +1452,50 @@ private struct ChatMessageBubbleRow: View {
     let isOwn: Bool
     let isGroupedWithPrevious: Bool
     let isGroupedWithNext: Bool
+    let showIncomingSenderName: Bool
     let messageStyle: ChatMessageStyle
     let visualStyle: VisualStyle
     let currentUserId: String
     let quickReactionEmoji: String
     let isHighlighted: Bool
+    let isContextMenuFocused: Bool
     let palette: AppPalette
     let onToggleReaction: (String) -> Void
     let onReply: () -> Void
     let onEdit: () -> Void
     let onJumpToReply: (String) -> Void
 
+    @State private var bubbleAnchorBox = MessageBubbleAnchorBox()
+
     @State private var isRowHovered = false
     @State private var isReplyHovered = false
+    @State private var swipeOffsetX: CGFloat = 0
+    @State private var swipeProgress: CGFloat = 0
+    @State private var swipeThresholdReached: Bool = false
+    @State private var forcePressProgress: CGFloat = 0
+    @State private var reactionBurstEmoji: String = ""
+    @State private var reactionBurstID: Int = 0
+    @State private var showReactionBurst: Bool = false
+    @State private var reactionBurstTask: Task<Void, Never>? = nil
+    @State private var reactionBubbleBounce: Bool = false
+    @State private var singleEmojiAppeared: Bool = false
     @Environment(\.colorScheme) private var colorScheme
+
+    private var bigEmojiCount: Int? {
+        ChatMessageTextHelper.bigEmojiCount(for: message)
+    }
 
     private var sortedReactions: [(emoji: String, users: [String])] {
         message.reactions
             .filter { !$0.value.isEmpty }
             .sorted { $0.key < $1.key }
             .map { (emoji: $0.key, users: $0.value) }
+    }
+
+    private var myReactions: Set<String> {
+        Set(message.reactions.compactMap { emoji, users in
+            users.contains(currentUserId) ? emoji : nil
+        })
     }
 
     private var reactionsAnimationKey: String {
@@ -968,27 +1515,12 @@ private struct ChatMessageBubbleRow: View {
         message.isReadByOthers(currentUserId: currentUserId)
     }
 
-    private var bubbleShape: UnevenRoundedRectangle {
-        let outer: CGFloat = 16
-        let stacked: CGFloat = 5
-        let tail: CGFloat = 5
-        if isOwn {
-            return UnevenRoundedRectangle(
-                topLeadingRadius: outer,
-                bottomLeadingRadius: outer,
-                bottomTrailingRadius: isGroupedWithNext ? stacked : tail,
-                topTrailingRadius: isGroupedWithPrevious ? stacked : outer,
-                style: .continuous
-            )
-        } else {
-            return UnevenRoundedRectangle(
-                topLeadingRadius: isGroupedWithPrevious ? stacked : outer,
-                bottomLeadingRadius: isGroupedWithNext ? stacked : tail,
-                bottomTrailingRadius: outer,
-                topTrailingRadius: outer,
-                style: .continuous
-            )
-        }
+    private var bubbleShape: ChatBubbleShape {
+        ChatBubbleShape(
+            isOwn: isOwn,
+            isGroupedWithPrevious: isGroupedWithPrevious,
+            isGroupedWithNext: isGroupedWithNext
+        )
     }
 
     private func handleForceTouchReaction() {
@@ -1002,30 +1534,184 @@ private struct ChatMessageBubbleRow: View {
         onToggleReaction(emoji)
     }
 
-    var body: some View {
-        Group {
-            if messageStyle == .plain {
-                plainRow
-            } else {
-                bubbleRow
+    private func triggerReactionFeedback(emoji: String?, added: Bool) {
+        reactionBurstTask?.cancel()
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.58)) {
+            reactionBubbleBounce = true
+            if added, let emoji {
+                reactionBurstEmoji = emoji
+                reactionBurstID += 1
+                showReactionBurst = true
             }
         }
+        reactionBurstTask = Task {
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.66)) {
+                    reactionBubbleBounce = false
+                }
+            }
+            if added {
+                try? await Task.sleep(for: .milliseconds(260))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        showReactionBurst = false
+                    }
+                }
+            }
+        }
+    }
+
+    private var ownBubbleFill: LinearGradient {
+        palette.ownBubbleGradient
+    }
+
+    private var ownBubbleStroke: Color {
+        palette.ownBubbleBorder
+    }
+
+    private var otherBubbleFill: Color {
+        palette.otherBubble
+    }
+
+    private var otherBubbleStroke: Color {
+        palette.otherBubbleBorder
+    }
+
+    private var reactionBurstOverlay: some View {
+        Group {
+            if showReactionBurst {
+                Text(reactionBurstEmoji)
+                    .font(.system(size: 18))
+                    .padding(4)
+                    .background(Circle().fill(palette.surface.opacity(0.95)))
+                    .overlay(Circle().strokeBorder(palette.border, lineWidth: 0.6))
+                    .shadow(color: Color.black.opacity(palette.isDark ? 0.28 : 0.14), radius: 6, y: 2)
+                    .offset(x: isOwn ? -6 : 6, y: -6)
+                    .id(reactionBurstID)
+                    .transition(
+                        .scale(scale: 0.45)
+                            .combined(with: .opacity)
+                            .combined(with: .offset(y: -8))
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            ZStack {
+                Circle()
+                    .fill(
+                        swipeThresholdReached
+                            ? AnyShapeStyle(palette.accentGradient)
+                            : AnyShapeStyle(palette.isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.09))
+                    )
+                Image(systemName: "arrowshape.turn.up.left.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(swipeThresholdReached ? Color.white : palette.foreground.opacity(0.85))
+            }
+            .frame(width: 28, height: 28)
+            .scaleEffect(
+                swipeThresholdReached
+                    ? 1.12
+                    : (0.45 + 0.55 * swipeProgress)
+            )
+            .opacity(swipeProgress > 0.01 ? Double(min(1, swipeProgress * 1.15)) : 0)
+            .offset(x: 12 * (1 - swipeProgress))
+            .padding(.trailing, 4)
+            .animation(.spring(response: 0.24, dampingFraction: 0.52), value: swipeThresholdReached)
+            .allowsHitTesting(false)
+
+            Group {
+                if messageStyle == .plain {
+                    plainRow
+                        .offset(x: swipeOffsetX)
+                } else {
+                    bubbleRow
+                }
+            }
+            .scaleEffect(
+                isContextMenuFocused
+                    ? 1.015
+                    : (reactionBubbleBounce ? 1.03 : (1.0 - 0.025 * forcePressProgress)),
+                anchor: isOwn ? .trailing : .leading
+            )
+            .shadow(
+                color: isContextMenuFocused ? Color.black.opacity(palette.isDark ? 0.34 : 0.14) : .clear,
+                radius: isContextMenuFocused ? 12 : 0,
+                y: isContextMenuFocused ? 4 : 0
+            )
+            .animation(.interactiveSpring(response: 0.16, dampingFraction: 0.82), value: forcePressProgress)
+            .animation(.spring(response: 0.26, dampingFraction: 0.62), value: reactionBubbleBounce)
+            .animation(.spring(response: 0.22, dampingFraction: 0.80), value: isContextMenuFocused)
+        }
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 4)
-        .padding(.vertical, 1.5)
+        .padding(.vertical, 0.5)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isHighlighted ? AppPalette.accent.opacity(0.22) : Color.clear)
+                .fill(
+                    isHighlighted
+                        ? palette.accent.opacity(palette.isDark ? 0.28 : 0.18)
+                        : Color.clear
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isHighlighted ? palette.accent.opacity(palette.isDark ? 0.45 : 0.35) : Color.clear,
+                            lineWidth: 1
+                        )
+                )
         )
         .padding(.horizontal, -4)
         .contentShape(Rectangle())
+        .animation(.easeInOut(duration: 0.28), value: isHighlighted)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: isGroupedWithNext)
+        .onChange(of: myReactions) { oldValue, newValue in
+            let added = newValue.subtracting(oldValue)
+            if let emoji = added.first {
+                triggerReactionFeedback(emoji: emoji, added: true)
+            } else if !oldValue.subtracting(newValue).isEmpty {
+                triggerReactionFeedback(emoji: nil, added: false)
+            }
+        }
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.14)) {
                 isRowHovered = hovering
             }
         }
-        .onMessageRightClick(onForceTouch: {
-            handleForceTouchReaction()
-        }) { screenPoint, window in
+        .onDisappear {
+            reactionBurstTask?.cancel()
+            reactionBurstTask = nil
+        }
+        .onMessageRightClick(
+            bubbleAnchor: bubbleAnchorBox,
+            onForceTouch: {
+                handleForceTouchReaction()
+            },
+            onForceTouchProgress: { progress in
+                forcePressProgress = progress
+            },
+            onSwipeReplyChanged: { offsetX, progress, reached in
+                swipeOffsetX = offsetX
+                swipeProgress = progress
+                swipeThresholdReached = reached
+            },
+            onSwipeReplyEnded: { shouldTrigger in
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
+                    swipeOffsetX = 0
+                    swipeProgress = 0
+                    swipeThresholdReached = false
+                }
+                if shouldTrigger {
+                    onReply()
+                }
+            }
+        ) { anchorRect, window in
             ChatContextMenuPresenter.shared.show(
                 request: ChatContextMenuRequest(
                     message: message,
@@ -1037,10 +1723,13 @@ private struct ChatMessageBubbleRow: View {
                     onEdit: onEdit,
                     onCopy: {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(message.text, forType: .string)
+                        NSPasteboard.general.setString(
+                            ChatMessageTextHelper.plainTextWithoutSpoilers(message.text),
+                            forType: .string
+                        )
                     }
                 ),
-                at: screenPoint,
+                anchorRect: anchorRect,
                 in: window
             )
         }
@@ -1052,7 +1741,7 @@ private struct ChatMessageBubbleRow: View {
                 HStack(spacing: 6) {
                     Text(isOwn ? "ты" : message.user.name)
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(isOwn ? AppPalette.accent : palette.foreground.opacity(0.92))
+                        .foregroundStyle(isOwn ? palette.accent : palette.foreground.opacity(0.92))
                     if !isOwn {
                         Circle()
                             .fill(AppPalette.success.opacity(0.85))
@@ -1062,30 +1751,40 @@ private struct ChatMessageBubbleRow: View {
                 .padding(.bottom, 1)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                if let reply = message.replyTo {
-                    replyQuoteView(reply, insideOwnBubble: false)
+            if let count = bigEmojiCount {
+                bigEmojiView(count: count, alignment: .leading)
+                    .padding(.vertical, 2)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let reply = message.replyTo {
+                        replyQuoteView(reply, insideOwnBubble: false, expandWidth: false)
+                    }
+
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        ChatMessageContentText(
+                            text: message.text,
+                            foreground: palette.foreground.opacity(isOwn ? 0.88 : 0.96),
+                            insideOwnBubble: false,
+                            palette: palette
+                        )
+
+                        Spacer(minLength: 4)
+
+                        metaRow(insideOwnBubble: false)
+                    }
                 }
-
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(message.text)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.foreground.opacity(isOwn ? 0.88 : 0.96))
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Spacer(minLength: 4)
-
-                    metaRow(insideOwnBubble: false)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isRowHovered ? palette.hoverSurface : Color.clear)
+                )
+                .background(MessageBubbleAnchorView(box: bubbleAnchorBox))
+                .overlay(alignment: .bottomTrailing) {
+                    reactionBurstOverlay
                 }
+                .padding(.horizontal, -8)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isRowHovered ? palette.hoverSurface : Color.clear)
-            )
-            .padding(.horizontal, -8)
 
             reactionsRow
         }
@@ -1093,110 +1792,172 @@ private struct ChatMessageBubbleRow: View {
     }
 
     private var bubbleRow: some View {
-        HStack(alignment: .bottom, spacing: 7) {
-            if isOwn {
-                Spacer(minLength: 36)
-                bubbleColumn
-            } else {
-                if isGroupedWithNext {
-                    Color.clear.frame(width: 24, height: 1)
+        VStack(alignment: isOwn ? .trailing : .leading, spacing: 2) {
+            HStack(alignment: .bottom, spacing: 2) {
+                if isOwn {
+                    Spacer(minLength: 42)
+                    bubbleColumn
+                        .offset(x: swipeOffsetX)
                 } else {
-                    AvatarView(avatar: message.user.avatar, name: message.user.name, size: 24)
+                    if isGroupedWithNext {
+                        Color.clear.frame(width: 24, height: 1)
+                    } else {
+                        AvatarView(avatar: message.user.avatar, name: message.user.name, size: 24)
+                    }
+                    bubbleColumn
+                        .offset(x: swipeOffsetX)
+                    Spacer(minLength: 42)
                 }
-                bubbleColumn
-                Spacer(minLength: 36)
+            }
+
+            if !sortedReactions.isEmpty {
+                reactionsRow
+                    .padding(.leading, isOwn ? 0 : 24 + 2 + ChatBubbleShape.tailWidth)
+                    .padding(.trailing, isOwn ? ChatBubbleShape.tailWidth : 0)
+                    .offset(x: swipeOffsetX)
             }
         }
         .frame(maxWidth: .infinity, alignment: isOwn ? .trailing : .leading)
     }
 
     private var bubbleColumn: some View {
-        VStack(alignment: isOwn ? .trailing : .leading, spacing: 3) {
-            if !isOwn && !isGroupedWithPrevious {
+        VStack(alignment: isOwn ? .trailing : .leading, spacing: 2) {
+            if !isOwn && showIncomingSenderName && !isGroupedWithPrevious {
                 Text(message.user.name)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.secondary)
-                    .padding(.leading, 6)
+                    .padding(.leading, 10 + ChatBubbleShape.tailWidth)
                     .padding(.bottom, 1)
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                if let reply = message.replyTo {
-                    replyQuoteView(reply, insideOwnBubble: isOwn)
-                }
+            if let count = bigEmojiCount {
+                bigEmojiView(count: count, alignment: isOwn ? .trailing : .leading)
+                    .overlay(alignment: isOwn ? .bottomLeading : .bottomTrailing) {
+                        reactionBurstOverlay
+                    }
+            } else {
+                ChatBubbleBodyLayout(hasReply: message.replyTo != nil) {
+                    if let reply = message.replyTo {
+                        replyQuoteView(reply, insideOwnBubble: isOwn, expandWidth: true)
+                    }
 
-                HStack(alignment: .bottom, spacing: 7) {
-                    Text(message.text)
-                        .font(.system(size: 13))
-                        .lineSpacing(1.5)
-                        .foregroundStyle(isOwn ? Color.white.opacity(0.97) : palette.foreground)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    ChatMessageContentText(
+                        text: message.text,
+                        foreground: isOwn ? palette.ownBubbleFg : palette.foreground,
+                        insideOwnBubble: isOwn,
+                        palette: palette
+                    )
 
                     metaRow(insideOwnBubble: isOwn)
-                        .padding(.bottom, 0.5)
                 }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .background {
-                if isOwn {
-                    bubbleShape
-                        .fill(palette.ownBubbleGradient)
-                        .overlay(
-                            bubbleShape.strokeBorder(palette.ownBubbleBorder, lineWidth: 0.65)
-                        )
-                } else {
-                    bubbleShape
-                        .fill(palette.otherBubble)
-                        .overlay(
-                            bubbleShape.strokeBorder(palette.otherBubbleBorder, lineWidth: 0.65)
-                        )
+                .padding(.leading, isOwn ? 10.5 : 10.5 + ChatBubbleShape.tailWidth)
+                .padding(.trailing, isOwn ? 10.5 + ChatBubbleShape.tailWidth : 10.5)
+                .padding(.vertical, 6.5)
+                .background {
+                    ZStack {
+                        if isOwn {
+                            bubbleShape
+                                .fill(ownBubbleFill)
+                                .overlay(
+                                    bubbleShape.strokeBorder(ownBubbleStroke, lineWidth: 0.6)
+                                )
+                                .shadow(
+                                    color: palette.ownBubbleShadow,
+                                    radius: 3,
+                                    y: 1
+                                )
+                        } else {
+                            bubbleShape
+                                .fill(otherBubbleFill)
+                                .overlay(
+                                    bubbleShape.strokeBorder(otherBubbleStroke, lineWidth: 0.6)
+                                )
+                                .shadow(
+                                    color: palette.isDark ? .clear : Color.black.opacity(0.045),
+                                    radius: 2.5,
+                                    y: 1
+                                )
+                        }
+                        MessageBubbleAnchorView(box: bubbleAnchorBox)
+                    }
                 }
+                .overlay(alignment: isOwn ? .bottomLeading : .bottomTrailing) {
+                    reactionBurstOverlay
+                }
+                .animation(.easeInOut(duration: 0.18), value: message.text)
             }
-            .animation(.easeInOut(duration: 0.18), value: message.text)
-
-            reactionsRow
         }
     }
 
-    private func replyQuoteView(_ reply: ChatReplyPreview, insideOwnBubble: Bool) -> some View {
-        Button {
+    private func bigEmojiView(count: Int, alignment: HorizontalAlignment) -> some View {
+        let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fontSize: CGFloat = count == 1 ? 48 : 32
+        return VStack(alignment: alignment, spacing: 3) {
+            Text(trimmed)
+                .font(.system(size: fontSize))
+                .tracking(count > 1 ? 3 : 0)
+                .scaleEffect(count == 1 ? (singleEmojiAppeared ? 1.0 : 0.88) : 1.0)
+                .onAppear {
+                    if count == 1 && !singleEmojiAppeared {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.66)) {
+                            singleEmojiAppeared = true
+                        }
+                    }
+                }
+
+            metaRow(insideOwnBubble: false)
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(
+                    Capsule()
+                        .fill(palette.isDark ? Color(hex: 0x1A1D24).opacity(0.72) : Color.black.opacity(0.08))
+                )
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(MessageBubbleAnchorView(box: bubbleAnchorBox))
+    }
+
+    private func replyQuoteView(_ reply: ChatReplyPreview, insideOwnBubble: Bool, expandWidth: Bool) -> some View {
+        let cleanReplyText = ChatMessageTextHelper.plainTextWithoutSpoilers(reply.text)
+        return Button {
             onJumpToReply(reply.id)
         } label: {
-            HStack(spacing: 6) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(insideOwnBubble ? Color.white.opacity(0.88) : AppPalette.accent)
-                    .frame(width: 2.5)
-
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text(reply.author)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.96) : AppPalette.accent)
-                        .lineLimit(1)
-                    Text(reply.text)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(
-                            insideOwnBubble
-                                ? Color.white.opacity(0.82)
-                                : palette.foreground.opacity(0.72)
-                        )
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(reply.author)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(insideOwnBubble ? Color.white.opacity(0.96) : palette.accent)
+                    .lineLimit(1)
+                Text(cleanReplyText)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(
+                        insideOwnBubble
+                            ? Color.white.opacity(0.84)
+                            : palette.foreground.opacity(0.74)
+                    )
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .frame(maxWidth: expandWidth ? .infinity : nil, alignment: .leading)
+            .padding(.leading, 9)
+            .padding(.trailing, 8)
+            .padding(.vertical, 4.5)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(
                         insideOwnBubble
-                            ? Color.white.opacity(isReplyHovered ? 0.21 : 0.13)
-                            : AppPalette.accent.opacity(isReplyHovered ? 0.18 : 0.11)
+                            ? Color.white.opacity(isReplyHovered ? 0.22 : 0.14)
+                            : palette.accent.opacity(isReplyHovered ? 0.16 : 0.09)
                     )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(insideOwnBubble ? Color.white.opacity(0.90) : palette.accent)
+                    .frame(width: 2.5)
+                    .padding(.vertical, 3)
+                    .padding(.leading, 3)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -1210,7 +1971,7 @@ private struct ChatMessageBubbleRow: View {
     private func metaRow(insideOwnBubble: Bool) -> some View {
         HStack(spacing: 3) {
             if message.isEdited {
-                Text("изм.")
+                Text("ред.")
                     .font(.system(size: 9.5).italic())
                     .foregroundStyle(
                         insideOwnBubble
@@ -1236,13 +1997,9 @@ private struct ChatMessageBubbleRow: View {
 
     private func readReceiptIcon(insideOwnBubble: Bool) -> some View {
         let color: Color = if insideOwnBubble {
-            if isReadByOthers {
-                palette.isDark ? Color(hex: 0x9AD8FF) : Color.white.opacity(0.98)
-            } else {
-                Color.white.opacity(0.64)
-            }
+            palette.ownBubbleReadReceipt(isRead: isReadByOthers)
         } else {
-            isReadByOthers ? AppPalette.accent : palette.secondary.opacity(0.75)
+            isReadByOthers ? palette.accent : palette.secondary.opacity(0.75)
         }
         return HStack(spacing: -4.5) {
             Image(systemName: "checkmark")
@@ -1272,18 +2029,18 @@ private struct ChatMessageBubbleRow: View {
                                 .font(.system(size: 12))
                             Text("\(item.users.count)")
                                 .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(reacted ? AppPalette.accent : palette.secondary)
+                                .foregroundStyle(reacted ? palette.accent : palette.secondary)
                                 .contentTransition(.numericText())
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(
                             Capsule()
-                                .fill(reacted ? AppPalette.accent.opacity(0.2) : palette.surfaceMuted)
+                                .fill(reacted ? palette.accent.opacity(0.2) : palette.surfaceMuted)
                         )
                         .overlay(
                             Capsule()
-                                .strokeBorder(reacted ? AppPalette.accent.opacity(0.55) : palette.border, lineWidth: 0.75)
+                                .strokeBorder(reacted ? palette.accent.opacity(0.55) : palette.border, lineWidth: 0.75)
                         )
                     }
                     .buttonStyle(.plain)
@@ -1303,4 +2060,179 @@ private struct ChatMessageBubbleRow: View {
         f.dateFormat = "HH:mm"
         return f
     }()
+}
+
+private struct ChatMessageContentText: View {
+    let text: String
+    let foreground: Color
+    let insideOwnBubble: Bool
+    let palette: AppPalette
+
+    @State private var revealedIDs: Set<Int> = []
+
+    var body: some View {
+        if let segments = ChatMessageTextHelper.parseSpoilers(in: text) {
+            if segments.count == 1, let only = segments.first {
+                SpoilerSpanView(
+                    text: only.text,
+                    foreground: foreground,
+                    insideOwnBubble: insideOwnBubble,
+                    palette: palette,
+                    isRevealed: revealedIDs.contains(only.id)
+                ) {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                        _ = revealedIDs.insert(only.id)
+                    }
+                }
+            } else {
+                InlineSpoilerFlowLayout(spacing: 0, lineSpacing: 2) {
+                    ForEach(segments) { seg in
+                        if seg.isSpoiler {
+                            SpoilerSpanView(
+                                text: seg.text,
+                                foreground: foreground,
+                                insideOwnBubble: insideOwnBubble,
+                                palette: palette,
+                                isRevealed: revealedIDs.contains(seg.id)
+                            ) {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                                    _ = revealedIDs.insert(seg.id)
+                                }
+                            }
+                        } else {
+                            Text(seg.text)
+                                .font(.system(size: 13))
+                                .lineSpacing(1.5)
+                                .foregroundStyle(foreground)
+                        }
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            Text(text)
+                .font(.system(size: 13))
+                .lineSpacing(1.5)
+                .foregroundStyle(foreground)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct SpoilerSpanView: View {
+    let text: String
+    let foreground: Color
+    let insideOwnBubble: Bool
+    let palette: AppPalette
+    let isRevealed: Bool
+    let onReveal: () -> Void
+
+    @State private var shimmerPhase: Bool = false
+
+    var body: some View {
+        ZStack {
+            Text(text)
+                .font(.system(size: 13))
+                .lineSpacing(1.5)
+                .foregroundStyle(foreground)
+                .blur(radius: isRevealed ? 0 : 5.5)
+                .opacity(isRevealed ? 1.0 : 0.62)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !isRevealed {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(
+                        insideOwnBubble
+                            ? Color.white.opacity(0.20)
+                            : (palette.isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.10))
+                    )
+                    .overlay {
+                        Canvas { ctx, size in
+                            let step: CGFloat = 7
+                            let dotColor = insideOwnBubble
+                                ? Color.white.opacity(0.70)
+                                : (palette.isDark ? Color.white.opacity(0.55) : Color.black.opacity(0.42))
+                            var y: CGFloat = 3
+                            var row = 0
+                            while y < size.height - 2 {
+                                var x: CGFloat = (row % 2 == 0) ? 3 : 6.5
+                                while x < size.width - 2 {
+                                    let r: CGFloat = ((Int(x + y) % 3) == 0) ? 1.5 : 1.0
+                                    ctx.fill(
+                                        Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                                        with: .color(dotColor)
+                                    )
+                                    x += step
+                                }
+                                y += step
+                                row += 1
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .opacity(shimmerPhase ? 0.96 : 0.60)
+                    .transition(.scale(scale: 1.14).combined(with: .opacity))
+                    .onAppear {
+                        withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: true)) {
+                            shimmerPhase = true
+                        }
+                    }
+            }
+        }
+        .padding(.horizontal, isRevealed ? 0 : 2)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !isRevealed {
+                onReveal()
+            }
+        }
+        .help(isRevealed ? "" : "нажми, чтобы раскрыть спойлер")
+    }
+}
+
+private struct InlineSpoilerFlowLayout: Layout {
+    let spacing: CGFloat
+    let lineSpacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            if x > 0 && x + size.width > maxWidth {
+                y += lineHeight + lineSpacing
+                x = 0
+                lineHeight = 0
+            }
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+            totalWidth = max(totalWidth, x - spacing)
+        }
+        return CGSize(width: min(totalWidth, maxWidth), height: y + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                y += lineHeight + lineSpacing
+                x = bounds.minX
+                lineHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
+            )
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
 }

@@ -132,7 +132,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # ubuntu-22.04 keeps glibc low enough for Debian 12 / Ubuntu 22.04+.
+        os: [ubuntu-22.04, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -157,7 +158,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav gstreamer1.0-gl
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -198,14 +201,16 @@ jobs:
             desktop/src-tauri/target/release/bundle/msi/*.msi.sig
           if-no-files-found: warn
 
+  # Server + Win/Linux release (incl. latest.json) does not wait for the macOS runner.
   publish:
     name: Publish GitHub Release
-    needs: [build-server, build-macos, build-desktop]
+    needs: [build-server, build-desktop]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: "{server-binaries,desktop-*}"
           path: artifacts
           merge-multiple: true
 
@@ -255,8 +260,55 @@ jobs:
 
           sha256sum * > SHA256SUMS.txt
 
+      # Keep Sparkle feed alive: carry over appcast.xml from the previous release
+      # (it points to the previous macOS zip). publish-macos overwrites it with a
+      # fresh one once the macOS build succeeds. Never fails the Win/Linux release.
+      - name: Carry over appcast.xml from previous release (fallback)
+        continue-on-error: true
+        working-directory: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          PREV_TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null)"
+          if [ -z "$PREV_TAG" ]; then
+            echo "::warning::appcast fallback: no previous published release found; macOS feed will 404 until publish-macos runs"
+            exit 0
+          fi
+          if gh release download "$PREV_TAG" --repo "$GITHUB_REPOSITORY" --pattern appcast.xml --dir . --clobber; then
+            echo "appcast fallback: carried over appcast.xml from ${PREV_TAG}"
+          else
+            rm -f appcast.xml
+            echo "::warning::appcast fallback: appcast.xml not found in ${PREV_TAG} (or download failed); macOS feed will 404 until publish-macos runs"
+          fi
+          exit 0
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: artifacts/*
+
+  # macOS assets are appended to the same release once the macOS build succeeds.
+  publish-macos:
+    name: Attach macOS assets to Release
+    needs: [build-macos, publish]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-app
+          path: artifacts-macos
+
+      - name: macOS checksums
+        working-directory: artifacts-macos
+        run: |
+          find . -mindepth 2 -type f -exec mv -t . {} +
+          find . -mindepth 1 -type d -empty -delete
+          sha256sum * > SHA256SUMS-macos.txt
+
+      - name: Upload macOS assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts-macos/*

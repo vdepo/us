@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::webview::WebviewBuilder;
 use tauri::window::WindowBuilder;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl};
@@ -9,9 +11,22 @@ use url::Url;
 
 const DIRECT_SITE_BRIDGE_JS: &str = include_str!("../../../shared/direct_site_bridge.js");
 
+/// WebView2 browser args (Windows only; ignored elsewhere). Keeps wry's default
+/// `--disable-features` and allows programmatic play() without a user gesture.
+/// Must be identical for every webview sharing the default data directory.
+const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+
+/// Delays for the setInitialState fallback after navigating to a direct site,
+/// used only if the bridge's `direct_ready` event has not arrived yet.
+const DIRECT_INIT_FALLBACK_DELAYS_MS: [u64; 2] = [1500, 4000];
+
 #[derive(Default)]
 struct PlayerState {
     mode: Mutex<PlayerMode>,
+    /// Incremented on every direct-site navigation.
+    nav_gen: Arc<AtomicU64>,
+    /// Last `nav_gen` for which `direct_ready` was received.
+    ready_gen: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -66,7 +81,12 @@ fn direct_url_for(provider: &str, video_id: &str, source_url: &str) -> Option<Ur
 }
 
 #[tauri::command]
-fn player_event(app: AppHandle, payload: Value) {
+fn player_event(app: AppHandle, state: State<PlayerState>, payload: Value) {
+    if payload.get("type").and_then(Value::as_str) == Some("direct_ready") {
+        state
+            .ready_gen
+            .store(state.nav_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
     let _ = app.emit_to("main", "player-event", payload);
 }
 
@@ -95,13 +115,44 @@ fn load_media(
 
     if let Some(direct_url) = direct_url_for(&args.provider, &args.video_id, &args.source_url) {
         *state.mode.lock().unwrap() = PlayerMode::DirectSite;
-        wv.navigate(direct_url).map_err(|e| e.to_string())?;
-        let start = args.start_seconds.max(0.0);
-        let play = if args.should_play { "true" } else { "false" };
-        let init_js = format!(
-            "setTimeout(function(){{ window.__usDirectAPI && window.__usDirectAPI.setInitialState({start}, {play}); }}, 400);"
-        );
-        let _ = wv.eval(&init_js);
+        let current = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+        if current == direct_url.as_str() {
+            let start = args.start_seconds.max(0.0);
+            let play = if args.should_play { "true" } else { "false" };
+            let init_js = format!(
+                "window.__usDirectAPI && window.__usDirectAPI.setInitialState({start}, {play});"
+            );
+            let _ = wv.eval(&init_js);
+        } else {
+            let gen = state.nav_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            wv.navigate(direct_url).map_err(|e| e.to_string())?;
+            // Fallback: if direct_ready never reaches us (IPC blocked/slow),
+            // still push the room position into the freshly loaded page.
+            let nav_gen = Arc::clone(&state.nav_gen);
+            let ready_gen = Arc::clone(&state.ready_gen);
+            let wv_fallback = wv.clone();
+            let base_start = args.start_seconds.max(0.0);
+            let should_play = args.should_play;
+            let issued_at = Instant::now();
+            std::thread::spawn(move || {
+                for delay in DIRECT_INIT_FALLBACK_DELAYS_MS {
+                    let target = issued_at + Duration::from_millis(delay);
+                    if let Some(wait) = target.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
+                    if nav_gen.load(Ordering::SeqCst) != gen || ready_gen.load(Ordering::SeqCst) == gen {
+                        return;
+                    }
+                    let elapsed = if should_play { issued_at.elapsed().as_secs_f64() } else { 0.0 };
+                    let start = base_start + elapsed;
+                    let play = if should_play { "true" } else { "false" };
+                    let js = format!(
+                        "window.__usDirectAPI && window.__usDirectAPI.setInitialState({start}, {play});"
+                    );
+                    let _ = wv_fallback.eval(&js);
+                }
+            });
+        }
         return Ok(());
     }
 
@@ -246,6 +297,7 @@ fn open_login_window(app: AppHandle, provider: String) -> Result<(), String> {
         return Ok(());
     }
     tauri::WebviewWindowBuilder::new(&app, "login", WebviewUrl::External(parsed))
+        .additional_browser_args(WEBVIEW2_BROWSER_ARGS)
         .title(title)
         .inner_size(960.0, 700.0)
         .build()
@@ -328,14 +380,16 @@ pub fn run() {
                 .build()?;
 
             let _main_wv = window.add_child(
-                WebviewBuilder::new("main", WebviewUrl::App("index.html".into())),
+                WebviewBuilder::new("main", WebviewUrl::App("index.html".into()))
+                    .additional_browser_args(WEBVIEW2_BROWSER_ARGS),
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(win_w, win_h),
             )?;
 
             let _player_wv = window.add_child(
                 WebviewBuilder::new("player", WebviewUrl::External(Url::parse("about:blank")?))
-                    .initialization_script_for_all_frames(DIRECT_SITE_BRIDGE_JS),
+                    .initialization_script_for_all_frames(DIRECT_SITE_BRIDGE_JS)
+                    .additional_browser_args(WEBVIEW2_BROWSER_ARGS),
                 LogicalPosition::new(0.0, top_bar),
                 LogicalSize::new((win_w - sidebar_w).max(200.0), (win_h - top_bar).max(200.0)),
             )?;

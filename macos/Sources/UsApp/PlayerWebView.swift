@@ -55,9 +55,16 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private var configuredServerPlayerURL: URL?
     private var currentDirectURL: URL?
     private var currentLoadedMediaKey: String?
-    private var pendingLoad: (media: MediaSource, startSeconds: Double, shouldPlay: Bool)?
-    private var pendingDirectInit: (startSeconds: Double, shouldPlay: Bool)?
-    private var pendingPlayback: (action: String, time: Double)?
+    private var pendingLoad: (media: MediaSource, startSeconds: Double, shouldPlay: Bool, receivedAt: TimeInterval)?
+    private var pendingDirectInit: (startSeconds: Double, shouldPlay: Bool, receivedAt: TimeInterval)?
+    private var pendingPlayback: (action: String, time: Double, receivedAt: TimeInterval)?
+
+    private func adjustedPendingTime(_ base: Double, playing: Bool, receivedAt: TimeInterval) -> Double {
+        let clean = base.isFinite ? max(0, base) : 0
+        guard playing else { return clean }
+        let elapsed = min(max(ProcessInfo.processInfo.systemUptime - receivedAt, 0), 15.0)
+        return clean + elapsed
+    }
 
     func isDisplaying(_ media: MediaSource) -> Bool {
         guard !media.isEmpty, currentLoadedMediaKey == media.historyKey else {
@@ -101,8 +108,9 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
 
     func loadMedia(_ media: MediaSource, startSeconds: Double, shouldPlay: Bool, forceReload: Bool = false) {
         guard !media.isEmpty else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         guard let webView else {
-            pendingLoad = (media, startSeconds, shouldPlay)
+            pendingLoad = (media, startSeconds, shouldPlay, nowUptime)
             return
         }
 
@@ -121,7 +129,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             directReady = false
             isWebInputFocused = false
             onVideoHookedChange?(false)
-            pendingDirectInit = (startSeconds, shouldPlay)
+            pendingDirectInit = (startSeconds, shouldPlay, nowUptime)
             let req = URLRequest(url: directURL)
             webView.load(req)
             return
@@ -129,13 +137,13 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
 
         // Direct HTML5 stream (.mp4 / .m3u8) uses server's player.html
         if mode != .serverPlayer, let serverURL = configuredServerPlayerURL {
-            pendingLoad = (media, startSeconds, shouldPlay)
+            pendingLoad = (media, startSeconds, shouldPlay, nowUptime)
             loadServerPlayerPage(url: serverURL, in: webView)
             return
         }
 
         guard apiReady else {
-            pendingLoad = (media, startSeconds, shouldPlay)
+            pendingLoad = (media, startSeconds, shouldPlay, nowUptime)
             return
         }
 
@@ -164,26 +172,25 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     }
 
     func applyPlayback(action: String, time: Double) {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         guard let webView else {
-            pendingPlayback = (action, time)
+            pendingPlayback = (action, time, nowUptime)
             return
         }
         let escaped = action.replacingOccurrences(of: "'", with: "")
 
         switch mode {
         case .directSite:
-            let js = "window.__usDirectAPI && window.__usDirectAPI.applyPlayback('\(escaped)', \(time));"
             if directReady {
+                let js = "window.__usDirectAPI && window.__usDirectAPI.applyPlayback('\(escaped)', \(time));"
                 webView.evaluateJavaScript(js, completionHandler: nil)
             } else {
-                pendingPlayback = (action, time)
-                // Also try immediately in case script already loaded before direct_ready arrived
-                webView.evaluateJavaScript(js, completionHandler: nil)
+                pendingPlayback = (action, time, nowUptime)
             }
 
         case .serverPlayer:
             guard apiReady else {
-                pendingPlayback = (action, time)
+                pendingPlayback = (action, time, nowUptime)
                 return
             }
             let js = "window.usPlayerAPI && window.usPlayerAPI.applyPlayback('\(escaped)', \(time));"
@@ -282,11 +289,13 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             directReady = true
             if let initState = pendingDirectInit {
                 pendingDirectInit = nil
-                sendDirectInitialState(startSeconds: initState.startSeconds, shouldPlay: initState.shouldPlay, in: webView)
+                let resolved = adjustedPendingTime(initState.startSeconds, playing: initState.shouldPlay, receivedAt: initState.receivedAt)
+                sendDirectInitialState(startSeconds: resolved, shouldPlay: initState.shouldPlay, in: webView)
             }
             if let pb = pendingPlayback {
                 pendingPlayback = nil
-                applyPlayback(action: pb.action, time: pb.time)
+                let resolved = adjustedPendingTime(pb.time, playing: pb.action == "play", receivedAt: pb.receivedAt)
+                applyPlayback(action: pb.action, time: resolved)
             }
         }
     }
@@ -349,21 +358,25 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             self.apiReady = true
             if let pending = self.pendingLoad {
                 self.pendingLoad = nil
-                self.loadMedia(pending.media, startSeconds: pending.startSeconds, shouldPlay: pending.shouldPlay)
+                let resolved = self.adjustedPendingTime(pending.startSeconds, playing: pending.shouldPlay, receivedAt: pending.receivedAt)
+                self.loadMedia(pending.media, startSeconds: resolved, shouldPlay: pending.shouldPlay)
             }
             if let pb = self.pendingPlayback, self.mode == .serverPlayer {
                 self.pendingPlayback = nil
-                self.applyPlayback(action: pb.action, time: pb.time)
+                let resolved = self.adjustedPendingTime(pb.time, playing: pb.action == "play", receivedAt: pb.receivedAt)
+                self.applyPlayback(action: pb.action, time: resolved)
             }
         case "direct_ready":
             self.directReady = true
             if let initState = self.pendingDirectInit, let webView {
                 self.pendingDirectInit = nil
-                self.sendDirectInitialState(startSeconds: initState.startSeconds, shouldPlay: initState.shouldPlay, in: webView)
+                let resolved = self.adjustedPendingTime(initState.startSeconds, playing: initState.shouldPlay, receivedAt: initState.receivedAt)
+                self.sendDirectInitialState(startSeconds: resolved, shouldPlay: initState.shouldPlay, in: webView)
             }
             if let pb = self.pendingPlayback, self.mode == .directSite {
                 self.pendingPlayback = nil
-                self.applyPlayback(action: pb.action, time: pb.time)
+                let resolved = self.adjustedPendingTime(pb.time, playing: pb.action == "play", receivedAt: pb.receivedAt)
+                self.applyPlayback(action: pb.action, time: resolved)
             }
         case "video_hooked":
             let hooked = dict["hooked"] as? Bool ?? true

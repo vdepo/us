@@ -191,6 +191,13 @@
     return Math.max(0, (r.time || 0) + elapsed);
   }
 
+  function compensatedPlaybackTime(baseTime, isPlayingAction, updatedAtMs) {
+    const cleanBase = Math.max(0, Number(baseTime) || 0);
+    if (!isPlayingAction || !updatedAtMs) return cleanBase;
+    const elapsed = Math.min(5, Math.max(0, (serverNowMs() - updatedAtMs) / 1000));
+    return Math.max(0, cleanBase + elapsed);
+  }
+
   function sendWS(obj) {
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
       state.ws.send(JSON.stringify(obj));
@@ -346,14 +353,16 @@
         state.room.time = 0;
         loadCurrentRoomMedia();
         break;
-      case "playback":
+      case "playback": {
         if (msg.senderId === state.cfg.userId) break;
+        const targetTime = compensatedPlaybackTime(msg.time, msg.action === "play", msg.updatedAt);
         state.room.playing = msg.action === "play" ? true : msg.action === "pause" ? false : state.room.playing;
         state.room.time = msg.time || 0;
         state.room.updatedAt = msg.updatedAt || serverNowMs();
         state.room.seq = msg.seq || state.room.seq;
-        invoke("apply_playback", { action: msg.action, time: msg.time || 0 }).catch(() => {});
+        invoke("apply_playback", { action: msg.action, time: targetTime }).catch(() => {});
         break;
+      }
       case "chat_message":
         if (msg.message) {
           state.room.messages.push(msg.message);

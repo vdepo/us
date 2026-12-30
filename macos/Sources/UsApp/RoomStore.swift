@@ -80,6 +80,7 @@ final class RoomStore {
         static let nickname = "us.nickname"
         static let avatar = "us.avatar"
         static let themeMode = "us.themeMode"
+        static let accentTheme = "us.accentTheme"
         static let visualStyle = "us.visualStyle"
         static let fullscreenChatSide = "us.fullscreenChatSide"
         static let watchHistory = "us.watchHistory"
@@ -103,6 +104,11 @@ final class RoomStore {
     static let maxChatWidth: CGFloat = 520
     static let defaultChatWidth: CGFloat = 320
 
+    static func maxChatWidth(forWindowWidth windowWidth: CGFloat) -> CGFloat {
+        guard windowWidth > 0 else { return maxChatWidth }
+        return max(minChatWidth, min(maxChatWidth, windowWidth - 420))
+    }
+
     struct NormalizedPosition: Codable, Equatable {
         var x: Double
         var y: Double
@@ -115,12 +121,25 @@ final class RoomStore {
     var avatar: String
     var themeMode: ThemeMode {
         didSet {
-            UserDefaults.standard.set(themeMode.rawValue, forKey: Keys.themeMode)
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(themeMode.rawValue, forKey: Keys.themeMode)
+            }
+            AppThemeState.shared.themeMode = themeMode
+        }
+    }
+    var accentTheme: AccentTheme {
+        didSet {
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(accentTheme.rawValue, forKey: Keys.accentTheme)
+            }
+            AppThemeState.shared.accentTheme = accentTheme
         }
     }
     var visualStyle: VisualStyle {
         didSet {
-            UserDefaults.standard.set(visualStyle.rawValue, forKey: Keys.visualStyle)
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(visualStyle.rawValue, forKey: Keys.visualStyle)
+            }
         }
     }
     var notificationSound: NotificationSoundOption = .note {
@@ -148,7 +167,9 @@ final class RoomStore {
     var chatFocusRequestID: Int = 0
     var fullscreenChatSide: FullscreenChatSide {
         didSet {
-            UserDefaults.standard.set(fullscreenChatSide.rawValue, forKey: Keys.fullscreenChatSide)
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(fullscreenChatSide.rawValue, forKey: Keys.fullscreenChatSide)
+            }
         }
     }
 
@@ -481,13 +502,20 @@ final class RoomStore {
     @ObservationIgnored private var lastAppliedUpdatedAt: Int64 = 0
     @ObservationIgnored private var serverClockOffsetMs: Double = 0
     @ObservationIgnored private var hasServerClockOffset: Bool = false
+    @ObservationIgnored private var recentClockSamples: [(offsetMs: Double, rttMs: Double)] = []
+    @ObservationIgnored private var estimatedMinRttMs: Double = 0
+    @ObservationIgnored private var startupPingSamplesRemaining: Int = 0
+    @ObservationIgnored private var startupBestRttMs: Double = .greatestFiniteMagnitude
+    @ObservationIgnored private var startupPingTask: Task<Void, Never>?
+    @ObservationIgnored private var postPlaySyncTask: Task<Void, Never>?
+    private(set) var isMediaPlaying: Bool = false
     @ObservationIgnored private var roomIsPlaying: Bool = false
     @ObservationIgnored private var roomAnchorTime: Double = 0
-    @ObservationIgnored private var roomAnchorDate: Date = Date()
+    @ObservationIgnored private var roomAnchorUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
 
-    private static let pingIntervalSeconds: Double = 15.0
-    private static let pingTimeoutSeconds: Double = 8.0
-    private static let driftCheckIntervalSeconds: Double = 6.0
+    private static let pingIntervalSeconds: Double = 5.0
+    private static let pingTimeoutSeconds: Double = 3.0
+    private static let driftCheckIntervalSeconds: Double = 0.6
 
     var endpoint: ServerEndpoint? {
         ServerEndpoint.parse(address: serverAddress, secret: roomSecret)
@@ -518,7 +546,12 @@ final class RoomStore {
         }
         self.nickname = d.string(forKey: Keys.nickname) ?? NSFullUserName().split(separator: " ").first.map(String.init) ?? "guest"
         self.avatar = d.string(forKey: Keys.avatar) ?? "🍿"
-        self.themeMode = d.string(forKey: Keys.themeMode).flatMap(ThemeMode.init(rawValue:)) ?? .dark
+        let savedThemeMode = d.string(forKey: Keys.themeMode).flatMap(ThemeMode.init(rawValue:)) ?? .dark
+        let savedAccentTheme = d.string(forKey: Keys.accentTheme).flatMap(AccentTheme.init(rawValue:)) ?? .blue
+        self.themeMode = savedThemeMode
+        self.accentTheme = savedAccentTheme
+        AppThemeState.shared.themeMode = savedThemeMode
+        AppThemeState.shared.accentTheme = savedAccentTheme
         self.visualStyle = d.string(forKey: Keys.visualStyle).flatMap(VisualStyle.init(rawValue:)) ?? .liquidGlass
         self.notificationSound = d.string(forKey: Keys.notificationSound).flatMap(NotificationSoundOption.init(rawValue:)) ?? .note
         self.chatMessageStyle = d.string(forKey: Keys.chatMessageStyle).flatMap(ChatMessageStyle.init(rawValue:)) ?? .bubbles
@@ -577,7 +610,11 @@ final class RoomStore {
             self?.sendPlayback(action: action, time: time)
         }
         playerBridge.onVideoHookedChange = { [weak self] hooked in
-            self?.isVideoHooked = hooked
+            guard let self else { return }
+            self.isVideoHooked = hooked
+            if hooked {
+                self.performDriftCheckIfNeeded(forceStateSync: true)
+            }
         }
         playerBridge.onProgress = { [weak self] time, duration, ended, title in
             self?.updateCurrentMediaProgress(time: time, duration: duration, ended: ended, title: title)
@@ -590,6 +627,9 @@ final class RoomStore {
         }
         playerBridge.onWebContentProcessTerminated = { [weak self] in
             self?.handleWebContentProcessTerminated()
+        }
+        if Self.isSnapshotMock {
+            applySnapshotMockState()
         }
     }
 
@@ -655,6 +695,7 @@ final class RoomStore {
     }
 
     func start() {
+        if Self.isSnapshotMock { return }
         shouldAutoReconnect = true
         startSystemMonitors()
         startDriftLoop()
@@ -732,8 +773,19 @@ final class RoomStore {
         self.wsTask = task
         task.resume()
 
-        send(OutgoingWSMessage(type: "hello", user: currentUser))
+        startupPingSamplesRemaining = 3
+        startupBestRttMs = .greatestFiniteMagnitude
+        recentClockSamples.removeAll()
         send(OutgoingWSMessage(type: "ping", clientTime: Self.nowMillis()))
+        send(OutgoingWSMessage(type: "hello", user: currentUser))
+
+        startupPingTask = Task { [weak self] in
+            for _ in 0..<2 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.wsTask === task else { return }
+                self.send(OutgoingWSMessage(type: "ping", clientTime: Self.nowMillis()))
+            }
+        }
 
         receiveLoopTask = Task { [weak self] in
             await self?.runReceiveLoop(task: task)
@@ -749,6 +801,10 @@ final class RoomStore {
         receiveLoopTask = nil
         pingLoopTask?.cancel()
         pingLoopTask = nil
+        startupPingTask?.cancel()
+        startupPingTask = nil
+        postPlaySyncTask?.cancel()
+        postPlaySyncTask = nil
         verifyConnectionTask?.cancel()
         verifyConnectionTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
@@ -850,12 +906,21 @@ final class RoomStore {
         }
     }
 
-    private func performDriftCheckIfNeeded() {
+    private func performDriftCheckIfNeeded(forceStateSync: Bool = false) {
         guard connectionState == .connected, hasActiveMedia, isVideoHooked else {
             return
         }
         let expected = expectedRoomTime()
-        playerBridge.syncDrift(expectedTime: expected, shouldPlay: roomIsPlaying, forceStateSync: false)
+        playerBridge.syncDrift(expectedTime: expected, shouldPlay: roomIsPlaying, forceStateSync: forceStateSync)
+    }
+
+    private func schedulePostPlaySyncCheck() {
+        postPlaySyncTask?.cancel()
+        postPlaySyncTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            self.performDriftCheckIfNeeded(forceStateSync: false)
+        }
     }
 
     private func startSystemMonitors() {
@@ -963,9 +1028,14 @@ final class RoomStore {
         reconnectAttempt = min(reconnectAttempt + 1, 8)
         reconnectAttemptCount = reconnectAttempt
 
-        let base = min(pow(2.0, Double(reconnectAttempt - 1)), 20.0)
-        let jitter = Double.random(in: 0.75...1.25)
-        let delay = max(0.5, base * jitter)
+        let delay: Double
+        if reconnectAttempt == 1 {
+            delay = Double.random(in: 0.15...0.25)
+        } else {
+            let base = min(pow(2.0, Double(reconnectAttempt - 2)), 20.0)
+            let jitter = Double.random(in: 0.75...1.25)
+            delay = max(0.5, base * jitter)
+        }
 
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
@@ -978,16 +1048,45 @@ final class RoomStore {
         Int64(Date().timeIntervalSince1970 * 1000.0)
     }
 
-    private func updateClockOffset(serverTimeMs: Int64?, rttMs: Double = 0) {
+    private func updateClockOffset(serverTimeMs: Int64?, rttMs: Double) {
         guard let serverTimeMs, serverTimeMs > 0 else { return }
+        let safeRtt = max(0, rttMs)
         let localNow = Double(Self.nowMillis())
-        let sample = Double(serverTimeMs) - (localNow - max(0, rttMs) * 0.5)
-        if !hasServerClockOffset || abs(sample - serverClockOffsetMs) > 10_000 {
-            serverClockOffsetMs = sample
-            hasServerClockOffset = true
-        } else {
-            serverClockOffsetMs = serverClockOffsetMs * 0.75 + sample * 0.25
+        let sample = Double(serverTimeMs) - (localNow - safeRtt * 0.5)
+
+        if hasServerClockOffset && abs(sample - serverClockOffsetMs) > 10_000 {
+            recentClockSamples.removeAll()
         }
+        recentClockSamples.append((offsetMs: sample, rttMs: safeRtt))
+        if recentClockSamples.count > 5 {
+            recentClockSamples.removeFirst(recentClockSamples.count - 5)
+        }
+
+        if startupPingSamplesRemaining > 0 {
+            startupPingSamplesRemaining -= 1
+            if !hasServerClockOffset || safeRtt < startupBestRttMs {
+                startupBestRttMs = safeRtt
+                serverClockOffsetMs = sample
+                estimatedMinRttMs = safeRtt
+                hasServerClockOffset = true
+            }
+            return
+        }
+
+        if let best = recentClockSamples.min(by: { $0.rttMs < $1.rttMs }) {
+            estimatedMinRttMs = best.rttMs
+            if !hasServerClockOffset || abs(best.offsetMs - serverClockOffsetMs) > 10_000 {
+                serverClockOffsetMs = best.offsetMs
+                hasServerClockOffset = true
+            } else {
+                serverClockOffsetMs = serverClockOffsetMs * 0.65 + best.offsetMs * 0.35
+            }
+        }
+    }
+
+    private var estimatedOneWayLatencySeconds: Double {
+        guard hasServerClockOffset, estimatedMinRttMs > 0 else { return 0 }
+        return min(max(estimatedMinRttMs / 2000.0, 0), 0.25)
     }
 
     private func compensatedTime(baseTime: Double, playing: Bool, updatedAtMs: Int64?, serverTimeMs: Int64?) -> Double {
@@ -1019,15 +1118,18 @@ final class RoomStore {
         return true
     }
 
-    private func setRoomAnchor(time: Double, playing: Bool, at date: Date = Date()) {
+    private func setRoomAnchor(time: Double, playing: Bool, atUptime uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         roomAnchorTime = time.isFinite ? max(0, time) : 0
         roomIsPlaying = playing
-        roomAnchorDate = date
+        if isMediaPlaying != playing {
+            isMediaPlaying = playing
+        }
+        roomAnchorUptime = uptime
     }
 
-    private func expectedRoomTime(at now: Date = Date()) -> Double {
+    private func expectedRoomTime(atUptime nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Double {
         if roomIsPlaying {
-            let elapsed = max(0, now.timeIntervalSince(roomAnchorDate))
+            let elapsed = max(0, nowUptime - roomAnchorUptime)
             return max(0, roomAnchorTime + elapsed)
         }
         return max(0, roomAnchorTime)
@@ -1070,13 +1172,10 @@ final class RoomStore {
 
         switch msg.type {
         case "pong":
-            let rtt: Double
             if let clientMs = msg.clientTime, clientMs > 0 {
-                rtt = max(0, Double(Self.nowMillis() - clientMs))
-            } else {
-                rtt = 0
+                let rtt = max(0, Double(Self.nowMillis() - clientMs))
+                updateClockOffset(serverTimeMs: msg.serverTime, rttMs: rtt)
             }
-            updateClockOffset(serverTimeMs: msg.serverTime, rttMs: rtt)
 
         case "state":
             guard let room = msg.room else { return }
@@ -1087,7 +1186,6 @@ final class RoomStore {
             self.queue = room.queue ?? []
             lastAppliedSeq = room.seq
             lastAppliedUpdatedAt = room.updatedAt
-            updateClockOffset(serverTimeMs: room.serverTime ?? room.updatedAt)
 
             let provider = MediaProvider(rawOrDefault: room.provider)
             let media = MediaSource(
@@ -1128,7 +1226,6 @@ final class RoomStore {
 
         case "video_load":
             guard shouldAcceptRoomEvent(seq: msg.seq, updatedAt: msg.updatedAt) else { return }
-            updateClockOffset(serverTimeMs: msg.serverTime ?? msg.updatedAt)
 
             let provider = MediaProvider(rawOrDefault: msg.provider)
             let videoId = msg.videoId ?? ""
@@ -1154,7 +1251,6 @@ final class RoomStore {
 
         case "video_clear":
             guard shouldAcceptRoomEvent(seq: msg.seq, updatedAt: msg.updatedAt) else { return }
-            updateClockOffset(serverTimeMs: msg.serverTime ?? msg.updatedAt)
 
             self.currentProvider = .youtube
             self.currentVideoID = ""
@@ -1171,7 +1267,6 @@ final class RoomStore {
 
         case "playback":
             guard shouldAcceptRoomEvent(seq: msg.seq, updatedAt: msg.updatedAt) else { return }
-            updateClockOffset(serverTimeMs: msg.serverTime ?? msg.updatedAt)
 
             if let action = msg.action {
                 let nextPlaying: Bool
@@ -1195,6 +1290,12 @@ final class RoomStore {
                 )
                 setRoomAnchor(time: targetTime, playing: nextPlaying)
                 playerBridge.applyPlayback(action: action, time: targetTime)
+                if action == "play" || (action == "seek" && nextPlaying) {
+                    schedulePostPlaySyncCheck()
+                } else {
+                    postPlaySyncTask?.cancel()
+                    postPlaySyncTask = nil
+                }
                 updateCurrentMediaProgress(time: targetTime, duration: 0, ended: false, title: nil, forceFlush: action != "play")
                 recordSyncEvent(senderId: msg.senderId, kind: kind, mediaTime: targetTime, isLocal: false)
             }
@@ -1814,10 +1915,11 @@ final class RoomStore {
         }
         setRoomAnchor(time: cleanTime, playing: nextPlaying)
         updateCurrentMediaProgress(time: cleanTime, duration: 0, ended: false, title: nil, forceFlush: action != "play")
+        let outgoingTime = nextPlaying ? (cleanTime + estimatedOneWayLatencySeconds) : cleanTime
         send(OutgoingWSMessage(
             type: "playback",
             action: action,
-            time: cleanTime,
+            time: outgoingTime,
             seq: lastAppliedSeq > 0 ? lastAppliedSeq : nil
         ))
         recordSyncEvent(senderId: userId, kind: kind, mediaTime: cleanTime, isLocal: true)
