@@ -121,15 +121,24 @@ final class AppIconManager {
         return image(for: preset, isDark: isDark, accentTheme: accentTheme)
     }
 
+    static var isLiquidGlassOS: Bool {
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+    }
+
+    private static var shapeSuffix: String {
+        isLiquidGlassOS ? "26" : "15"
+    }
+
     func image(for preset: AppIconPreset, isDark: Bool, accentTheme: AccentTheme = .blue) -> NSImage? {
+        let suffix = Self.shapeSuffix
         let key: String
         switch preset {
         case .classic:
             key = "classic"
         case .glass:
-            key = "glass-\(isDark ? "dark" : "light")"
+            key = "glass-\(isDark ? "dark" : "light")-\(suffix)"
         case .accent:
-            key = "accent-\(isDark ? "dark" : "light")-\(accentTheme.rawValue)"
+            key = "accent-\(isDark ? "dark" : "light")-\(suffix)-\(accentTheme.rawValue)"
         }
         if let cached = imageCache[key] {
             return cached
@@ -140,9 +149,9 @@ final class AppIconManager {
         case .classic:
             loaded = loadIconFile(named: "classic.png") ?? loadClassicICNS()
         case .glass:
-            loaded = loadIconFile(named: isDark ? "glass-dark.png" : "glass-light.png")
+            loaded = loadIconFile(named: "glass-\(isDark ? "dark" : "light")-\(suffix).png")
         case .accent:
-            if let base = loadIconFile(named: isDark ? "accent-dark.png" : "accent-light.png") {
+            if let base = loadIconFile(named: "accent-\(isDark ? "dark" : "light")-\(suffix).png") {
                 if accentTheme == .blue {
                     loaded = base
                 } else {
@@ -300,14 +309,16 @@ final class AppIconManager {
 
         base.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1.0)
 
-        // Matches SVG accent dot coordinates: cx=768, cy=256 (top-origin) -> y=768 in AppKit bottom-origin
-        let cx: CGFloat = 768
-        let cy: CGFloat = 1024 - 256
-        let r: CGFloat = 42.5
+        // Matches SVG accent dot coordinates scaled around (512, 512) for macOS 26 (748/824) vs macOS 15 (1.0)
+        let scale: CGFloat = Self.isLiquidGlassOS ? (748.0 / 824.0) : 1.0
+        let cx: CGFloat = 512 + (768 - 512) * scale
+        let cyTop: CGFloat = 512 + (256 - 512) * scale
+        let cy: CGFloat = 1024 - cyTop
+        let r: CGFloat = 42.5 * scale
         let dotRect = NSRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
 
         // Cover default blue glow/dot with local background color, then paint tinted dot
-        let bgHex: UInt32 = isDark ? 0x1A1D24 : 0xF5F7FB
+        let bgHex: UInt32 = isDark ? 0x0F1013 : 0xF5F7FB
         let coverRect = dotRect.insetBy(dx: -16, dy: -16)
         Self.nsColor(hex: bgHex).setFill()
         NSBezierPath(ovalIn: coverRect).fill()
