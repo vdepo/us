@@ -960,3 +960,60 @@ func TestChatReplyEditReadAndLegacyReactionRemoval(t *testing.T) {
 		t.Fatalf("expected replyTo text truncated to %d runes, got %+v", maxReplyPreviewRunes, snap.Room.Messages[1].ReplyTo)
 	}
 }
+
+func TestChatTypingPinAndDelete(t *testing.T) {
+	hub := NewHub()
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	defer c1.Close()
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	_ = readUntilType(t, c1, "state")
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
+	_ = readUntilType(t, c2, "state")
+
+	// 1. Typing indicator broadcasts to other clients
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_typing", Typing: true})
+	typEvt := readUntilType(t, c2, "chat_typing")
+	if typEvt.SenderID != "u1" || typEvt.Typing == nil || !*typEvt.Typing {
+		t.Fatalf("unexpected chat_typing event: %+v", typEvt)
+	}
+
+	// 2. Send message & pin it
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_send", Text: "список фильмов"})
+	m1 := readUntilType(t, c1, "chat_message")
+	_ = readUntilType(t, c2, "chat_message")
+
+	_ = c2.WriteJSON(IncomingMessage{Type: "chat_pin", MessageID: m1.Message.ID})
+	pin1 := readUntilType(t, c1, "chat_pin")
+	pin2 := readUntilType(t, c2, "chat_pin")
+	if pin1.MessageID != m1.Message.ID || pin2.MessageID != m1.Message.ID {
+		t.Fatalf("unexpected chat_pin: %+v / %+v", pin1, pin2)
+	}
+
+	// Snapshot includes pinnedMessageId
+	c3 := dialTestWS(t, ts.URL, "")
+	defer c3.Close()
+	_ = c3.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u3", Name: "guest"}})
+	snap := readUntilType(t, c3, "state")
+	if snap.Room == nil || snap.Room.PinnedMessageID != m1.Message.ID {
+		t.Fatalf("expected pinnedMessageId=%s in snapshot, got %+v", m1.Message.ID, snap.Room)
+	}
+
+	// 3. Delete by non-author ignored; delete by author removes message and clears pin
+	_ = c2.WriteJSON(IncomingMessage{Type: "chat_delete", MessageID: m1.Message.ID})
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_delete", MessageID: m1.Message.ID})
+	del1 := readUntilType(t, c1, "chat_delete")
+	del2 := readUntilType(t, c2, "chat_delete")
+	if del1.MessageID != m1.Message.ID || del2.MessageID != m1.Message.ID {
+		t.Fatalf("unexpected chat_delete: %+v / %+v", del1, del2)
+	}
+	unpin := readUntilType(t, c2, "chat_pin")
+	if unpin.MessageID != "" {
+		t.Fatalf("expected pin cleared after deleting pinned message, got %+v", unpin)
+	}
+}

@@ -51,6 +51,7 @@ struct CinemaToast: Identifiable, Equatable, Sendable {
     let actorName: String?
     let tone: CinemaToastTone
     let opensChatOnTap: Bool
+    let messageId: String?
 
     init(
         id: UUID = UUID(),
@@ -60,7 +61,8 @@ struct CinemaToast: Identifiable, Equatable, Sendable {
         avatar: String? = nil,
         actorName: String? = nil,
         tone: CinemaToastTone = .neutral,
-        opensChatOnTap: Bool = false
+        opensChatOnTap: Bool = false,
+        messageId: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -70,6 +72,7 @@ struct CinemaToast: Identifiable, Equatable, Sendable {
         self.actorName = actorName
         self.tone = tone
         self.opensChatOnTap = opensChatOnTap
+        self.messageId = messageId
     }
 }
 
@@ -183,6 +186,35 @@ final class RoomStore {
     var chatDraftText: String = ""
     var chatReplyingTo: ChatMessage? = nil
     var chatEditingMessage: ChatMessage? = nil
+    var pinnedMessageId: String? = nil
+    var typingUserIds: Set<String> = []
+    private var typingExpiryTasks: [String: Task<Void, Never>] = [:]
+    private var localTypingStopTask: Task<Void, Never>? = nil
+    private var isLocalTypingSent: Bool = false
+
+    var pinnedMessage: ChatMessage? {
+        guard let id = pinnedMessageId, !id.isEmpty else { return nil }
+        return messages.first(where: { $0.id == id })
+    }
+
+    var typingUsers: [UserProfile] {
+        users.filter { $0.id != userId && typingUserIds.contains($0.id) }
+    }
+
+    var currentPlaybackSeconds: Double {
+        expectedRoomTime()
+    }
+
+    func formattedCurrentTimecode() -> String {
+        let total = max(0, Int(expectedRoomTime().rounded(.down)))
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
+        return String(format: "%d:%02d", mins, secs)
+    }
     var currentProvider: MediaProvider = .youtube
     var currentVideoID: String = ""
     var currentEmbedURL: String = ""
@@ -208,6 +240,8 @@ final class RoomStore {
     var watchHistory: [WatchHistoryItem] = []
     var queue: [QueueItem] = []
     var videoReactions: [FloatingVideoReaction] = []
+    var reactionCombo: ReactionComboBadge? = nil
+    var centerHUD: CenterHUDNotice? = nil
     var isMiniMode: Bool = false
     var isPlayerMuted: Bool = false
     var customVideoReactions: [String] = RoomStore.quickVideoReactions {
@@ -280,6 +314,10 @@ final class RoomStore {
     @ObservationIgnored private var lastVideoReactionSentAt: Date = .distantPast
     @ObservationIgnored private var chatExpandedBeforeMiniMode: Bool = true
     @ObservationIgnored private var reactionRemovalTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var reactionComboHideTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var centerHUDHideTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var toastRemovalTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var hoveredToastIds: Set<UUID> = []
     @ObservationIgnored private var lastSentReadMessageId: String = ""
     @ObservationIgnored private var hasReceivedInitialState: Bool = false
 
@@ -346,6 +384,71 @@ final class RoomStore {
         setChatVisible(true)
         unreadCount = 0
         requestChatInputFocus()
+    }
+
+    func openChatReplyingTo(messageId: String) {
+        if let msg = messages.first(where: { $0.id == messageId }) {
+            chatEditingMessage = nil
+            chatReplyingTo = msg
+        }
+        openChatFromNotification()
+    }
+
+    func setToastHovered(_ id: UUID, hovered: Bool) {
+        if hovered {
+            hoveredToastIds.insert(id)
+            toastRemovalTasks[id]?.cancel()
+            toastRemovalTasks[id] = nil
+        } else {
+            hoveredToastIds.remove(id)
+            scheduleToastRemoval(id: id, after: 1.8)
+        }
+    }
+
+    private func scheduleToastRemoval(id: UUID, after duration: TimeInterval) {
+        toastRemovalTasks[id]?.cancel()
+        toastRemovalTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard let self, !Task.isCancelled else { return }
+            guard !self.hoveredToastIds.contains(id) else { return }
+            withAnimation(.easeOut(duration: 0.28)) {
+                self.toasts.removeAll { $0.id == id }
+            }
+            self.toastRemovalTasks[id] = nil
+        }
+    }
+
+    func pushCenterHUD(
+        icon: String,
+        title: String,
+        detail: String? = nil,
+        avatar: String? = nil,
+        actorName: String? = nil,
+        tone: CinemaToastTone = .neutral,
+        duration: TimeInterval = 1.35
+    ) {
+        guard hasActiveMedia, !isMiniMode else { return }
+        let notice = CenterHUDNotice(
+            icon: icon,
+            title: title,
+            detail: detail,
+            avatar: avatar,
+            actorName: actorName,
+            tone: tone
+        )
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+            centerHUD = notice
+        }
+        centerHUDHideTask?.cancel()
+        centerHUDHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard let self, !Task.isCancelled else { return }
+            if self.centerHUD?.id == notice.id {
+                withAnimation(.easeOut(duration: 0.24)) {
+                    self.centerHUD = nil
+                }
+            }
+        }
     }
 
     func toggleChatVisible() {
@@ -1205,6 +1308,10 @@ final class RoomStore {
             self.hasReceivedInitialState = true
             self.messages = room.messages
             self.lastSentReadMessageId = ""
+            self.pinnedMessageId = (room.pinnedMessageId?.isEmpty == false) ? room.pinnedMessageId : nil
+            self.typingUserIds.removeAll()
+            self.typingExpiryTasks.values.forEach { $0.cancel() }
+            self.typingExpiryTasks.removeAll()
             self.queue = room.queue ?? []
             lastAppliedSeq = room.seq
             lastAppliedUpdatedAt = room.updatedAt
@@ -1349,6 +1456,8 @@ final class RoomStore {
 
         case "chat_message":
             if let chatMsg = msg.message {
+                self.typingUserIds.remove(chatMsg.user.id)
+                self.typingExpiryTasks.removeValue(forKey: chatMsg.user.id)?.cancel()
                 self.messages.append(chatMsg)
                 if self.messages.count > 100 {
                     self.messages.removeFirst(self.messages.count - 100)
@@ -1367,8 +1476,9 @@ final class RoomStore {
                             avatar: chatMsg.user.avatar,
                             actorName: chatMsg.user.name,
                             tone: .accent,
-                            duration: 4.0,
-                            opensChatOnTap: true
+                            duration: 4.5,
+                            opensChatOnTap: true,
+                            messageId: chatMsg.id
                         )
                     }
                     if !chatVisible || !windowActive {
@@ -1419,6 +1529,44 @@ final class RoomStore {
                 }
             }
 
+        case "chat_delete":
+            if let messageId = msg.messageId, !messageId.isEmpty {
+                self.messages.removeAll { $0.id == messageId }
+                if self.chatReplyingTo?.id == messageId {
+                    self.chatReplyingTo = nil
+                }
+                if self.chatEditingMessage?.id == messageId {
+                    self.chatEditingMessage = nil
+                }
+                if self.pinnedMessageId == messageId {
+                    self.pinnedMessageId = nil
+                }
+            }
+
+        case "chat_pin":
+            if let messageId = msg.messageId, !messageId.isEmpty {
+                self.pinnedMessageId = messageId
+            } else {
+                self.pinnedMessageId = nil
+            }
+
+        case "chat_typing":
+            if let senderId = msg.senderId, !senderId.isEmpty, senderId != userId {
+                let active = msg.typing ?? false
+                self.typingExpiryTasks.removeValue(forKey: senderId)?.cancel()
+                if active {
+                    self.typingUserIds.insert(senderId)
+                    self.typingExpiryTasks[senderId] = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(5))
+                        guard !Task.isCancelled else { return }
+                        self?.typingUserIds.remove(senderId)
+                        self?.typingExpiryTasks.removeValue(forKey: senderId)
+                    }
+                } else {
+                    self.typingUserIds.remove(senderId)
+                }
+            }
+
         case "queue_state":
             self.queue = msg.queue ?? []
 
@@ -1440,7 +1588,8 @@ final class RoomStore {
         actorName: String? = nil,
         tone: CinemaToastTone = .neutral,
         duration: TimeInterval = 3.2,
-        opensChatOnTap: Bool = false
+        opensChatOnTap: Bool = false,
+        messageId: String? = nil
     ) {
         let toast = CinemaToast(
             title: title,
@@ -1449,22 +1598,23 @@ final class RoomStore {
             avatar: avatar,
             actorName: actorName,
             tone: tone,
-            opensChatOnTap: opensChatOnTap
+            opensChatOnTap: opensChatOnTap,
+            messageId: messageId
         )
         withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
             toasts.append(toast)
             if toasts.count > 3 {
-                toasts.removeFirst(toasts.count - 3)
+                let overflowCount = toasts.count - 3
+                let removed = Array(toasts.prefix(overflowCount))
+                toasts.removeFirst(overflowCount)
+                for old in removed {
+                    toastRemovalTasks[old.id]?.cancel()
+                    toastRemovalTasks[old.id] = nil
+                    hoveredToastIds.remove(old.id)
+                }
             }
         }
-
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(duration))
-            guard let self else { return }
-            withAnimation(.easeOut(duration: 0.28)) {
-                self.toasts.removeAll { $0.id == toast.id }
-            }
-        }
+        scheduleToastRemoval(id: toast.id, after: duration)
     }
 
     private static func chatToastPreview(_ raw: String) -> String {
@@ -1510,6 +1660,14 @@ final class RoomStore {
                 actorName: event.actorName,
                 tone: .accent
             )
+            pushCenterHUD(
+                icon: "play.fill",
+                title: "\(event.actorName) продолжил",
+                detail: timeText,
+                avatar: event.actorAvatar,
+                actorName: event.actorName,
+                tone: .accent
+            )
         case .pause:
             pushToast(
                 title: "\(event.actorName) на паузе",
@@ -1519,11 +1677,27 @@ final class RoomStore {
                 actorName: event.actorName,
                 tone: .neutral
             )
+            pushCenterHUD(
+                icon: "pause.fill",
+                title: "\(event.actorName) на паузе",
+                detail: timeText,
+                avatar: event.actorAvatar,
+                actorName: event.actorName,
+                tone: .neutral
+            )
         case .seek:
             pushToast(
                 title: "\(event.actorName) перемотал",
                 detail: timeText,
                 icon: "forward.end.alt.fill",
+                avatar: event.actorAvatar,
+                actorName: event.actorName,
+                tone: .accent
+            )
+            pushCenterHUD(
+                icon: "forward.end.alt.fill",
+                title: "\(event.actorName) перемотал",
+                detail: timeText,
                 avatar: event.actorAvatar,
                 actorName: event.actorName,
                 tone: .accent
@@ -1714,22 +1888,27 @@ final class RoomStore {
     }
 
     private func spawnVideoReaction(emoji: String, senderId: String?) {
+        let resolvedSenderId = senderId ?? ""
         let senderName: String
-        if senderId == userId {
+        if resolvedSenderId == userId {
             senderName = nickname
-        } else if let senderId, let found = users.first(where: { $0.id == senderId }) {
+        } else if !resolvedSenderId.isEmpty, let found = users.first(where: { $0.id == resolvedSenderId }) {
             senderName = found.name
         } else {
             senderName = ""
         }
+        let now = Date()
         let item = FloatingVideoReaction(
             id: UUID(),
             emoji: emoji,
             senderName: senderName,
-            xFraction: Double.random(in: 0.20...0.82),
-            driftX: Double.random(in: -26...26),
-            scale: Double.random(in: 0.94...1.18),
-            createdAt: Date()
+            senderId: resolvedSenderId,
+            xFraction: Double.random(in: 0.18...0.82),
+            driftX: Double.random(in: -34...34),
+            swayAmplitude: Double.random(in: 10...22) * (Bool.random() ? 1 : -1),
+            rotationDegrees: Double.random(in: -14...14),
+            scale: Double.random(in: 0.96...1.22),
+            createdAt: now
         )
         videoReactions.append(item)
         if videoReactions.count > 24 {
@@ -1737,8 +1916,37 @@ final class RoomStore {
             reactionRemovalTasks[overflow.id]?.cancel()
             reactionRemovalTasks[overflow.id] = nil
         }
+
+        // Detect live reaction combo (2+ same emoji within 2.8s; "вместе!" if multiple people reacted)
+        let recentSame = videoReactions.filter {
+            $0.emoji == emoji && now.timeIntervalSince($0.createdAt) <= 2.8
+        }
+        if recentSame.count >= 2 {
+            let distinctSenders = Set(recentSame.map(\.senderId).filter { !$0.isEmpty })
+            let isTogether = distinctSenders.count >= 2
+            let badge = ReactionComboBadge(
+                id: UUID(),
+                emoji: emoji,
+                count: recentSame.count,
+                isTogether: isTogether
+            )
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.68)) {
+                reactionCombo = badge
+            }
+            reactionComboHideTask?.cancel()
+            reactionComboHideTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1800))
+                guard let self, !Task.isCancelled else { return }
+                if self.reactionCombo?.id == badge.id {
+                    withAnimation(.easeOut(duration: 0.28)) {
+                        self.reactionCombo = nil
+                    }
+                }
+            }
+        }
+
         reactionRemovalTasks[item.id] = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(2350))
+            try? await Task.sleep(for: .milliseconds(2550))
             guard let self, !Task.isCancelled else { return }
             self.videoReactions.removeAll { $0.id == item.id }
             self.reactionRemovalTasks[item.id] = nil
@@ -1768,6 +1976,34 @@ final class RoomStore {
     func seekByFromHotkey(delta: Double) {
         guard hasActiveMedia else { return }
         playerBridge.seekBy(delta: delta)
+    }
+
+    func seekToTimecode(seconds: Double) {
+        guard hasActiveMedia, seconds.isFinite else { return }
+        let target = max(0, seconds)
+        playerBridge.seekTo(seconds: target)
+        setRoomAnchor(time: target, playing: roomIsPlaying)
+        let outgoingTime = roomIsPlaying ? (target + estimatedOneWayLatencySeconds) : target
+        send(OutgoingWSMessage(
+            type: "playback",
+            action: "seek",
+            time: outgoingTime,
+            seq: lastAppliedSeq > 0 ? lastAppliedSeq : nil
+        ))
+        recordSyncEvent(senderId: userId, kind: .seek, mediaTime: target, isLocal: true)
+    }
+
+    @discardableResult
+    func loadOrEnqueueDroppedURL(_ raw: String, enqueueIfPlaying: Bool = false) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = MediaURLParser.parse(trimmed) else { return false }
+        urlError = nil
+        if enqueueIfPlaying && hasActiveMedia {
+            addMediaToQueue(parsed)
+        } else {
+            loadAndBroadcastMedia(parsed)
+        }
+        return true
     }
 
     func toggleMuteFromHotkey() {
@@ -2025,6 +2261,7 @@ final class RoomStore {
             return false
         }
         logger.debug("chat_send len=\(trimmed.count)")
+        notifyLocalTyping(active: false)
         send(OutgoingWSMessage(type: "chat_send", text: trimmed, replyToId: replyToId))
         return true
     }
@@ -2038,8 +2275,47 @@ final class RoomStore {
             return false
         }
         logger.debug("chat_edit id=\(messageId, privacy: .public) len=\(trimmed.count)")
+        notifyLocalTyping(active: false)
         send(OutgoingWSMessage(type: "chat_edit", text: trimmed, messageId: messageId))
         return true
+    }
+
+    func deleteChatMessage(messageId: String) {
+        guard !messageId.isEmpty, connectionState == .connected, wsTask != nil else { return }
+        send(OutgoingWSMessage(type: "chat_delete", messageId: messageId))
+    }
+
+    func pinChatMessage(messageId: String?) {
+        guard connectionState == .connected, wsTask != nil else { return }
+        send(OutgoingWSMessage(type: "chat_pin", messageId: messageId ?? ""))
+    }
+
+    func notifyLocalTyping(active: Bool) {
+        guard connectionState == .connected, wsTask != nil else {
+            isLocalTypingSent = false
+            localTypingStopTask?.cancel()
+            localTypingStopTask = nil
+            return
+        }
+        if active {
+            if !isLocalTypingSent {
+                isLocalTypingSent = true
+                send(OutgoingWSMessage(type: "chat_typing", typing: true))
+            }
+            localTypingStopTask?.cancel()
+            localTypingStopTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3.5))
+                guard !Task.isCancelled else { return }
+                self?.notifyLocalTyping(active: false)
+            }
+        } else {
+            localTypingStopTask?.cancel()
+            localTypingStopTask = nil
+            if isLocalTypingSent {
+                isLocalTypingSent = false
+                send(OutgoingWSMessage(type: "chat_typing", typing: false))
+            }
+        }
     }
 
     func markChatRead(upTo messageId: String) {

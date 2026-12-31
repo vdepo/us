@@ -6,6 +6,9 @@ private let quickEmojis = ["🍿", "❤️", "😂", "🔥", "👍", "😮", "�
 struct CinemaToastOverlay: View {
     let toasts: [CinemaToast]
     var onOpenChat: (() -> Void)? = nil
+    var onQuickReact: ((String, String) -> Void)? = nil
+    var onQuickReply: ((String) -> Void)? = nil
+    var onHoverChange: ((UUID, Bool) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     private var palette: AppPalette {
@@ -15,21 +18,17 @@ struct CinemaToastOverlay: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(toasts) { toast in
-                Group {
-                    if toast.opensChatOnTap, let onOpenChat {
-                        Button {
-                            onOpenChat()
-                        } label: {
-                            CinemaToastRow(toast: toast, palette: palette)
-                        }
-                        .buttonStyle(.plain)
-                        .help("открыть чат")
-                        .allowsHitTesting(true)
-                    } else {
-                        CinemaToastRow(toast: toast, palette: palette)
-                            .allowsHitTesting(false)
+                CinemaToastRow(
+                    toast: toast,
+                    palette: palette,
+                    onOpenChat: toast.opensChatOnTap ? onOpenChat : nil,
+                    onQuickReact: onQuickReact,
+                    onQuickReply: onQuickReply,
+                    onHoverChange: { hovering in
+                        onHoverChange?(toast.id, hovering)
                     }
-                }
+                )
+                .allowsHitTesting(toast.opensChatOnTap)
                 .transition(.asymmetric(
                     insertion: .scale(scale: 0.92, anchor: .bottomLeading)
                         .combined(with: .move(edge: .bottom))
@@ -46,6 +45,15 @@ struct CinemaToastOverlay: View {
 private struct CinemaToastRow: View {
     let toast: CinemaToast
     let palette: AppPalette
+    var onOpenChat: (() -> Void)? = nil
+    var onQuickReact: ((String, String) -> Void)? = nil
+    var onQuickReply: ((String) -> Void)? = nil
+    var onHoverChange: ((Bool) -> Void)? = nil
+
+    @State private var isHovered: Bool = false
+    @State private var sentEmoji: String? = nil
+
+    private let quickToastEmojis = ["❤️", "😂", "🔥"]
 
     private var toneColor: Color {
         switch toast.tone {
@@ -56,51 +64,115 @@ private struct CinemaToastRow: View {
         }
     }
 
+    private var supportsQuickActions: Bool {
+        toast.opensChatOnTap && toast.messageId != nil && (onQuickReact != nil || onQuickReply != nil)
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            if let avatar = toast.avatar, let actorName = toast.actorName {
-                AvatarView(avatar: avatar, name: actorName, size: 22)
-            } else if let icon = toast.icon {
-                Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(toneColor)
-                    .frame(width: 20, height: 20)
-                    .background(Circle().fill(toneColor.opacity(0.16)))
-            }
+            Button {
+                onOpenChat?()
+            } label: {
+                HStack(spacing: 8) {
+                    if let avatar = toast.avatar, let actorName = toast.actorName {
+                        AvatarView(avatar: avatar, name: actorName, size: 22)
+                    } else if let icon = toast.icon {
+                        Image(systemName: icon)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(toneColor)
+                            .frame(width: 20, height: 20)
+                            .background(Circle().fill(toneColor.opacity(0.16)))
+                    }
 
-            HStack(spacing: 6) {
-                if toast.avatar != nil, let icon = toast.icon {
-                    Image(systemName: icon)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(toneColor)
-                }
-
-                Text(toast.title)
-                    .font(AppTypography.controlSemibold)
-                    .foregroundStyle(palette.foreground)
-                    .lineLimit(1)
-
-                if let detail = toast.detail, !detail.isEmpty {
-                    Text(detail)
-                        .font(toast.opensChatOnTap ? AppTypography.caption : AppTypography.monoMicro)
-                        .foregroundStyle(toast.opensChatOnTap ? palette.foreground.opacity(0.86) : palette.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: toast.opensChatOnTap ? 240 : nil, alignment: .leading)
-                        .padding(.horizontal, toast.opensChatOnTap ? 0 : 6)
-                        .padding(.vertical, toast.opensChatOnTap ? 0 : 2)
-                        .background {
-                            if !toast.opensChatOnTap {
-                                Capsule().fill(palette.hoverSurface)
-                            }
+                    HStack(spacing: 6) {
+                        if toast.avatar != nil, let icon = toast.icon {
+                            Image(systemName: icon)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(toneColor)
                         }
+
+                        Text(toast.title)
+                            .font(AppTypography.controlSemibold)
+                            .foregroundStyle(palette.foreground)
+                            .lineLimit(1)
+
+                        if let detail = toast.detail, !detail.isEmpty {
+                            Text(detail)
+                                .font(toast.opensChatOnTap ? AppTypography.caption : AppTypography.monoMicro)
+                                .foregroundStyle(toast.opensChatOnTap ? palette.foreground.opacity(0.86) : palette.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: toast.opensChatOnTap ? 220 : nil, alignment: .leading)
+                                .padding(.horizontal, toast.opensChatOnTap ? 0 : 6)
+                                .padding(.vertical, toast.opensChatOnTap ? 0 : 2)
+                                .background {
+                                    if !toast.opensChatOnTap {
+                                        Capsule().fill(palette.hoverSurface)
+                                    }
+                                }
+                        }
+                    }
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(onOpenChat == nil)
+            .help(onOpenChat != nil ? "открыть чат" : "")
+
+            if supportsQuickActions, isHovered, let msgId = toast.messageId {
+                HStack(spacing: 3) {
+                    Rectangle()
+                        .fill(palette.divider)
+                        .frame(width: 1, height: 14)
+                        .padding(.horizontal, 2)
+
+                    if let onQuickReact {
+                        ForEach(quickToastEmojis, id: \.self) { emoji in
+                            Button {
+                                sentEmoji = emoji
+                                onQuickReact(msgId, emoji)
+                            } label: {
+                                Text(emoji)
+                                    .font(.system(size: 12))
+                                    .frame(width: 22, height: 22)
+                                    .background(
+                                        Circle()
+                                            .fill(sentEmoji == emoji ? palette.accentSoft : Color.clear)
+                                    )
+                                    .subtleHoverBackground(cornerRadius: 11)
+                            }
+                            .buttonStyle(.plain)
+                            .help("реакция \(emoji)")
+                        }
+                    }
+
+                    if let onQuickReply {
+                        Button {
+                            onQuickReply(msgId)
+                        } label: {
+                            Image(systemName: "arrowshape.turn.up.left.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                                .frame(width: 22, height: 22)
+                                .subtleHoverBackground(cornerRadius: 11)
+                        }
+                        .buttonStyle(.plain)
+                        .help("ответить в чат")
+                    }
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .leading)))
             }
         }
         .padding(.leading, 8)
-        .padding(.trailing, 12)
+        .padding(.trailing, (supportsQuickActions && isHovered) ? 8 : 12)
         .padding(.vertical, 7)
         .cinemaToastGlass(in: Capsule())
+        .animation(.spring(response: 0.22, dampingFraction: 0.82), value: isHovered)
+        .onHover { hovering in
+            guard toast.opensChatOnTap else { return }
+            isHovered = hovering
+            onHoverChange?(hovering)
+        }
     }
 }
 
@@ -456,7 +528,53 @@ struct SideChatPanelView: View {
     @State private var lastObservedMessageCount: Int = 0
     @State private var scrollPosition: ScrollPosition = ScrollPosition(edge: .bottom)
     @State private var isRestoringScroll: Bool = false
+    @State private var isSearchPresented: Bool = false
+    @State private var searchQuery: String = ""
+    @State private var searchMatchIndex: Int = 0
     @FocusState private var isDraftFocused: Bool
+    @FocusState private var isSearchFocused: Bool
+
+    private var searchMatchingMessageIDs: [String] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        return store.messages.compactMap { msg in
+            msg.text.localizedCaseInsensitiveContains(q) ? msg.id : nil
+        }
+    }
+
+    private var typingStatusLabel: String? {
+        let typers = store.typingUsers
+        guard !typers.isEmpty else { return nil }
+        if typers.count == 1 {
+            return otherUsers.count == 1 ? "печатает..." : "\(typers[0].name) печатает..."
+        }
+        return "\(typers.count) печатают..."
+    }
+
+    private var emojiShortcodeMatches: [(code: String, emoji: String)] {
+        guard let token = activeEmojiShortcodeToken else { return [] }
+        return ChatEmojiShortcodes.matches(for: token)
+    }
+
+    private var activeEmojiShortcodeToken: String? {
+        let text = store.chatDraftText
+        guard let colonIdx = text.lastIndex(of: ":") else { return nil }
+        if colonIdx > text.startIndex {
+            let prev = text[text.index(before: colonIdx)]
+            if !prev.isWhitespace && !prev.isNewline { return nil }
+        }
+        let suffix = String(text[text.index(after: colonIdx)...])
+        guard suffix.count >= 2, suffix.count <= 16,
+              suffix.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+            return nil
+        }
+        return suffix.lowercased()
+    }
+
+    private func applyEmojiShortcode(_ emoji: String) {
+        guard let colonIdx = store.chatDraftText.lastIndex(of: ":") else { return }
+        store.chatDraftText.replaceSubrange(colonIdx..<store.chatDraftText.endIndex, with: emoji + " ")
+    }
 
     private var activeComposerBanner: ComposerBannerState? {
         if let editing = store.chatEditingMessage {
@@ -632,9 +750,10 @@ struct SideChatPanelView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(palette.foreground)
                             .lineLimit(1)
-                        Text("в комнате")
+                        Text(typingStatusLabel ?? "в комнате")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(palette.secondary)
+                            .foregroundStyle(typingStatusLabel != nil ? palette.accent : palette.secondary)
+                            .lineLimit(1)
                     }
                 } else if otherUsers.count > 1 {
                     HStack(spacing: -7) {
@@ -649,9 +768,10 @@ struct SideChatPanelView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(palette.foreground)
                             .lineLimit(1)
-                        Text("\(store.users.count) в комнате")
+                        Text(typingStatusLabel ?? "\(store.users.count) в комнате")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(palette.secondary)
+                            .foregroundStyle(typingStatusLabel != nil ? palette.accent : palette.secondary)
+                            .lineLimit(1)
                     }
                 } else {
                     Image(systemName: "bubble.left.and.bubble.right")
@@ -666,6 +786,28 @@ struct SideChatPanelView: View {
                 Spacer()
 
                 Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        isSearchPresented.toggle()
+                        if isSearchPresented {
+                            isSearchFocused = true
+                        } else {
+                            searchQuery = ""
+                            searchMatchIndex = 0
+                        }
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isSearchPresented ? palette.accent : palette.secondary)
+                        .frame(width: 28, height: 28)
+                        .subtleHoverBackground(cornerRadius: 7)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("f", modifiers: .command)
+                .help("поиск по чату (⌘F)")
+                .accessibilityLabel("поиск по чату")
+
+                Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                         store.fullscreenChatSide = store.fullscreenChatSide.toggled
                     }
@@ -678,6 +820,7 @@ struct SideChatPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .help(store.fullscreenChatSide == .leading ? "перенести чат вправо" : "перенести чат влево")
+                .accessibilityLabel(store.fullscreenChatSide == .leading ? "перенести чат вправо" : "перенести чат влево")
 
                 Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -692,6 +835,7 @@ struct SideChatPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .help(chatToggleHelp)
+                .accessibilityLabel("скрыть чат")
             }
             .padding(.horizontal, 12)
             .padding(.top, (!isLiquidGlass && !isFullscreen) ? 38 : 12)
@@ -702,6 +846,19 @@ struct SideChatPanelView: View {
                 .frame(height: 1)
 
             ScrollViewReader { proxy in
+                VStack(spacing: 0) {
+                    if isSearchPresented {
+                        chatSearchBar(proxy: proxy)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    if let pinned = store.pinnedMessage {
+                        pinnedMessageBar(pinned, proxy: proxy)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .animation(.easeOut(duration: 0.18), value: isSearchPresented)
+                .animation(.easeOut(duration: 0.18), value: store.pinnedMessageId)
+
                 let focusedMenuMessageId = ChatContextMenuState.shared.activeMessageId
                 ScrollView {
                     LazyVStack(alignment: .center, spacing: 0, pinnedViews: [.sectionHeaders]) {
@@ -738,6 +895,8 @@ struct SideChatPanelView: View {
                                             visualStyle: store.visualStyle,
                                             currentUserId: store.userId,
                                             quickReactionEmoji: store.chatQuickReactionEmoji,
+                                            isPinned: store.pinnedMessageId == msg.id,
+                                            hasActiveMedia: store.hasActiveMedia,
                                             isHighlighted: highlightedMessageId == msg.id,
                                             isContextMenuFocused: isMenuFocused,
                                             palette: palette,
@@ -750,8 +909,21 @@ struct SideChatPanelView: View {
                                             onEdit: {
                                                 startEditing(msg)
                                             },
+                                            onPin: {
+                                                let nextPin = (store.pinnedMessageId == msg.id) ? nil : msg.id
+                                                store.pinChatMessage(messageId: nextPin)
+                                            },
+                                            onDelete: isOwn ? {
+                                                store.deleteChatMessage(messageId: msg.id)
+                                            } : nil,
                                             onJumpToReply: { targetId in
                                                 jumpToMessage(id: targetId, proxy: proxy)
+                                            },
+                                            onSeekTimecode: { seconds in
+                                                store.seekToTimecode(seconds: seconds)
+                                            },
+                                            onOpenMediaURL: { rawURL in
+                                                _ = store.loadOrEnqueueDroppedURL(rawURL, enqueueIfPlaying: true)
                                             }
                                         )
                                         .opacity(isMenuDimmed ? 0.42 : 1.0)
@@ -914,6 +1086,35 @@ struct SideChatPanelView: View {
             }
 
             VStack(spacing: 0) {
+                if !emojiShortcodeMatches.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(emojiShortcodeMatches, id: \.code) { item in
+                                Button {
+                                    applyEmojiShortcode(item.emoji)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(item.emoji)
+                                            .font(.system(size: 14))
+                                        Text(":\(item.code):")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(palette.secondary)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule()
+                                            .fill(palette.surfaceMuted)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
                 if let banner = activeComposerBanner {
                     composerBanner(banner)
                         .transition(
@@ -928,8 +1129,9 @@ struct SideChatPanelView: View {
             .clipped()
             .zIndex(0)
             .animation(Self.composerBannerAnimation, value: activeComposerBanner != nil)
+            .animation(.easeOut(duration: 0.14), value: emojiShortcodeMatches.count)
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .bottom, spacing: 6) {
                 Button {
                     if let anchorView = emojiButtonAnchor.view {
                         ComposerEmojiPanelPresenter.shared.toggle(
@@ -953,6 +1155,38 @@ struct SideChatPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .help("эмодзи")
+                .accessibilityLabel("выбрать эмодзи")
+
+                if store.hasActiveMedia {
+                    Button {
+                        let tc = store.formattedCurrentTimecode()
+                        if store.chatDraftText.isEmpty || store.chatDraftText.last?.isWhitespace == true {
+                            store.chatDraftText += tc + " "
+                        } else {
+                            store.chatDraftText += " " + tc + " "
+                        }
+                        isDraftFocused = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(store.formattedCurrentTimecode())
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        }
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(palette.accentSoft)
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("t", modifiers: .command)
+                    .help("вставить текущий таймкод \(store.formattedCurrentTimecode()) (⌘T)")
+                    .accessibilityLabel("вставить текущий таймкод")
+                }
 
                 TextField(
                     store.chatEditingMessage != nil ? "изменить сообщение..." : "написать сообщение...",
@@ -965,6 +1199,12 @@ struct SideChatPanelView: View {
                     .lineLimit(1...5)
                     .padding(.vertical, 4)
                     .focused($isDraftFocused)
+                    .onChange(of: store.chatDraftText) { _, newValue in
+                        if store.chatEditingMessage == nil {
+                            let active = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            store.notifyLocalTyping(active: active)
+                        }
+                    }
                     .onSubmit {
                         sendDraft()
                     }
@@ -1008,6 +1248,7 @@ struct SideChatPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
+                .accessibilityLabel(store.chatEditingMessage != nil ? "сохранить правку" : "отправить сообщение")
                 .animation(.spring(response: 0.22, dampingFraction: 0.78), value: canSend)
                 .animation(.spring(response: 0.22, dampingFraction: 0.82), value: store.chatEditingMessage != nil)
             }
@@ -1037,6 +1278,151 @@ struct SideChatPanelView: View {
                     markVisibleMessagesRead()
                 }
             }
+        }
+    }
+
+    private func chatSearchBar(proxy: ScrollViewProxy) -> some View {
+        let matches = searchMatchingMessageIDs
+        let clampedIndex = matches.isEmpty ? 0 : min(max(searchMatchIndex, 0), matches.count - 1)
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.secondary)
+
+                TextField("поиск по чату...", text: $searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.foreground)
+                    .focused($isSearchFocused)
+                    .onChange(of: searchQuery) { _, _ in
+                        let ids = searchMatchingMessageIDs
+                        searchMatchIndex = max(0, ids.count - 1)
+                        if let target = ids.last {
+                            jumpToMessage(id: target, proxy: proxy)
+                        }
+                    }
+                    .onSubmit {
+                        navigateSearch(delta: -1, proxy: proxy)
+                    }
+                    .onKeyPress(.escape) {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isSearchPresented = false
+                            searchQuery = ""
+                            searchMatchIndex = 0
+                        }
+                        return .handled
+                    }
+
+                if !searchQuery.isEmpty {
+                    Text(matches.isEmpty ? "0" : "\(clampedIndex + 1)/\(matches.count)")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(palette.secondary)
+
+                    Button {
+                        navigateSearch(delta: -1, proxy: proxy)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(matches.isEmpty ? palette.secondary.opacity(0.4) : palette.secondary)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(matches.isEmpty)
+                    .accessibilityLabel("предыдущее совпадение")
+
+                    Button {
+                        navigateSearch(delta: 1, proxy: proxy)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(matches.isEmpty ? palette.secondary.opacity(0.4) : palette.secondary)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(matches.isEmpty)
+                    .accessibilityLabel("следующее совпадение")
+                }
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        isSearchPresented = false
+                        searchQuery = ""
+                        searchMatchIndex = 0
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("закрыть поиск")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(palette.surfaceMuted.opacity(0.55))
+
+            Rectangle()
+                .fill(palette.divider)
+                .frame(height: 1)
+        }
+    }
+
+    private func navigateSearch(delta: Int, proxy: ScrollViewProxy) {
+        let matches = searchMatchingMessageIDs
+        guard !matches.isEmpty else { return }
+        let next = (searchMatchIndex + delta + matches.count) % matches.count
+        searchMatchIndex = next
+        jumpToMessage(id: matches[next], proxy: proxy)
+    }
+
+    private func pinnedMessageBar(_ pinned: ChatMessage, proxy: ScrollViewProxy) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(palette.accent)
+                    .frame(width: 2.5, height: 24)
+
+                Button {
+                    jumpToMessage(id: pinned.id, proxy: proxy)
+                } label: {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("закреплено · \(pinned.user.id == store.userId ? "ты" : pinned.user.name)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                        Text(ChatMessageTextHelper.plainTextWithoutSpoilers(pinned.text))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.foreground.opacity(0.82))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("перейти к закреплённому сообщению")
+
+                Button {
+                    store.pinChatMessage(messageId: nil)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("открепить")
+                .accessibilityLabel("открепить сообщение")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(palette.surface.opacity(0.65))
+
+            Rectangle()
+                .fill(palette.divider)
+                .frame(height: 1)
         }
     }
 
@@ -1484,13 +1870,19 @@ private struct ChatMessageBubbleRow: View {
     let visualStyle: VisualStyle
     let currentUserId: String
     let quickReactionEmoji: String
+    let isPinned: Bool
+    let hasActiveMedia: Bool
     let isHighlighted: Bool
     let isContextMenuFocused: Bool
     let palette: AppPalette
     let onToggleReaction: (String) -> Void
     let onReply: () -> Void
     let onEdit: () -> Void
+    let onPin: () -> Void
+    let onDelete: (() -> Void)?
     let onJumpToReply: (String) -> Void
+    let onSeekTimecode: (Double) -> Void
+    let onOpenMediaURL: (String) -> Void
 
     @State private var bubbleAnchorBox = MessageBubbleAnchorBox()
 
@@ -1706,6 +2098,13 @@ private struct ChatMessageBubbleRow: View {
                 triggerReactionFeedback(emoji: nil, added: false)
             }
         }
+        .overlay(alignment: isOwn ? .leading : .trailing) {
+            if isRowHovered && !isContextMenuFocused {
+                hoverQuickActionsPill
+                    .padding(.horizontal, 4)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.14)) {
                 isRowHovered = hovering
@@ -1743,11 +2142,14 @@ private struct ChatMessageBubbleRow: View {
                 request: ChatContextMenuRequest(
                     message: message,
                     isOwn: isOwn,
+                    isPinned: isPinned,
                     currentUserId: currentUserId,
                     colorScheme: colorScheme,
                     onToggleReaction: onToggleReaction,
                     onReply: onReply,
                     onEdit: onEdit,
+                    onPin: onPin,
+                    onDelete: onDelete,
                     onCopy: {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(
@@ -1760,6 +2162,63 @@ private struct ChatMessageBubbleRow: View {
                 in: window
             )
         }
+    }
+
+    private var hoverQuickActionsPill: some View {
+        HStack(spacing: 2) {
+            Button {
+                if canToggle(quickReactionEmoji) {
+                    onToggleReaction(quickReactionEmoji)
+                }
+            } label: {
+                Text(quickReactionEmoji)
+                    .font(.system(size: 11))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("быстрая реакция")
+            .accessibilityLabel("быстрая реакция")
+
+            Button {
+                onReply()
+            } label: {
+                Image(systemName: "arrowshape.turn.up.left")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("ответить")
+            .accessibilityLabel("ответить на сообщение")
+
+            if isOwn {
+                Button {
+                    onEdit()
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("редактировать")
+                .accessibilityLabel("редактировать сообщение")
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(
+            Capsule()
+                .fill(palette.surface.opacity(0.94))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(palette.border, lineWidth: 0.7)
+                )
+        )
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.25 : 0.08), radius: 5, y: 2)
     }
 
     private var plainRow: some View {
@@ -1792,7 +2251,10 @@ private struct ChatMessageBubbleRow: View {
                             text: message.text,
                             foreground: palette.foreground.opacity(isOwn ? 0.88 : 0.96),
                             insideOwnBubble: false,
-                            palette: palette
+                            hasActiveMedia: hasActiveMedia,
+                            palette: palette,
+                            onSeekTimecode: onSeekTimecode,
+                            onOpenMediaURL: onOpenMediaURL
                         )
 
                         Spacer(minLength: 4)
@@ -1872,7 +2334,10 @@ private struct ChatMessageBubbleRow: View {
                         text: message.text,
                         foreground: isOwn ? palette.ownBubbleFg : palette.foreground,
                         insideOwnBubble: isOwn,
-                        palette: palette
+                        hasActiveMedia: hasActiveMedia,
+                        palette: palette,
+                        onSeekTimecode: onSeekTimecode,
+                        onOpenMediaURL: onOpenMediaURL
                     )
 
                     metaRow(insideOwnBubble: isOwn)
@@ -2093,56 +2558,183 @@ private struct ChatMessageContentText: View {
     let text: String
     let foreground: Color
     let insideOwnBubble: Bool
+    let hasActiveMedia: Bool
     let palette: AppPalette
+    let onSeekTimecode: (Double) -> Void
+    let onOpenMediaURL: (String) -> Void
 
     @State private var revealedIDs: Set<Int> = []
 
+    private var linkTint: Color {
+        insideOwnBubble ? Color.white : palette.accent
+    }
+
+    private func richText(_ raw: String) -> Text {
+        let attributed = ChatRichTextBuilder.attributedString(
+            from: raw,
+            linkColor: linkTint,
+            enableTimecodes: hasActiveMedia
+        )
+        return Text(attributed)
+            .font(.system(size: 13))
+            .foregroundStyle(foreground)
+    }
+
     var body: some View {
-        if let segments = ChatMessageTextHelper.parseSpoilers(in: text) {
-            if segments.count == 1, let only = segments.first {
-                SpoilerSpanView(
-                    text: only.text,
-                    foreground: foreground,
-                    insideOwnBubble: insideOwnBubble,
-                    palette: palette,
-                    isRevealed: revealedIDs.contains(only.id)
-                ) {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
-                        _ = revealedIDs.insert(only.id)
-                    }
-                }
-            } else {
-                InlineSpoilerFlowLayout(spacing: 0, lineSpacing: 2) {
-                    ForEach(segments) { seg in
-                        if seg.isSpoiler {
-                            SpoilerSpanView(
-                                text: seg.text,
-                                foreground: foreground,
-                                insideOwnBubble: insideOwnBubble,
-                                palette: palette,
-                                isRevealed: revealedIDs.contains(seg.id)
-                            ) {
-                                withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
-                                    _ = revealedIDs.insert(seg.id)
-                                }
-                            }
-                        } else {
-                            Text(seg.text)
-                                .font(.system(size: 13))
-                                .lineSpacing(1.5)
-                                .foregroundStyle(foreground)
+        Group {
+            if let segments = ChatMessageTextHelper.parseSpoilers(in: text) {
+                if segments.count == 1, let only = segments.first {
+                    SpoilerSpanView(
+                        text: only.text,
+                        foreground: foreground,
+                        insideOwnBubble: insideOwnBubble,
+                        palette: palette,
+                        isRevealed: revealedIDs.contains(only.id)
+                    ) {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                            _ = revealedIDs.insert(only.id)
                         }
                     }
+                } else {
+                    InlineSpoilerFlowLayout(spacing: 0, lineSpacing: 2) {
+                        ForEach(segments) { seg in
+                            if seg.isSpoiler {
+                                SpoilerSpanView(
+                                    text: seg.text,
+                                    foreground: foreground,
+                                    insideOwnBubble: insideOwnBubble,
+                                    palette: palette,
+                                    isRevealed: revealedIDs.contains(seg.id)
+                                ) {
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                                        _ = revealedIDs.insert(seg.id)
+                                    }
+                                }
+                            } else {
+                                richText(seg.text)
+                                    .lineSpacing(1.5)
+                            }
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                richText(text)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-        } else {
-            Text(text)
-                .font(.system(size: 13))
-                .lineSpacing(1.5)
-                .foregroundStyle(foreground)
-                .fixedSize(horizontal: false, vertical: true)
         }
+        .textSelection(.enabled)
+        .environment(\.openURL, OpenURLAction { url in
+            if url.scheme == "us-seek", let sec = Double(url.host ?? "") {
+                onSeekTimecode(sec)
+                return .handled
+            }
+            if url.scheme == "us-media",
+               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let raw = comps.queryItems?.first(where: { $0.name == "u" })?.value {
+                onOpenMediaURL(raw)
+                return .handled
+            }
+            return .systemAction
+        })
+    }
+}
+
+private enum ChatEmojiShortcodes {
+    static let all: [(code: String, emoji: String)] = [
+        ("fire", "🔥"), ("heart", "❤️"), ("love", "😍"), ("laugh", "😂"),
+        ("cry", "😭"), ("sad", "😢"), ("ok", "👌"), ("clap", "👏"),
+        ("popcorn", "🍿"), ("100", "💯"), ("eyes", "👀"), ("party", "🎉"),
+        ("thinking", "🤔"), ("skull", "💀"), ("thumbsup", "👍"), ("star", "⭐"),
+        ("moon", "🌙"), ("cat", "🐱"), ("wow", "😮"), ("wink", "😉"),
+        ("shrug", "🤷"), ("pray", "🙏"), ("rocket", "🚀"), ("sparkles", "✨"),
+    ]
+
+    static func matches(for query: String) -> [(code: String, emoji: String)] {
+        let q = query.lowercased()
+        return all.filter { $0.code.hasPrefix(q) || $0.code.contains(q) }.prefix(6).map { $0 }
+    }
+}
+
+private enum ChatRichTextBuilder {
+    private static let urlRegex = try? NSRegularExpression(
+        pattern: #"https?://[^\s<>()\[\]]+"#,
+        options: [.caseInsensitive]
+    )
+    private static let timecodeRegex = try? NSRegularExpression(
+        pattern: #"(?<![\w:])(?:(\d{1,2}):)?([0-5]?\d):([0-5]\d)(?![\w:])"#
+    )
+
+    static func attributedString(
+        from raw: String,
+        linkColor: Color,
+        enableTimecodes: Bool
+    ) -> AttributedString {
+        var result: AttributedString
+        if let parsed = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            result = parsed
+        } else {
+            result = AttributedString(raw)
+        }
+
+        let plain = String(result.characters)
+        let nsRange = NSRange(plain.startIndex..<plain.endIndex, in: plain)
+
+        if let urlRegex {
+            for match in urlRegex.matches(in: plain, range: nsRange) {
+                guard let range = Range(match.range, in: plain) else { continue }
+                var urlStr = String(plain[range])
+                while let last = urlStr.last, ".,!?;:".contains(last) {
+                    urlStr.removeLast()
+                }
+                guard let attrRange = Range(match.range, in: result) else { continue }
+                if MediaURLParser.parse(urlStr) != nil {
+                    var comps = URLComponents()
+                    comps.scheme = "us-media"
+                    comps.host = "open"
+                    comps.queryItems = [URLQueryItem(name: "u", value: urlStr)]
+                    if let target = comps.url {
+                        result[attrRange].link = target
+                        result[attrRange].foregroundColor = linkColor
+                        result[attrRange].underlineStyle = .single
+                    }
+                } else if let target = URL(string: urlStr) {
+                    result[attrRange].link = target
+                    result[attrRange].foregroundColor = linkColor
+                    result[attrRange].underlineStyle = .single
+                }
+            }
+        }
+
+        if enableTimecodes, let timecodeRegex {
+            for match in timecodeRegex.matches(in: plain, range: nsRange) {
+                guard let attrRange = Range(match.range, in: result),
+                      result[attrRange].link == nil else { continue }
+                let hours: Int
+                if match.range(at: 1).location != NSNotFound,
+                   let r1 = Range(match.range(at: 1), in: plain) {
+                    hours = Int(plain[r1]) ?? 0
+                } else {
+                    hours = 0
+                }
+                guard let r2 = Range(match.range(at: 2), in: plain),
+                      let r3 = Range(match.range(at: 3), in: plain),
+                      let mins = Int(plain[r2]),
+                      let secs = Int(plain[r3]) else { continue }
+                let totalSeconds = hours * 3600 + mins * 60 + secs
+                if let target = URL(string: "us-seek://\(totalSeconds)") {
+                    result[attrRange].link = target
+                    result[attrRange].foregroundColor = linkColor
+                    result[attrRange].underlineStyle = .single
+                }
+            }
+        }
+
+        return result
     }
 }
 

@@ -519,11 +519,14 @@ struct MessageBubbleAnchorView: NSViewRepresentable {
 struct ChatContextMenuRequest {
     let message: ChatMessage
     let isOwn: Bool
+    let isPinned: Bool
     let currentUserId: String
     let colorScheme: ColorScheme
     let onToggleReaction: (String) -> Void
     let onReply: () -> Void
     let onEdit: () -> Void
+    let onPin: () -> Void
+    let onDelete: (() -> Void)?
     let onCopy: () -> Void
 }
 
@@ -945,12 +948,33 @@ private struct ChatContextMenuPopupView: View {
                 }
 
                 actionRow(
+                    id: "pin",
+                    title: request.isPinned ? "открепить" : "закрепить",
+                    systemImage: request.isPinned ? "pin.slash" : "pin"
+                ) {
+                    request.onPin()
+                    onDismiss()
+                }
+
+                actionRow(
                     id: "copy",
                     title: "копировать",
                     systemImage: "doc.on.doc"
                 ) {
                     request.onCopy()
                     onDismiss()
+                }
+
+                if request.isOwn, let onDelete = request.onDelete {
+                    actionRow(
+                        id: "delete",
+                        title: "удалить",
+                        systemImage: "trash",
+                        isDestructive: true
+                    ) {
+                        onDelete()
+                        onDismiss()
+                    }
                 }
             }
             .padding(6)
@@ -1125,18 +1149,23 @@ private struct ChatContextMenuPopupView: View {
         id: String,
         title: String,
         systemImage: String,
+        isDestructive: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         let isHovered = hoveredAction == id
+        let fgColor: Color = isDestructive ? AppPalette.danger : palette.foreground
+        let iconColor: Color = isDestructive
+            ? AppPalette.danger
+            : (isHovered ? palette.foreground : palette.secondary)
         return Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: systemImage)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(isHovered ? palette.foreground : palette.secondary)
+                    .foregroundStyle(iconColor)
                     .frame(width: 18, alignment: .center)
                 Text(title)
                     .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(palette.foreground)
+                    .foregroundStyle(fgColor)
                 Spacer()
             }
             .padding(.horizontal, 10)

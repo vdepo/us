@@ -31,6 +31,11 @@ struct DraggableOverlayAnchor<Content: View>: View {
     @State private var dragTranslation: CGSize = .zero
     @State private var isDragging: Bool = false
     @State private var contentSize: CGSize = .zero
+    @State private var snappedGuideX: CGFloat? = nil
+    @State private var snappedGuideY: CGFloat? = nil
+    @State private var lastSnapKey: String = ""
+
+    private var snapThreshold: CGFloat { 14 }
 
     init(
         normalizedPosition: Binding<RoomStore.NormalizedPosition?>,
@@ -60,16 +65,40 @@ struct DraggableOverlayAnchor<Content: View>: View {
                 let halfH = contentSize.height > 1 ? contentSize.height / 2 : edgeMargin.height
                 let bounds = resolvedBounds(in: size, halfW: halfW, halfH: halfH)
                 let basePoint = resolvedCenter(in: bounds)
-                let clampedX = min(max(bounds.minX, basePoint.x + dragTranslation.width), bounds.maxX)
-                let clampedY = min(max(bounds.minY, basePoint.y + dragTranslation.height), bounds.maxY)
+                let rawX = min(max(bounds.minX, basePoint.x + dragTranslation.width), bounds.maxX)
+                let rawY = min(max(bounds.minY, basePoint.y + dragTranslation.height), bounds.maxY)
+                let snapped = isDragging ? snapPoint(x: rawX, y: rawY, in: bounds) : (rawX, rawY, nil as CGFloat?, nil as CGFloat?, "")
+                let clampedX = snapped.0
+                let clampedY = snapped.1
                 let labelBelow = (clampedY - halfH) < (safeInsets.top + 24)
 
-                pillContent(
-                    labelBelow: labelBelow,
-                    bounds: bounds,
-                    basePoint: basePoint
-                )
-                .position(x: clampedX, y: clampedY)
+                ZStack {
+                    if isEditing && isDragging {
+                        if let gx = snappedGuideX {
+                            Path { p in
+                                p.move(to: CGPoint(x: gx, y: safeInsets.top))
+                                p.addLine(to: CGPoint(x: gx, y: size.height - safeInsets.bottom))
+                            }
+                            .stroke(AppPalette.accent.opacity(0.65), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                            .allowsHitTesting(false)
+                        }
+                        if let gy = snappedGuideY {
+                            Path { p in
+                                p.move(to: CGPoint(x: safeInsets.leading, y: gy))
+                                p.addLine(to: CGPoint(x: size.width - safeInsets.trailing, y: gy))
+                            }
+                            .stroke(AppPalette.accent.opacity(0.65), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                            .allowsHitTesting(false)
+                        }
+                    }
+
+                    pillContent(
+                        labelBelow: labelBelow,
+                        bounds: bounds,
+                        basePoint: basePoint
+                    )
+                    .position(x: clampedX, y: clampedY)
+                }
             } else {
                 measuredContent
                     .padding(safeInsets)
@@ -86,6 +115,9 @@ struct DraggableOverlayAnchor<Content: View>: View {
             if !editing {
                 isDragging = false
                 dragTranslation = .zero
+                snappedGuideX = nil
+                snappedGuideY = nil
+                lastSnapKey = ""
             }
         }
     }
@@ -141,12 +173,29 @@ struct DraggableOverlayAnchor<Content: View>: View {
                         .onChanged { value in
                             isDragging = true
                             dragTranslation = value.translation
+                            let rawX = min(max(bounds.minX, basePoint.x + value.translation.width), bounds.maxX)
+                            let rawY = min(max(bounds.minY, basePoint.y + value.translation.height), bounds.maxY)
+                            let res = snapPoint(x: rawX, y: rawY, in: bounds)
+                            snappedGuideX = res.2
+                            snappedGuideY = res.3
+                            if res.4 != lastSnapKey {
+                                if !res.4.isEmpty {
+                                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                                }
+                                lastSnapKey = res.4
+                            }
                         }
                         .onEnded { value in
                             isDragging = false
-                            let finalX = min(max(bounds.minX, basePoint.x + value.translation.width), bounds.maxX)
-                            let finalY = min(max(bounds.minY, basePoint.y + value.translation.height), bounds.maxY)
+                            let rawX = min(max(bounds.minX, basePoint.x + value.translation.width), bounds.maxX)
+                            let rawY = min(max(bounds.minY, basePoint.y + value.translation.height), bounds.maxY)
+                            let res = snapPoint(x: rawX, y: rawY, in: bounds)
+                            let finalX = res.0
+                            let finalY = res.1
                             dragTranslation = .zero
+                            snappedGuideX = nil
+                            snappedGuideY = nil
+                            lastSnapKey = ""
                             let spanX = bounds.maxX - bounds.minX
                             let spanY = bounds.maxY - bounds.minY
                             let nx = spanX > 1 ? Double((finalX - bounds.minX) / spanX) : 0.5
@@ -160,6 +209,39 @@ struct DraggableOverlayAnchor<Content: View>: View {
         } else {
             measuredContent
         }
+    }
+
+    private func snapPoint(
+        x: CGFloat,
+        y: CGFloat,
+        in bounds: SafeBounds
+    ) -> (CGFloat, CGFloat, CGFloat?, CGFloat?, String) {
+        let midX = (bounds.minX + bounds.maxX) * 0.5
+        let midY = (bounds.minY + bounds.maxY) * 0.5
+        let xTargets: [(CGFloat, String)] = [(bounds.minX, "L"), (midX, "CX"), (bounds.maxX, "R")]
+        let yTargets: [(CGFloat, String)] = [(bounds.minY, "T"), (midY, "CY"), (bounds.maxY, "B")]
+
+        var outX = x
+        var guideX: CGFloat? = nil
+        var keyX = ""
+        for (target, label) in xTargets where abs(x - target) <= snapThreshold {
+            outX = target
+            guideX = target
+            keyX = label
+            break
+        }
+
+        var outY = y
+        var guideY: CGFloat? = nil
+        var keyY = ""
+        for (target, label) in yTargets where abs(y - target) <= snapThreshold {
+            outY = target
+            guideY = target
+            keyY = label
+            break
+        }
+
+        return (outX, outY, guideX, guideY, keyX + keyY)
     }
 
     private func resolvedBounds(in size: CGSize, halfW: CGFloat, halfH: CGFloat) -> SafeBounds {
@@ -225,16 +307,21 @@ struct DraggableOverlayAnchor<Content: View>: View {
 
 struct LayoutEditBanner: View {
     @Bindable var store: RoomStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var palette: AppPalette {
+        AppPalette(colorScheme: colorScheme)
+    }
 
     private var titleRow: some View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(AppPalette.accent)
+                .foregroundStyle(palette.accent)
 
             Text("перетащи таблетки куда удобно")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(palette.foreground)
                 .lineLimit(1)
         }
     }
@@ -253,10 +340,10 @@ struct LayoutEditBanner: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                 }
-                .foregroundStyle(.white.opacity(0.92))
+                .foregroundStyle(palette.foreground.opacity(0.92))
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(Capsule().fill(Color.white.opacity(0.14)))
+                .background(Capsule().fill(palette.surfaceMuted))
             }
             .buttonStyle(.plain)
 
@@ -267,11 +354,11 @@ struct LayoutEditBanner: View {
             } label: {
                 Text("сбросить")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(palette.secondary)
                     .lineLimit(1)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
-                    .background(Capsule().fill(Color.white.opacity(0.12)))
+                    .background(Capsule().fill(palette.surfaceMuted))
             }
             .buttonStyle(.plain)
 
@@ -286,7 +373,7 @@ struct LayoutEditBanner: View {
                     .lineLimit(1)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
-                    .background(Capsule().fill(AppPalette.accentGradient))
+                    .background(Capsule().fill(palette.accentGradient))
             }
             .buttonStyle(.plain)
         }
@@ -298,7 +385,7 @@ struct LayoutEditBanner: View {
                 titleRow
                 Divider()
                     .frame(height: 14)
-                    .overlay(Color.white.opacity(0.2))
+                    .overlay(palette.divider)
                 actionButtons
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -312,10 +399,10 @@ struct LayoutEditBanner: View {
         .padding(.vertical, 8)
         .background(
             Capsule()
-                .fill(Color.black.opacity(0.82))
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                .fill(palette.surface.opacity(0.94))
+                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
         )
-        .shadow(color: Color.black.opacity(0.42), radius: 14, y: 6)
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.42 : 0.16), radius: 14, y: 6)
     }
 }
 

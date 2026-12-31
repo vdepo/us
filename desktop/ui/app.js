@@ -245,20 +245,127 @@
     }
   }
 
+  let chatReplyTo = null;
+  let chatEditing = null;
+
+  function renderChatModeBanner() {
+    let banner = document.getElementById("chat-mode-banner");
+    const form = $("chat-form");
+    if (!form) return;
+    if (!chatReplyTo && !chatEditing) {
+      if (banner) banner.remove();
+      return;
+    }
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = "chat-mode-banner";
+      banner.className = "chat-mode-banner";
+      form.parentNode.insertBefore(banner, form);
+    }
+    banner.textContent = "";
+    const info = document.createElement("span");
+    info.className = "chat-mode-text";
+    if (chatEditing) {
+      info.textContent = `редактирование: ${chatEditing.text}`;
+    } else if (chatReplyTo) {
+      info.textContent = `ответ ${chatReplyTo.user?.name || "guest"}: ${chatReplyTo.text}`;
+    }
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "msg-act-btn";
+    cancelBtn.textContent = "✕";
+    cancelBtn.onclick = () => {
+      chatReplyTo = null;
+      chatEditing = null;
+      renderChatModeBanner();
+    };
+    banner.append(info, cancelBtn);
+  }
+
+  function renderMessageText(container, rawText) {
+    container.textContent = "";
+    const text = String(rawText || "");
+    const parts = text.split(/(\|\|[^|]+\|\|)/g);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.startsWith("||") && part.endsWith("||") && part.length > 4) {
+        const sp = document.createElement("span");
+        sp.className = "msg-spoiler";
+        sp.textContent = part.slice(2, -2);
+        sp.title = "нажми чтобы открыть спойлер";
+        sp.onclick = () => sp.classList.add("revealed");
+        container.appendChild(sp);
+      } else {
+        container.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+
   function createChatMessageEl(m) {
     const el = document.createElement("div");
     el.className = "msg";
     if (m.id) el.dataset.msgId = m.id;
+    const isOwn = m.user && m.user.id === state.cfg.userId;
 
     const head = document.createElement("div");
     head.className = "msg-head";
     const timeStr = m.ts ? new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-    head.innerHTML = `<strong></strong><span>${timeStr}</span>`;
+    const editedMark = m.editedAt ? " · изм." : "";
+    head.innerHTML = `<strong></strong><span>${timeStr}${editedMark}</span>`;
     head.querySelector("strong").textContent = m.user?.name || "guest";
+
+    const actions = document.createElement("span");
+    actions.className = "msg-actions";
+    const replyBtn = document.createElement("button");
+    replyBtn.type = "button";
+    replyBtn.className = "msg-act-btn";
+    replyBtn.textContent = "↩";
+    replyBtn.title = "ответить";
+    replyBtn.onclick = () => {
+      chatEditing = null;
+      chatReplyTo = m;
+      renderChatModeBanner();
+      $("chat-input").focus();
+    };
+    actions.appendChild(replyBtn);
+
+    if (isOwn && m.id) {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "msg-act-btn";
+      editBtn.textContent = "✎";
+      editBtn.title = "редактировать";
+      editBtn.onclick = () => {
+        chatReplyTo = null;
+        chatEditing = m;
+        $("chat-input").value = m.text || "";
+        renderChatModeBanner();
+        $("chat-input").focus();
+      };
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "msg-act-btn";
+      delBtn.textContent = "✕";
+      delBtn.title = "удалить";
+      delBtn.onclick = () => sendWS({ type: "chat_delete", messageId: m.id });
+      actions.append(editBtn, delBtn);
+    }
+    head.appendChild(actions);
+
+    if (m.replyTo) {
+      const quote = document.createElement("div");
+      quote.className = "msg-reply";
+      const author = document.createElement("strong");
+      author.textContent = m.replyTo.author || "";
+      const preview = document.createElement("span");
+      preview.textContent = ` ${m.replyTo.text || ""}`;
+      quote.append(author, preview);
+      el.appendChild(quote);
+    }
 
     const body = document.createElement("div");
     body.className = "msg-text";
-    body.textContent = m.text || "";
+    renderMessageText(body, m.text);
 
     const reacts = document.createElement("div");
     reacts.className = "msg-reacts";
@@ -434,6 +541,25 @@
         }
         break;
       }
+      case "chat_edit": {
+        const target = state.room.messages.find((m) => m.id === msg.messageId);
+        if (target && typeof msg.text === "string") {
+          target.text = msg.text;
+          if (msg.editedAt) target.editedAt = msg.editedAt;
+          renderChat();
+        }
+        break;
+      }
+      case "chat_delete": {
+        if (msg.messageId) {
+          state.room.messages = state.room.messages.filter((m) => m.id !== msg.messageId);
+          if (chatReplyTo && chatReplyTo.id === msg.messageId) chatReplyTo = null;
+          if (chatEditing && chatEditing.id === msg.messageId) chatEditing = null;
+          renderChatModeBanner();
+          renderChat();
+        }
+        break;
+      }
       case "queue_state":
         state.room.queue = msg.queue || [];
         renderQueue();
@@ -591,7 +717,18 @@
     e.preventDefault();
     const text = $("chat-input").value.trim();
     if (!text) return;
-    sendWS({ type: "chat_send", text });
+    if (chatEditing) {
+      sendWS({ type: "chat_edit", messageId: chatEditing.id, text });
+      chatEditing = null;
+    } else {
+      sendWS({
+        type: "chat_send",
+        text,
+        replyToId: chatReplyTo ? chatReplyTo.id : undefined,
+      });
+      chatReplyTo = null;
+    }
+    renderChatModeBanner();
     $("chat-input").value = "";
   });
 

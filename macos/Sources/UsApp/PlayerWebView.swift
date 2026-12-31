@@ -259,6 +259,37 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         }
     }
 
+    func seekTo(seconds: Double) {
+        guard let webView, seconds.isFinite else { return }
+        let target = max(0, seconds)
+        switch mode {
+        case .directSite:
+            let js = """
+            (function(){
+              if (window.__usDirectAPI && typeof window.__usDirectAPI.seekTo === 'function') {
+                window.__usDirectAPI.seekTo(\(target));
+                return;
+              }
+              var v = document.querySelector('video');
+              if (!v) return;
+              var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
+              v.currentTime = Math.max(0, Math.min(dur, \(target)));
+            })();
+            """
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        case .serverPlayer:
+            let js = """
+            (function(){
+              var v = document.querySelector('video');
+              if (!v) return;
+              var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
+              v.currentTime = Math.max(0, Math.min(dur, \(target)));
+            })();
+            """
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
     func toggleMute() {
         guard let webView else { return }
         switch mode {

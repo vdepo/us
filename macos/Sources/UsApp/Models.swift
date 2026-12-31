@@ -144,10 +144,72 @@ struct FloatingVideoReaction: Identifiable, Equatable, Sendable {
     let id: UUID
     let emoji: String
     let senderName: String
+    let senderId: String
     let xFraction: Double
     let driftX: Double
+    let swayAmplitude: Double
+    let rotationDegrees: Double
     let scale: Double
     let createdAt: Date
+
+    init(
+        id: UUID,
+        emoji: String,
+        senderName: String,
+        senderId: String = "",
+        xFraction: Double,
+        driftX: Double,
+        swayAmplitude: Double = 14,
+        rotationDegrees: Double = 0,
+        scale: Double,
+        createdAt: Date
+    ) {
+        self.id = id
+        self.emoji = emoji
+        self.senderName = senderName
+        self.senderId = senderId
+        self.xFraction = xFraction
+        self.driftX = driftX
+        self.swayAmplitude = swayAmplitude
+        self.rotationDegrees = rotationDegrees
+        self.scale = scale
+        self.createdAt = createdAt
+    }
+}
+
+struct ReactionComboBadge: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let emoji: String
+    let count: Int
+    let isTogether: Bool
+}
+
+struct CenterHUDNotice: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let icon: String
+    let title: String
+    let detail: String?
+    let avatar: String?
+    let actorName: String?
+    let tone: CinemaToastTone
+
+    init(
+        id: UUID = UUID(),
+        icon: String,
+        title: String,
+        detail: String? = nil,
+        avatar: String? = nil,
+        actorName: String? = nil,
+        tone: CinemaToastTone = .neutral
+    ) {
+        self.id = id
+        self.icon = icon
+        self.title = title
+        self.detail = detail
+        self.avatar = avatar
+        self.actorName = actorName
+        self.tone = tone
+    }
 }
 
 struct RoomSnapshot: Codable, Sendable {
@@ -163,6 +225,7 @@ struct RoomSnapshot: Codable, Sendable {
     var users: [UserProfile]
     var messages: [ChatMessage]
     var queue: [QueueItem]?
+    var pinnedMessageId: String?
 }
 
 struct OutgoingWSMessage: Encodable, Sendable {
@@ -184,6 +247,7 @@ struct OutgoingWSMessage: Encodable, Sendable {
     var replyToId: String?
     var messageId: String?
     var emoji: String?
+    var typing: Bool?
 }
 
 struct IncomingWSMessage: Decodable, Sendable {
@@ -209,6 +273,7 @@ struct IncomingWSMessage: Decodable, Sendable {
     var reactions: [String: [String]]?
     var queue: [QueueItem]?
     var emoji: String?
+    var typing: Bool?
 }
 
 enum SyncStatus: Equatable, Sendable {

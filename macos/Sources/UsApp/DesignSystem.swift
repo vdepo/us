@@ -671,8 +671,10 @@ struct PartnerStickerBadge: View {
     let isPartner: Bool
     let angle: Double
     let isDark: Bool
+    var onTap: (() -> Void)? = nil
 
     @State private var isHovered = false
+    @State private var wavePulse = false
 
     private var tintBg: Color {
         if isDark {
@@ -682,16 +684,22 @@ struct PartnerStickerBadge: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        let badge = HStack(spacing: 6) {
             AvatarView(avatar: user.avatar, name: user.name, size: 20, showPulse: false)
             Text(user.name)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(isDark ? Color.white.opacity(0.92) : Color(hex: 0x1A1A1A))
                 .lineLimit(1)
             if isPartner {
-                Circle()
-                    .fill(AppPalette.success)
-                    .frame(width: 6, height: 6)
+                if wavePulse {
+                    Text("👋")
+                        .font(.system(size: 11))
+                        .transition(.scale.combined(with: .opacity))
+                } else {
+                    Circle()
+                        .fill(AppPalette.success)
+                        .frame(width: 6, height: 6)
+                }
             }
         }
         .padding(.leading, 5)
@@ -706,11 +714,138 @@ struct PartnerStickerBadge: View {
                 )
         )
         .shadow(color: Color.black.opacity(isDark ? 0.34 : 0.12), radius: isHovered ? 12 : 7, x: 0, y: isHovered ? 6 : 3)
-        .rotationEffect(.degrees(isHovered ? 0 : angle))
-        .scaleEffect(isHovered ? 1.05 : 1.0)
+        .rotationEffect(.degrees(wavePulse ? (angle > 0 ? 7 : -7) : (isHovered ? 0 : angle)))
+        .scaleEffect(wavePulse ? 1.12 : (isHovered ? 1.05 : 1.0))
         .offset(y: isHovered ? -2 : 0)
+        .animation(.spring(response: 0.26, dampingFraction: 0.68), value: wavePulse)
         .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isHovered)
         .onHover { isHovered = $0 }
+
+        if let onTap {
+            Button {
+                onTap()
+                wavePulse = true
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(650))
+                    wavePulse = false
+                }
+            } label: {
+                badge
+            }
+            .buttonStyle(.plain)
+            .help(isPartner ? "помахать \(user.name) 👋" : user.name)
+        } else {
+            badge
+        }
+    }
+}
+
+struct TypingDotsMiniView: View {
+    let color: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var active = false
+
+    var body: some View {
+        HStack(spacing: 2.5) {
+            ForEach(0..<3, id: \.self) { idx in
+                Circle()
+                    .fill(color)
+                    .frame(width: 3.5, height: 3.5)
+                    .opacity(reduceMotion ? 0.85 : (active ? 1.0 : 0.3))
+                    .offset(y: reduceMotion ? 0 : (active ? -1.5 : 1.0))
+                    .animation(
+                        reduceMotion ? nil : .easeInOut(duration: 0.5)
+                            .repeatForever(autoreverses: true)
+                            .delay(Double(idx) * 0.14),
+                        value: active
+                    )
+            }
+        }
+        .onAppear {
+            if !reduceMotion {
+                active = true
+            }
+        }
+    }
+}
+
+struct MediaThumbnailView: View {
+    let media: MediaSource
+    let width: CGFloat
+    let height: CGFloat
+    let palette: AppPalette
+    var progress: Double? = nil
+    var cornerRadius: CGFloat = 7
+
+    private var youtubeThumbURL: URL? {
+        guard media.provider == .youtube, !media.videoId.isEmpty else { return nil }
+        return URL(string: "https://i.ytimg.com/vi/\(media.videoId)/mqdefault.jpg")
+    }
+
+    private var providerIcon: String {
+        switch media.provider {
+        case .youtube: return "play.rectangle.fill"
+        case .vk: return "video.fill"
+        case .direct: return "film.fill"
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Group {
+                if let url = youtubeThumbURL {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                        default:
+                            placeholder
+                        }
+                    }
+                } else {
+                    placeholder
+                }
+            }
+            .frame(width: width, height: height)
+            .clipped()
+
+            if let progress, progress > 0.01 {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color.black.opacity(0.45))
+                        Rectangle()
+                            .fill(AppPalette.accent)
+                            .frame(width: max(3, geo.size.width * min(max(progress, 0), 1)))
+                    }
+                }
+                .frame(height: 2.5)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(palette.border.opacity(0.7), lineWidth: 0.6)
+        )
+    }
+
+    private var placeholder: some View {
+        LinearGradient(
+            colors: [
+                palette.surfaceMuted,
+                palette.accentSoft.opacity(0.7)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .overlay(
+            Image(systemName: providerIcon)
+                .font(.system(size: min(14, height * 0.42), weight: .semibold))
+                .foregroundStyle(palette.secondary.opacity(0.75))
+        )
     }
 }
 

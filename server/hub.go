@@ -81,9 +81,10 @@ type RoomSnapshot struct {
 	UpdatedAt  int64         `json:"updatedAt"`
 	ServerTime int64         `json:"serverTime,omitempty"`
 	Seq        uint64        `json:"seq"`
-	Users      []UserProfile `json:"users"`
-	Messages   []ChatMessage `json:"messages"`
-	Queue      []QueueItem   `json:"queue,omitempty"`
+	Users           []UserProfile `json:"users"`
+	Messages        []ChatMessage `json:"messages"`
+	Queue           []QueueItem   `json:"queue,omitempty"`
+	PinnedMessageID string        `json:"pinnedMessageId,omitempty"`
 }
 
 type IncomingMessage struct {
@@ -106,6 +107,7 @@ type IncomingMessage struct {
 	ReplyToID   string       `json:"replyToId,omitempty"`
 	MessageID   string       `json:"messageId,omitempty"`
 	Emoji       string       `json:"emoji,omitempty"`
+	Typing      bool         `json:"typing,omitempty"`
 }
 
 type OutgoingMessage struct {
@@ -131,6 +133,7 @@ type OutgoingMessage struct {
 	Reactions  map[string][]string `json:"reactions,omitempty"`
 	Queue      []QueueItem         `json:"queue,omitempty"`
 	Emoji      string              `json:"emoji,omitempty"`
+	Typing     *bool               `json:"typing,omitempty"`
 }
 
 func (m OutgoingMessage) MarshalJSON() ([]byte, error) {
@@ -146,6 +149,15 @@ func (m OutgoingMessage) MarshalJSON() ([]byte, error) {
 		}{
 			Alias:     Alias(m),
 			Reactions: reactions,
+		})
+	}
+	if m.Type == "chat_pin" {
+		return json.Marshal(struct {
+			Alias
+			MessageID string `json:"messageId"`
+		}{
+			Alias:     Alias(m),
+			MessageID: m.MessageID,
 		})
 	}
 	return json.Marshal(Alias(m))
@@ -227,6 +239,7 @@ type Hub struct {
 	lastMutatorBaseSeq uint64
 	messages           []ChatMessage
 	queue              []QueueItem
+	pinnedMessageID    string
 }
 
 func NewHub() *Hub {
@@ -402,6 +415,12 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 		h.handleChatSend(c, msg.Text, msg.ReplyToID)
 	case "chat_edit":
 		h.handleChatEdit(c, msg.MessageID, msg.Text)
+	case "chat_delete":
+		h.handleChatDelete(c, msg.MessageID)
+	case "chat_pin":
+		h.handleChatPin(c, msg.MessageID)
+	case "chat_typing":
+		h.handleChatTyping(c, msg.Typing)
 	case "chat_read":
 		h.handleChatRead(c, msg.MessageID)
 	case "chat_react":
@@ -839,6 +858,96 @@ func (h *Hub) handleChatReact(c *Client, messageID, emoji string) {
 	}
 }
 
+func (h *Hub) handleChatDelete(c *Client, messageID string) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return
+	}
+
+	h.mu.Lock()
+	idx := -1
+	for i := range h.messages {
+		if h.messages[i].ID == messageID {
+			if h.messages[i].User.ID != c.user.ID {
+				h.mu.Unlock()
+				return
+			}
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		h.mu.Unlock()
+		return
+	}
+	h.messages = slices.Delete(h.messages, idx, idx+1)
+	unpinned := false
+	if h.pinnedMessageID == messageID {
+		h.pinnedMessageID = ""
+		unpinned = true
+	}
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:      "chat_delete",
+		MessageID: messageID,
+	}, nil)
+	if unpinned {
+		h.broadcast(OutgoingMessage{
+			Type:      "chat_pin",
+			MessageID: "",
+			SenderID:  c.user.ID,
+		}, nil)
+	}
+}
+
+func (h *Hub) handleChatPin(c *Client, messageID string) {
+	messageID = strings.TrimSpace(messageID)
+
+	h.mu.Lock()
+	if messageID != "" {
+		exists := false
+		for i := range h.messages {
+			if h.messages[i].ID == messageID {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			h.mu.Unlock()
+			return
+		}
+	}
+	if h.pinnedMessageID == messageID {
+		h.mu.Unlock()
+		return
+	}
+	h.pinnedMessageID = messageID
+	senderID := c.user.ID
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:      "chat_pin",
+		MessageID: messageID,
+		SenderID:  senderID,
+	}, nil)
+}
+
+func (h *Hub) handleChatTyping(c *Client, typing bool) {
+	h.mu.RLock()
+	senderID := c.user.ID
+	h.mu.RUnlock()
+	if senderID == "" {
+		return
+	}
+	val := typing
+	h.broadcast(OutgoingMessage{
+		Type:     "chat_typing",
+		SenderID: senderID,
+		Typing:   &val,
+	}, c)
+}
+
 func (h *Hub) handleQueueAdd(c *Client, msg IncomingMessage) {
 	provider, videoID, embedURL, sourceURL, ok := parseMediaInput(msg)
 	if !ok {
@@ -1050,9 +1159,10 @@ func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
 		UpdatedAt:  now,
 		ServerTime: now,
 		Seq:        h.seq,
-		Users:      users,
-		Messages:   msgs,
-		Queue:      queueCopy,
+		Users:           users,
+		Messages:        msgs,
+		Queue:           queueCopy,
+		PinnedMessageID: h.pinnedMessageID,
 	}
 }
 
