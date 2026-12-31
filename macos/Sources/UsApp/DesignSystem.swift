@@ -611,6 +611,7 @@ extension View {
 
 struct LiquidArtAuraView: View {
     let isDark: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drift = false
 
     var body: some View {
@@ -657,6 +658,7 @@ struct LiquidArtAuraView: View {
         .blur(radius: 28)
         .allowsHitTesting(false)
         .onAppear {
+            guard !reduceMotion else { return }
             withAnimation(.easeInOut(duration: 7.5).repeatForever(autoreverses: true)) {
                 drift = true
             }
@@ -1103,6 +1105,7 @@ struct AvatarView: View {
     var showPulse: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulseActive = false
 
     private var accent: Color {
@@ -1111,7 +1114,7 @@ struct AvatarView: View {
 
     var body: some View {
         ZStack {
-            if showPulse {
+            if showPulse && !reduceMotion {
                 Circle()
                     .stroke(accent.opacity(pulseActive ? 0.0 : 0.65), lineWidth: 1.5)
                     .frame(width: size + 6, height: size + 6)

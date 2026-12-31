@@ -130,12 +130,18 @@
         }
       }
 
+      function nowMs() {
+        return (typeof performance !== "undefined" && typeof performance.now === "function")
+          ? performance.now()
+          : Date.now();
+      }
+
       function isSuppressed() {
-        return Date.now() < suppressUntil;
+        return nowMs() < suppressUntil;
       }
 
       function suppress(ms) {
-        const until = Date.now() + (ms || 900);
+        const until = nowMs() + (ms || 300);
         if (until > suppressUntil) suppressUntil = until;
       }
 
@@ -143,21 +149,21 @@
         lastRemoteTarget = {
           action: action,
           time: Number(time) || 0,
-          at: Date.now()
+          at: nowMs()
         };
       }
 
       function isEchoEvent(action, time) {
         if (!lastRemoteTarget) return false;
-        const age = Date.now() - lastRemoteTarget.at;
-        if (age > 1500) return false;
+        const age = nowMs() - lastRemoteTarget.at;
+        if (age > 550) return false;
         if (lastRemoteTarget.action !== action) return false;
-        return Math.abs((Number(time) || 0) - lastRemoteTarget.time) < 1.3;
+        return Math.abs((Number(time) || 0) - lastRemoteTarget.time) < 0.9;
       }
 
       function computeCatchupRate(drift) {
         const abs = Math.abs(drift);
-        const delta = Math.min(0.08, Math.max(0.03, abs * 0.08));
+        const delta = Math.min(0.18, Math.max(0.05, abs * 0.25));
         return drift >= 0 ? (1.0 + delta) : (1.0 - delta);
       }
 
@@ -811,7 +817,7 @@
             if (isSuppressed() || video.seeking || video.ended) return;
             const t = video.currentTime || 0;
             if (isEchoEvent("pause", t)) return;
-            if (isBuffering || video.readyState < 3) {
+            if (isBuffering || video.readyState < 2) {
               if (pauseDebounceTimer) clearTimeout(pauseDebounceTimer);
               pauseDebounceTimer = setTimeout(function () {
                 pauseDebounceTimer = null;
@@ -819,7 +825,7 @@
                 const ct = video.currentTime || 0;
                 if (isEchoEvent("pause", ct)) return;
                 postNative({ type: "playback", action: "pause", time: ct });
-              }, 260);
+              }, 120);
               return;
             }
             postNative({ type: "playback", action: "pause", time: t });
@@ -836,7 +842,7 @@
               const t = video.currentTime || 0;
               if (isEchoEvent("seek", t)) return;
               postNative({ type: "playback", action: "seek", time: t });
-            }, 220);
+            }, 40);
           });
 
           video.addEventListener("error", function () {
@@ -853,19 +859,19 @@
           }
           resetPlaybackRate();
           markRemoteTarget(action, target);
-          suppress(1000);
+          suppress(300);
           const cur = video.currentTime || 0;
           if (action === "seek") {
-            if (Math.abs(cur - target) > 0.35) {
+            if (Math.abs(cur - target) > 0.15) {
               video.currentTime = target;
             }
           } else if (action === "play") {
-            if (Math.abs(cur - target) > 0.5) {
+            if (Math.abs(cur - target) > 0.15) {
               video.currentTime = target;
             }
             video.play().catch(function () {});
           } else if (action === "pause") {
-            if (Math.abs(cur - target) > 0.5) {
+            if (Math.abs(cur - target) > 0.15) {
               video.currentTime = target;
             }
             video.pause();
@@ -887,17 +893,17 @@
           if (shouldPlay && video.paused) {
             resetPlaybackRate();
             markRemoteTarget("play", target);
-            suppress(1000);
-            if (absDrift > 1.8) {
+            suppress(300);
+            if (absDrift > 0.2) {
               try { video.currentTime = target; } catch (_) {}
             }
             video.play().catch(function () {});
           } else if (!shouldPlay && !video.paused) {
             resetPlaybackRate();
             markRemoteTarget("pause", target);
-            suppress(1000);
+            suppress(300);
             video.pause();
-            if (absDrift > 0.35) {
+            if (absDrift > 0.15) {
               try { video.currentTime = target; } catch (_) {}
             }
             postNative({ type: "sync_status", mode: "synced", drift: 0, rate: 1 });
@@ -910,9 +916,9 @@
 
           if (!shouldPlay) {
             resetPlaybackRate();
-            if (absDrift > 0.35) {
+            if (absDrift > 0.15) {
               markRemoteTarget("seek", target);
-              suppress(950);
+              suppress(300);
               try { video.currentTime = target; } catch (_) {}
               postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
             } else {
@@ -921,14 +927,14 @@
             return;
           }
 
-          if (absDrift < 0.35) {
+          if (absDrift < 0.12) {
             resetPlaybackRate();
             postNative({ type: "sync_status", mode: "synced", drift: drift, rate: 1 });
-          } else if (absDrift <= 1.8) {
+          } else if (absDrift <= 0.75) {
             const rate = computeCatchupRate(drift);
             try { video.playbackRate = rate; } catch (_) {}
             if (rateResetTimer) clearTimeout(rateResetTimer);
-            const catchupMs = Math.min(5500, Math.max(1200, Math.round((absDrift / Math.abs(rate - 1.0)) * 1000)));
+            const catchupMs = Math.min(3500, Math.max(700, Math.round((absDrift / Math.abs(rate - 1.0)) * 1000)));
             rateResetTimer = setTimeout(function () {
               resetPlaybackRate();
             }, catchupMs);
@@ -936,7 +942,7 @@
           } else {
             resetPlaybackRate();
             markRemoteTarget("seek", target);
-            suppress(1000);
+            suppress(300);
             try { video.currentTime = target; } catch (_) {}
             postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
           }

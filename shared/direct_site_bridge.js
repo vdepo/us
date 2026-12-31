@@ -194,6 +194,9 @@
     });
   }
 
+  let lastFullShadowWalkAt = 0;
+  const FULL_SHADOW_WALK_COOLDOWN_MS = 8000;
+
   function collectDeep(selector, allowFullFallback) {
     const results = new Set();
     const visited = new Set();
@@ -208,22 +211,26 @@
     trackedShadowRoots.forEach(sr => {
       if (sr && (!sr.host || sr.host.isConnected)) queryRoot(sr);
     });
-    if (allowFullFallback && results.size === 0 && document) {
-      const walked = new Set();
-      function walkShadow(root) {
-        if (!root || walked.has(root)) return;
-        walked.add(root);
-        try {
-          root.querySelectorAll(selector).forEach(el => results.add(el));
-          root.querySelectorAll('*').forEach(el => {
-            if (el.shadowRoot) {
-              trackedShadowRoots.add(el.shadowRoot);
-              walkShadow(el.shadowRoot);
-            }
-          });
-        } catch (_) {}
+    if (allowFullFallback && results.size === 0 && document && !document.hidden) {
+      const now = Date.now();
+      if (now - lastFullShadowWalkAt >= FULL_SHADOW_WALK_COOLDOWN_MS) {
+        lastFullShadowWalkAt = now;
+        const walked = new Set();
+        function walkShadow(root) {
+          if (!root || walked.has(root)) return;
+          walked.add(root);
+          try {
+            root.querySelectorAll(selector).forEach(el => results.add(el));
+            root.querySelectorAll('*').forEach(el => {
+              if (el.shadowRoot) {
+                trackedShadowRoots.add(el.shadowRoot);
+                walkShadow(el.shadowRoot);
+              }
+            });
+          } catch (_) {}
+        }
+        walkShadow(document);
       }
-      walkShadow(document);
     }
     return Array.from(results);
   }

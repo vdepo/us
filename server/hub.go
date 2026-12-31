@@ -26,8 +26,8 @@ const (
 	maxAvatarBytes            = 256 * 1024
 	maxReadBytes              = 512 * 1024
 	writeWait                 = 10 * time.Second
-	pongWait                  = 60 * time.Second
-	pingPeriod                = 25 * time.Second
+	pongWait                  = 35 * time.Second
+	pingPeriod                = 15 * time.Second
 	defaultMaxClients         = 32
 	defaultWSRateBurst        = 25.0
 	defaultWSRatePerSec       = 12.0
@@ -586,12 +586,33 @@ func (h *Hub) handlePlayback(c *Client, action string, timeSec float64, clientSe
 
 	h.mu.Lock()
 	if clientSeq > 0 {
-		if c != h.lastMutator && clientSeq < h.seq {
+		stale := (c != h.lastMutator && clientSeq < h.seq) ||
+			(c == h.lastMutator && clientSeq < h.lastMutatorBaseSeq)
+		if stale {
+			now := time.Now().UnixMilli()
+			curTime := h.timeSec
+			if h.playing && h.updatedAt > 0 {
+				if elapsed := float64(now-h.updatedAt) / 1000.0; elapsed > 0 {
+					curTime = sanitizeMediaTime(curTime + elapsed)
+				}
+			}
+			curAction := "pause"
+			if h.playing {
+				curAction = "play"
+			}
+			seq := h.seq
+			hasMedia := h.videoID != "" || h.embedURL != "" || h.sourceURL != ""
 			h.mu.Unlock()
-			return
-		}
-		if c == h.lastMutator && clientSeq < h.lastMutatorBaseSeq {
-			h.mu.Unlock()
+			if hasMedia {
+				h.sendTo(c, OutgoingMessage{
+					Type:       "playback",
+					Action:     curAction,
+					Time:       curTime,
+					UpdatedAt:  now,
+					ServerTime: now,
+					Seq:        seq,
+				})
+			}
 			return
 		}
 	}

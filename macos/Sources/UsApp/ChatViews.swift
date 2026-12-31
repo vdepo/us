@@ -96,7 +96,7 @@ private struct ChatScrollMetrics: Equatable {
 
 private struct ChatDaySection: Identifiable {
     let day: Date
-    let items: [(index: Int, message: ChatMessage)]
+    var items: [(index: Int, message: ChatMessage)]
     var id: Date { day }
 }
 
@@ -518,11 +518,8 @@ struct SideChatPanelView: View {
         var sections: [ChatDaySection] = []
         for (idx, msg) in store.messages.enumerated() {
             let day = cal.startOfDay(for: msg.date)
-            if let last = sections.last, last.day == day {
-                sections[sections.count - 1] = ChatDaySection(
-                    day: day,
-                    items: last.items + [(index: idx, message: msg)]
-                )
+            if sections.last?.day == day {
+                sections[sections.count - 1].items.append((index: idx, message: msg))
             } else {
                 sections.append(ChatDaySection(day: day, items: [(index: idx, message: msg)]))
             }
@@ -2127,6 +2124,7 @@ private struct SpoilerSpanView: View {
     let isRevealed: Bool
     let onReveal: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shimmerPhase: Bool = false
 
     var body: some View {
@@ -2170,9 +2168,10 @@ private struct SpoilerSpanView: View {
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
-                    .opacity(shimmerPhase ? 0.96 : 0.60)
+                    .opacity(reduceMotion ? 0.85 : (shimmerPhase ? 0.96 : 0.60))
                     .transition(.scale(scale: 1.14).combined(with: .opacity))
                     .onAppear {
+                        guard !reduceMotion else { return }
                         withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: true)) {
                             shimmerPhase = true
                         }

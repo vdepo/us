@@ -383,9 +383,13 @@ func TestSeqMonotonicStartTimeAndStaleDrop(t *testing.T) {
 		t.Fatalf("expected playback seq=2, got %+v", pbPlay)
 	}
 
-	// c2 sends stale playback with seq=1 (< hub seq=2) -> must be dropped
+	// c2 sends stale playback with seq=1 (< hub seq=2) -> must be dropped and healed back to c2
 	if err := c2.WriteJSON(IncomingMessage{Type: "playback", Action: "pause", Time: 10.0, Seq: 1}); err != nil {
 		t.Fatal(err)
+	}
+	corr := readNextMessage(t, c2)
+	if corr.Type != "playback" || corr.Action != "play" || corr.Seq != 2 || corr.ServerTime <= 0 {
+		t.Fatalf("expected corrective playback seq=2 sent to stale client, got %+v", corr)
 	}
 
 	// c2 sends fresh playback with seq=2 -> must be accepted as seq=3 (and is the very next message c1 receives)

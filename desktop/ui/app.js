@@ -161,20 +161,39 @@
     syncPill.textContent = text;
   }
 
-  function syncPlayerBounds() {
+  let playerBoundsRaf = 0;
+  let lastPlayerBounds = null;
+
+  function flushPlayerBounds() {
+    playerBoundsRaf = 0;
+    let next;
     if (state.modalOpen) {
-      invoke("set_player_bounds", { bounds: { x: -10000, y: -10000, width: 1, height: 1 } }).catch(() => {});
-      return;
-    }
-    const r = playerStage.getBoundingClientRect();
-    invoke("set_player_bounds", {
-      bounds: {
+      next = { x: -10000, y: -10000, width: 1, height: 1 };
+    } else {
+      const r = playerStage.getBoundingClientRect();
+      next = {
         x: Math.round(r.left),
         y: Math.round(r.top),
         width: Math.max(1, Math.round(r.width)),
         height: Math.max(1, Math.round(r.height)),
-      },
-    }).catch(() => {});
+      };
+    }
+    if (
+      lastPlayerBounds &&
+      lastPlayerBounds.x === next.x &&
+      lastPlayerBounds.y === next.y &&
+      lastPlayerBounds.width === next.width &&
+      lastPlayerBounds.height === next.height
+    ) {
+      return;
+    }
+    lastPlayerBounds = next;
+    invoke("set_player_bounds", { bounds: next }).catch(() => {});
+  }
+
+  function syncPlayerBounds() {
+    if (playerBoundsRaf) return;
+    playerBoundsRaf = requestAnimationFrame(flushPlayerBounds);
   }
 
   new ResizeObserver(syncPlayerBounds).observe(playerStage);
@@ -208,39 +227,76 @@
     usersPill.textContent = String(state.room.users.length);
   }
 
-  function renderChat() {
-    chatList.innerHTML = "";
-    for (const m of state.room.messages) {
-      const el = document.createElement("div");
-      el.className = "msg";
+  function isChatNearBottom() {
+    return chatList.scrollHeight - chatList.scrollTop - chatList.clientHeight < 40;
+  }
 
-      const head = document.createElement("div");
-      head.className = "msg-head";
-      const timeStr = m.ts ? new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-      head.innerHTML = `<strong></strong><span>${timeStr}</span>`;
-      head.querySelector("strong").textContent = m.user?.name || "guest";
-
-      const body = document.createElement("div");
-      body.className = "msg-text";
-      body.textContent = m.text || "";
-
-      const reacts = document.createElement("div");
-      reacts.className = "msg-reacts";
-      const map = m.reactions || {};
-      for (const [emoji, ids] of Object.entries(map)) {
-        if (!ids || !ids.length) continue;
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "react-chip";
-        chip.textContent = `${emoji} ${ids.length}`;
-        chip.onclick = () => sendWS({ type: "chat_react", messageId: m.id, emoji });
-        reacts.appendChild(chip);
-      }
-
-      el.append(head, body, reacts);
-      chatList.appendChild(el);
+  function fillChatReactions(reacts, m) {
+    reacts.textContent = "";
+    const map = m.reactions || {};
+    for (const [emoji, ids] of Object.entries(map)) {
+      if (!ids || !ids.length) continue;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "react-chip";
+      chip.textContent = `${emoji} ${ids.length}`;
+      chip.onclick = () => sendWS({ type: "chat_react", messageId: m.id, emoji });
+      reacts.appendChild(chip);
     }
+  }
+
+  function createChatMessageEl(m) {
+    const el = document.createElement("div");
+    el.className = "msg";
+    if (m.id) el.dataset.msgId = m.id;
+
+    const head = document.createElement("div");
+    head.className = "msg-head";
+    const timeStr = m.ts ? new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    head.innerHTML = `<strong></strong><span>${timeStr}</span>`;
+    head.querySelector("strong").textContent = m.user?.name || "guest";
+
+    const body = document.createElement("div");
+    body.className = "msg-text";
+    body.textContent = m.text || "";
+
+    const reacts = document.createElement("div");
+    reacts.className = "msg-reacts";
+    fillChatReactions(reacts, m);
+
+    el.append(head, body, reacts);
+    return el;
+  }
+
+  function renderChat() {
+    chatList.textContent = "";
+    const frag = document.createDocumentFragment();
+    for (const m of state.room.messages) {
+      frag.appendChild(createChatMessageEl(m));
+    }
+    chatList.appendChild(frag);
     chatList.scrollTop = chatList.scrollHeight;
+  }
+
+  function appendChatMessage(m) {
+    const stick = isChatNearBottom() || (m.user && m.user.id === state.cfg.userId);
+    chatList.appendChild(createChatMessageEl(m));
+    while (chatList.children.length > 100) {
+      chatList.firstElementChild.remove();
+    }
+    if (stick) {
+      chatList.scrollTop = chatList.scrollHeight;
+    }
+  }
+
+  function updateChatReactions(m) {
+    for (const el of chatList.children) {
+      if (el.dataset.msgId === m.id) {
+        const reacts = el.querySelector(".msg-reacts");
+        if (reacts) fillChatReactions(reacts, m);
+        return;
+      }
+    }
   }
 
   function renderQueue() {
@@ -367,14 +423,14 @@
         if (msg.message) {
           state.room.messages.push(msg.message);
           if (state.room.messages.length > 100) state.room.messages.shift();
-          renderChat();
+          appendChatMessage(msg.message);
         }
         break;
       case "chat_reaction": {
         const target = state.room.messages.find((m) => m.id === msg.messageId);
         if (target) {
           target.reactions = msg.reactions || {};
-          renderChat();
+          updateChatReactions(target);
         }
         break;
       }
