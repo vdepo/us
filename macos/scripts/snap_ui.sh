@@ -10,12 +10,8 @@ if [ -n "${US_SNAP_BIN:-}" ] && [ -x "$US_SNAP_BIN" ]; then
 elif [ -x "$ROOT_DIR/dist/us.app/Contents/MacOS/us" ]; then
     BIN="$ROOT_DIR/dist/us.app/Contents/MacOS/us"
 else
-    if [ -z "${SDKROOT:-}" ]; then
-        CLT_26_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-        if [ -d "$CLT_26_SDK" ] && ! xcodebuild -version >/dev/null 2>&1; then
-            export SDKROOT="$CLT_26_SDK"
-        fi
-    fi
+    # shellcheck source=resolve_sdk.sh
+    source "$ROOT_DIR/scripts/resolve_sdk.sh"
     (cd "$ROOT_DIR" && swift build --arch arm64 >/dev/null)
     BIN="$(cd "$ROOT_DIR" && swift build --arch arm64 --show-bin-path)/us"
 fi

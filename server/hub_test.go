@@ -1017,3 +1017,57 @@ func TestChatTypingPinAndDelete(t *testing.T) {
 		t.Fatalf("expected pin cleared after deleting pinned message, got %+v", unpin)
 	}
 }
+
+func TestHubQueueMoveAndBuffering(t *testing.T) {
+	hub := NewHub()
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	defer c1.Close()
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "depo"}})
+	_ = readUntilType(t, c1, "state")
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
+	_ = readUntilType(t, c2, "state")
+
+	// 1. Add 3 items and reorder last item to index 0
+	for _, vid := range []string{"dQw4w9WgXcQ", "9bZkp7q19f0", "3JZ_D3ELwOQ"} {
+		_ = c1.WriteJSON(IncomingMessage{Type: "queue_add", Provider: "youtube", VideoID: vid})
+		_ = readUntilType(t, c1, "queue_state")
+		_ = readUntilType(t, c2, "queue_state")
+	}
+	// Read current queue via moving 3rd item to front
+	hub.mu.RLock()
+	thirdID := hub.queue[2].ID
+	hub.mu.RUnlock()
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "queue_move", QueueItemID: thirdID, ToIndex: 0})
+	q1 := readUntilType(t, c1, "queue_state")
+	q2 := readUntilType(t, c2, "queue_state")
+	if len(q1.Queue) != 3 || q1.Queue[0].VideoID != "3JZ_D3ELwOQ" || q2.Queue[0].ID != thirdID {
+		t.Fatalf("unexpected queue after move to 0: %+v / %+v", q1.Queue, q2.Queue)
+	}
+
+	// Out-of-bounds toIndex clamps to end
+	_ = c2.WriteJSON(IncomingMessage{Type: "queue_move", QueueItemID: thirdID, ToIndex: 99})
+	qEnd := readUntilType(t, c1, "queue_state")
+	if len(qEnd.Queue) != 3 || qEnd.Queue[2].ID != thirdID {
+		t.Fatalf("expected clamped move to end, got %+v", qEnd.Queue)
+	}
+
+	// 2. Buffering broadcasts to peers only
+	_ = c1.WriteJSON(IncomingMessage{Type: "buffering", Buffering: true})
+	bufOn := readUntilType(t, c2, "buffering")
+	if bufOn.SenderID != "u1" || bufOn.Buffering == nil || !*bufOn.Buffering {
+		t.Fatalf("unexpected buffering true: %+v", bufOn)
+	}
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "buffering", Buffering: false})
+	bufOff := readUntilType(t, c2, "buffering")
+	if bufOff.SenderID != "u1" || bufOff.Buffering == nil || *bufOff.Buffering {
+		t.Fatalf("unexpected buffering false: %+v", bufOff)
+	}
+}

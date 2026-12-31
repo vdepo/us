@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::webview::WebviewBuilder;
@@ -20,20 +20,57 @@ const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSm
 /// used only if the bridge's `direct_ready` event has not arrived yet.
 const DIRECT_INIT_FALLBACK_DELAYS_MS: [u64; 2] = [1500, 4000];
 
+struct PendingServerLoad {
+    payload: Value,
+    start_seconds: f64,
+    should_play: bool,
+    issued_at: Instant,
+}
+
 #[derive(Default)]
 struct PlayerState {
-    mode: Mutex<PlayerMode>,
-    /// Incremented on every direct-site navigation.
+    mode: AtomicU8,
+    /// Incremented on every direct-site navigation or clear_media.
     nav_gen: Arc<AtomicU64>,
     /// Last `nav_gen` for which `direct_ready` was received.
     ready_gen: Arc<AtomicU64>,
+    /// Deferred ServerPlayer loadMedia payload waiting for `api_ready` after navigate.
+    pending_server_load: Mutex<Option<PendingServerLoad>>,
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum PlayerMode {
     #[default]
-    ServerPlayer,
-    DirectSite,
+    ServerPlayer = 0,
+    DirectSite = 1,
+}
+
+impl PlayerState {
+    fn mode(&self) -> PlayerMode {
+        match self.mode.load(Ordering::SeqCst) {
+            1 => PlayerMode::DirectSite,
+            _ => PlayerMode::ServerPlayer,
+        }
+    }
+
+    fn set_mode(&self, mode: PlayerMode) {
+        self.mode.store(mode as u8, Ordering::SeqCst);
+    }
+
+    fn set_pending_server_load(&self, load: Option<PendingServerLoad>) {
+        *self
+            .pending_server_load
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = load;
+    }
+
+    fn take_pending_server_load(&self) -> Option<PendingServerLoad> {
+        self.pending_server_load
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
 }
 
 #[derive(Deserialize)]
@@ -82,10 +119,33 @@ fn direct_url_for(provider: &str, video_id: &str, source_url: &str) -> Option<Ur
 
 #[tauri::command]
 fn player_event(app: AppHandle, state: State<PlayerState>, payload: Value) {
-    if payload.get("type").and_then(Value::as_str) == Some("direct_ready") {
-        state
-            .ready_gen
-            .store(state.nav_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+    match payload.get("type").and_then(Value::as_str) {
+        Some("direct_ready") => {
+            state
+                .ready_gen
+                .store(state.nav_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        Some("api_ready") => {
+            if state.mode() == PlayerMode::ServerPlayer {
+                if let Some(pending) = state.take_pending_server_load() {
+                    if let Some(wv) = app.get_webview("player") {
+                        let elapsed = if pending.should_play {
+                            pending.issued_at.elapsed().as_secs_f64().min(15.0)
+                        } else {
+                            0.0
+                        };
+                        let start = (pending.start_seconds + elapsed).max(0.0);
+                        let play = if pending.should_play { "true" } else { "false" };
+                        let js = format!(
+                            "window.usPlayerAPI && window.usPlayerAPI.loadMedia({}, {start}, {play});",
+                            pending.payload
+                        );
+                        let _ = wv.eval(&js);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     let _ = app.emit_to("main", "player-event", payload);
 }
@@ -114,7 +174,8 @@ fn load_media(
         .ok_or_else(|| "player webview not found".to_string())?;
 
     if let Some(direct_url) = direct_url_for(&args.provider, &args.video_id, &args.source_url) {
-        *state.mode.lock().unwrap() = PlayerMode::DirectSite;
+        state.set_pending_server_load(None);
+        state.set_mode(PlayerMode::DirectSite);
         let current = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
         if current == direct_url.as_str() {
             let start = args.start_seconds.max(0.0);
@@ -157,13 +218,8 @@ fn load_media(
     }
 
     // Direct .mp4 / .m3u8 via server's embedded player.html
-    *state.mode.lock().unwrap() = PlayerMode::ServerPlayer;
-    if let Ok(player_url) = Url::parse(&args.server_player_url) {
-        let current = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
-        if current != player_url.as_str() {
-            wv.navigate(player_url).map_err(|e| e.to_string())?;
-        }
-    }
+    state.nav_gen.fetch_add(1, Ordering::SeqCst);
+    state.set_mode(PlayerMode::ServerPlayer);
     let payload = serde_json::json!({
         "provider": args.provider,
         "videoId": args.video_id,
@@ -171,11 +227,28 @@ fn load_media(
         "sourceUrl": args.source_url,
     });
     let start = args.start_seconds.max(0.0);
-    let play = if args.should_play { "true" } else { "false" };
-    let js = format!(
-        "window.usPlayerAPI && window.usPlayerAPI.loadMedia({payload}, {start}, {play});"
-    );
-    let _ = wv.eval(&js);
+    let mut navigated = false;
+    if let Ok(player_url) = Url::parse(&args.server_player_url) {
+        let current = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
+        if current != player_url.as_str() {
+            state.set_pending_server_load(Some(PendingServerLoad {
+                payload: payload.clone(),
+                start_seconds: start,
+                should_play: args.should_play,
+                issued_at: Instant::now(),
+            }));
+            wv.navigate(player_url).map_err(|e| e.to_string())?;
+            navigated = true;
+        }
+    }
+    if !navigated {
+        state.set_pending_server_load(None);
+        let play = if args.should_play { "true" } else { "false" };
+        let js = format!(
+            "window.usPlayerAPI && window.usPlayerAPI.loadMedia({payload}, {start}, {play});"
+        );
+        let _ = wv.eval(&js);
+    }
     Ok(())
 }
 
@@ -184,11 +257,13 @@ fn clear_media(app: AppHandle, state: State<PlayerState>, server_player_url: Str
     let wv = app
         .get_webview("player")
         .ok_or_else(|| "player webview not found".to_string())?;
-    *state.mode.lock().unwrap() = PlayerMode::ServerPlayer;
+    state.nav_gen.fetch_add(1, Ordering::SeqCst);
+    state.set_pending_server_load(None);
+    state.set_mode(PlayerMode::ServerPlayer);
     if let Ok(u) = Url::parse(&server_player_url) {
         let _ = wv.navigate(u);
-    } else {
-        let _ = wv.navigate(Url::parse("about:blank").unwrap());
+    } else if let Ok(blank) = Url::parse("about:blank") {
+        let _ = wv.navigate(blank);
     }
     Ok(())
 }
@@ -210,7 +285,7 @@ fn apply_playback(app: AppHandle, state: State<PlayerState>, action: String, tim
     let Some(wv) = app.get_webview("player") else {
         return;
     };
-    let mode = *state.mode.lock().unwrap();
+    let mode = state.mode();
     let action_json = serde_json::to_string(&action).unwrap_or_else(|_| "\"pause\"".to_string());
     let t = time.max(0.0);
     let js = match mode {
@@ -235,7 +310,7 @@ fn sync_drift(
     let Some(wv) = app.get_webview("player") else {
         return;
     };
-    let mode = *state.mode.lock().unwrap();
+    let mode = state.mode();
     let t = expected_time.max(0.0);
     let play = if should_play { "true" } else { "false" };
     let force_str = if force { "true" } else { "false" };
@@ -255,7 +330,7 @@ fn seek_by(app: AppHandle, state: State<PlayerState>, delta: f64) {
     let Some(wv) = app.get_webview("player") else {
         return;
     };
-    let mode = *state.mode.lock().unwrap();
+    let mode = state.mode();
     let js = match mode {
         PlayerMode::DirectSite => {
             format!("window.__usDirectAPI && window.__usDirectAPI.seekBy({delta});")
@@ -272,7 +347,7 @@ fn toggle_mute(app: AppHandle, state: State<PlayerState>) {
     let Some(wv) = app.get_webview("player") else {
         return;
     };
-    let mode = *state.mode.lock().unwrap();
+    let mode = state.mode();
     let js = match mode {
         PlayerMode::DirectSite => {
             "window.__usDirectAPI && window.__usDirectAPI.toggleMute();".to_string()

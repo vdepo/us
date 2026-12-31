@@ -103,6 +103,7 @@ final class RoomStore {
         static let chatPanelWidth = "us.chatPanelWidth"
         static let chatMessageStyle = "us.chatMessageStyle"
         static let chatQuickReactionEmoji = "us.chatQuickReactionEmoji"
+        static let autoPauseOnPartnerBuffering = "us.autoPauseOnPartnerBuffering"
     }
 
     static let defaultChatQuickReactionEmoji = "❤️"
@@ -225,6 +226,10 @@ final class RoomStore {
     private var typingExpiryTasks: [String: Task<Void, Never>] = [:]
     private var localTypingStopTask: Task<Void, Never>? = nil
     private var isLocalTypingSent: Bool = false
+    var bufferingUserIds: Set<String> = []
+    private var bufferingExpiryTasks: [String: Task<Void, Never>] = [:]
+    private var lastSentBuffering: Bool = false
+    private var autoPausedForPartnerBuffering: Bool = false
 
     var pinnedMessage: ChatMessage? {
         guard let id = pinnedMessageId, !id.isEmpty else { return nil }
@@ -233,6 +238,10 @@ final class RoomStore {
 
     var typingUsers: [UserProfile] {
         users.filter { $0.id != userId && typingUserIds.contains($0.id) }
+    }
+
+    var bufferingUsers: [UserProfile] {
+        users.filter { $0.id != userId && bufferingUserIds.contains($0.id) }
     }
 
     var currentPlaybackSeconds: Double {
@@ -286,6 +295,13 @@ final class RoomStore {
     var showVideoReactionsBar: Bool = true {
         didSet {
             UserDefaults.standard.set(showVideoReactionsBar, forKey: Keys.showVideoReactionsBar)
+        }
+    }
+    var autoPauseOnPartnerBuffering: Bool = false {
+        didSet {
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(autoPauseOnPartnerBuffering, forKey: Keys.autoPauseOnPartnerBuffering)
+            }
         }
     }
     var reactionBarPosition: NormalizedPosition? = nil {
@@ -736,6 +752,9 @@ final class RoomStore {
         if d.object(forKey: Keys.showVideoReactionsBar) != nil {
             self.showVideoReactionsBar = d.bool(forKey: Keys.showVideoReactionsBar)
         }
+        if d.object(forKey: Keys.autoPauseOnPartnerBuffering) != nil {
+            self.autoPauseOnPartnerBuffering = d.bool(forKey: Keys.autoPauseOnPartnerBuffering)
+        }
         if let rawPos = d.data(forKey: Keys.reactionBarPosition),
            let decodedPos = try? JSONDecoder().decode(NormalizedPosition.self, from: rawPos) {
             self.reactionBarPosition = decodedPos
@@ -832,6 +851,15 @@ final class RoomStore {
                 syncStatus = .idle
             }
         }
+        notifyLocalBufferingIfNeeded(active: status == .buffering)
+    }
+
+    private func notifyLocalBufferingIfNeeded(active: Bool) {
+        let shouldSend = active && currentMedia != nil && connectionState == .connected
+        guard shouldSend != lastSentBuffering else { return }
+        lastSentBuffering = shouldSend
+        guard connectionState == .connected else { return }
+        send(OutgoingWSMessage(type: "buffering", buffering: shouldSend))
     }
 
     private func handleWebContentProcessTerminated() {
@@ -1348,6 +1376,11 @@ final class RoomStore {
             self.typingUserIds.removeAll()
             self.typingExpiryTasks.values.forEach { $0.cancel() }
             self.typingExpiryTasks.removeAll()
+            self.bufferingUserIds.removeAll()
+            self.bufferingExpiryTasks.values.forEach { $0.cancel() }
+            self.bufferingExpiryTasks.removeAll()
+            self.lastSentBuffering = false
+            self.autoPausedForPartnerBuffering = false
             self.queue = room.queue ?? []
             lastAppliedSeq = room.seq
             lastAppliedUpdatedAt = room.updatedAt
@@ -1402,6 +1435,8 @@ final class RoomStore {
                         )
                     }
                     for u in previous where u.id != userId && newById[u.id] == nil {
+                        self.bufferingExpiryTasks.removeValue(forKey: u.id)?.cancel()
+                        self.bufferingUserIds.remove(u.id)
                         pushToast(
                             title: "\(u.name) вышел",
                             icon: "person.fill.xmark",
@@ -1609,6 +1644,53 @@ final class RoomStore {
         case "video_reaction":
             if let emoji = msg.emoji, !emoji.isEmpty {
                 spawnVideoReaction(emoji: emoji, senderId: msg.senderId)
+            }
+
+        case "buffering":
+            if let senderId = msg.senderId, !senderId.isEmpty, senderId != userId {
+                let active = msg.buffering ?? false
+                self.bufferingExpiryTasks.removeValue(forKey: senderId)?.cancel()
+                if active {
+                    let wasEmpty = self.bufferingUserIds.isEmpty
+                    self.bufferingUserIds.insert(senderId)
+                    let peer = self.users.first(where: { $0.id == senderId })
+                    let peerName = peer?.name ?? "партнёр"
+                    if wasEmpty {
+                        pushToast(
+                            title: "\(peerName) буферизует…",
+                            detail: (autoPauseOnPartnerBuffering && roomIsPlaying) ? "мягкая пауза до подгрузки" : nil,
+                            icon: "hourglass",
+                            avatar: peer?.avatar,
+                            actorName: peerName,
+                            tone: .warning,
+                            duration: 3.0
+                        )
+                    }
+                    if autoPauseOnPartnerBuffering && roomIsPlaying && !autoPausedForPartnerBuffering && currentMedia != nil {
+                        autoPausedForPartnerBuffering = true
+                        sendPlayback(action: "pause", time: expectedRoomTime())
+                    }
+                    self.bufferingExpiryTasks[senderId] = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(12))
+                        guard !Task.isCancelled, let self else { return }
+                        self.bufferingUserIds.remove(senderId)
+                        self.bufferingExpiryTasks.removeValue(forKey: senderId)
+                        if self.bufferingUserIds.isEmpty && self.autoPausedForPartnerBuffering {
+                            self.autoPausedForPartnerBuffering = false
+                            if !self.roomIsPlaying && self.currentMedia != nil {
+                                self.sendPlayback(action: "play", time: self.expectedRoomTime())
+                            }
+                        }
+                    }
+                } else {
+                    self.bufferingUserIds.remove(senderId)
+                    if self.bufferingUserIds.isEmpty && self.autoPausedForPartnerBuffering {
+                        self.autoPausedForPartnerBuffering = false
+                        if !self.roomIsPlaying && self.currentMedia != nil {
+                            self.sendPlayback(action: "play", time: self.expectedRoomTime())
+                        }
+                    }
+                }
             }
 
         default:
@@ -1857,6 +1939,16 @@ final class RoomStore {
 
     func addURLToQueue() {
         let raw = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.contains("\n") {
+            let added = addURLsToQueueBatch(raw)
+            if added > 0 {
+                urlError = nil
+                urlInput = ""
+            } else {
+                urlError = "не найдено валидных ссылок youtube, vk или .mp4/.m3u8"
+            }
+            return
+        }
         guard let parsed = MediaURLParser.parse(raw) else {
             urlError = "нужна ссылка youtube, vk видео или .mp4/.m3u8"
             return
@@ -1868,6 +1960,57 @@ final class RoomStore {
         }
         addMediaToQueue(parsed)
         urlInput = ""
+    }
+
+    @discardableResult
+    func addURLsToQueueBatch(_ rawText: String) -> Int {
+        let lines = rawText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var remaining = max(0, Self.maxQueueItems - queue.count)
+        guard remaining > 0 else { return 0 }
+
+        var added = 0
+        for line in lines where remaining > 0 {
+            guard let media = MediaURLParser.parse(line) else { continue }
+            send(OutgoingWSMessage(
+                type: "queue_add",
+                provider: media.provider.rawValue,
+                videoId: media.videoId,
+                embedUrl: media.embedUrl.isEmpty ? nil : media.embedUrl,
+                sourceUrl: media.sourceUrl.isEmpty ? nil : media.sourceUrl,
+                title: media.fallbackTitle
+            ))
+            added += 1
+            remaining -= 1
+        }
+        if added > 0 {
+            pushToast(
+                title: added == 1 ? "в очереди" : "добавлено в очередь: \(added)",
+                icon: "text.badge.plus",
+                tone: .accent,
+                duration: 2.2
+            )
+        }
+        return added
+    }
+
+    func exportQueueURLsText() -> String {
+        queue
+            .compactMap { item -> String? in
+                if let src = item.sourceUrl, !src.isEmpty { return src }
+                if let emb = item.embedUrl, !emb.isEmpty { return emb }
+                let fallback = item.mediaSource.sourceUrl
+                return fallback.isEmpty ? nil : fallback
+            }
+            .joined(separator: "\n")
+    }
+
+    func moveQueueItem(id: String, toIndex: Int) {
+        guard queue.count >= 2 else { return }
+        let clamped = min(max(0, toIndex), queue.count - 1)
+        send(OutgoingWSMessage(type: "queue_move", queueItemId: id, toIndex: clamped))
     }
 
     func addMediaToQueue(_ media: MediaSource, title: String? = nil) {

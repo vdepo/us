@@ -39,12 +39,8 @@ LAST_STEP="go-test"
 (cd server && go test -race ./...)
 
 LAST_STEP="swift-build"
-if [ -z "${SDKROOT:-}" ]; then
-    CLT_26_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-    if [ -d "$CLT_26_SDK" ] && ! xcodebuild -version >/dev/null 2>&1; then
-        export SDKROOT="$CLT_26_SDK"
-    fi
-fi
+# shellcheck source=macos/scripts/resolve_sdk.sh
+source "$ROOT_DIR/macos/scripts/resolve_sdk.sh"
 (cd macos && swift build --arch arm64)
 
 rm -f "$FAIL_FILE"

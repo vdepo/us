@@ -51,8 +51,11 @@
         </div>
 
         <div id="tab-chat" class="tab-panel active">
+          <div id="chat-pin-banner" class="chat-pin-banner hidden"></div>
           <div id="chat-list" class="scroll-list"></div>
+          <div id="chat-typing-bar" class="chat-typing-bar hidden"></div>
           <form id="chat-form" class="chat-form">
+            <button type="button" id="chat-timecode-btn" class="btn" title="Вставить текущий таймкод">⏱</button>
             <input id="chat-input" type="text" placeholder="сообщение..." maxlength="1000" autocomplete="off" />
             <button type="submit" class="btn primary">→</button>
           </form>
@@ -61,6 +64,10 @@
         <div id="tab-queue" class="tab-panel">
           <div id="queue-list" class="scroll-list"></div>
           <div class="queue-footer">
+            <div class="queue-io-row">
+              <button type="button" id="queue-paste-btn" class="btn" title="Вставить список ссылок из буфера">Вставить список</button>
+              <button type="button" id="queue-copy-btn" class="btn" title="Скопировать очередь текстом">Копировать</button>
+            </div>
             <button type="button" id="queue-next-btn" class="btn primary full">Следующее видео</button>
           </div>
         </div>
@@ -88,6 +95,10 @@
         <label>
           <span>Никнейм</span>
           <input id="cfg-name" type="text" placeholder="guest" maxlength="40" required />
+        </label>
+        <label class="checkbox-row">
+          <input id="cfg-auto-pause-buffering" type="checkbox" />
+          <span>Мягкая пауза при буферизации партнёра</span>
         </label>
 
         <div class="login-row">

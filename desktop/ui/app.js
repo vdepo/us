@@ -20,6 +20,7 @@
       server: "127.0.0.1:8765",
       secret: "",
       name: "guest",
+      autoPauseOnBuffering: false,
     };
   }
 
@@ -311,7 +312,9 @@
     head.className = "msg-head";
     const timeStr = m.ts ? new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
     const editedMark = m.editedAt ? " · изм." : "";
-    head.innerHTML = `<strong></strong><span>${timeStr}${editedMark}</span>`;
+    const isReadByOther = isOwn && Array.isArray(m.readBy) && m.readBy.some((uid) => uid && uid !== state.cfg.userId);
+    const readMark = isReadByOther ? `<span class="msg-read" title="прочитано"> ✓✓</span>` : "";
+    head.innerHTML = `<strong></strong><span>${timeStr}${editedMark}${readMark}</span>`;
     head.querySelector("strong").textContent = m.user?.name || "guest";
 
     const actions = document.createElement("span");
@@ -328,6 +331,17 @@
       $("chat-input").focus();
     };
     actions.appendChild(replyBtn);
+
+    if (m.id) {
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "msg-act-btn";
+      const isPinned = state.room.pinnedMessageId === m.id;
+      pinBtn.textContent = "📌";
+      pinBtn.title = isPinned ? "открепить" : "закрепить";
+      pinBtn.onclick = () => sendWS({ type: "chat_pin", messageId: isPinned ? "" : m.id });
+      actions.appendChild(pinBtn);
+    }
 
     if (isOwn && m.id) {
       const editBtn = document.createElement("button");
@@ -375,6 +389,110 @@
     return el;
   }
 
+  function formatTimecode(sec) {
+    const total = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  const typingTimers = new Map();
+  let localTypingSent = false;
+  let localTypingStopTimer = null;
+  let lastSentReadId = "";
+
+  const bufferingTimers = new Map();
+  let lastSentBuffering = false;
+  let autoPausedForPartnerBuffering = false;
+
+  function renderPinBanner() {
+    const banner = $("chat-pin-banner");
+    if (!banner) return;
+    const pinId = state.room.pinnedMessageId;
+    const msg = pinId ? state.room.messages.find((m) => m.id === pinId) : null;
+    if (!msg) {
+      banner.classList.add("hidden");
+      banner.textContent = "";
+      return;
+    }
+    banner.textContent = "";
+    const textSpan = document.createElement("span");
+    textSpan.className = "chat-pin-text";
+    textSpan.textContent = `📌 ${msg.user?.name || "guest"}: ${msg.text || ""}`;
+    textSpan.title = msg.text || "";
+    textSpan.onclick = () => {
+      for (const el of chatList.children) {
+        if (el.dataset.msgId === msg.id) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          break;
+        }
+      }
+    };
+    const unpinBtn = document.createElement("button");
+    unpinBtn.type = "button";
+    unpinBtn.className = "msg-act-btn";
+    unpinBtn.textContent = "✕";
+    unpinBtn.title = "открепить";
+    unpinBtn.onclick = () => sendWS({ type: "chat_pin", messageId: "" });
+    banner.append(textSpan, unpinBtn);
+    banner.classList.remove("hidden");
+  }
+
+  function renderTypingBar() {
+    const bar = $("chat-typing-bar");
+    if (!bar) return;
+    const names = [];
+    for (const uid of typingTimers.keys()) {
+      const u = (state.room.users || []).find((x) => x.id === uid);
+      names.push(u?.name || "кто-то");
+    }
+    if (!names.length) {
+      bar.classList.add("hidden");
+      bar.textContent = "";
+      return;
+    }
+    bar.textContent = names.length === 1 ? `${names[0]} печатает…` : `${names.join(", ")} печатают…`;
+    bar.classList.remove("hidden");
+  }
+
+  function notifyLocalTyping(active) {
+    clearTimeout(localTypingStopTimer);
+    if (active) {
+      if (!localTypingSent) {
+        localTypingSent = true;
+        sendWS({ type: "chat_typing", typing: true });
+      }
+      localTypingStopTimer = setTimeout(() => {
+        if (localTypingSent) {
+          localTypingSent = false;
+          sendWS({ type: "chat_typing", typing: false });
+        }
+      }, 3000);
+    } else if (localTypingSent) {
+      localTypingSent = false;
+      sendWS({ type: "chat_typing", typing: false });
+    }
+  }
+
+  function markLatestChatRead() {
+    if (!state.connected || sidebar.classList.contains("hidden")) return;
+    const chatTab = $("tab-chat");
+    if (!chatTab || !chatTab.classList.contains("active")) return;
+    const msgs = state.room.messages || [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m.id && m.user?.id !== state.cfg.userId) {
+        if (lastSentReadId !== m.id) {
+          lastSentReadId = m.id;
+          sendWS({ type: "chat_read", messageId: m.id });
+        }
+        return;
+      }
+    }
+  }
+
   function renderChat() {
     chatList.textContent = "";
     const frag = document.createDocumentFragment();
@@ -383,6 +501,8 @@
     }
     chatList.appendChild(frag);
     chatList.scrollTop = chatList.scrollHeight;
+    renderPinBanner();
+    markLatestChatRead();
   }
 
   function appendChatMessage(m) {
@@ -417,7 +537,7 @@
       queueList.appendChild(empty);
       return;
     }
-    for (const item of q) {
+    q.forEach((item, idx) => {
       const row = document.createElement("div");
       row.className = "queue-item";
 
@@ -425,6 +545,28 @@
       title.className = "queue-title";
       title.textContent = item.title || item.sourceUrl || item.videoId;
       title.title = title.textContent;
+
+      if (q.length > 1) {
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "btn";
+        upBtn.textContent = "↑";
+        upBtn.title = "поднять выше";
+        upBtn.disabled = idx === 0;
+        upBtn.onclick = () => sendWS({ type: "queue_move", queueItemId: item.id, toIndex: idx - 1 });
+
+        const downBtn = document.createElement("button");
+        downBtn.type = "button";
+        downBtn.className = "btn";
+        downBtn.textContent = "↓";
+        downBtn.title = "опустить ниже";
+        downBtn.disabled = idx === q.length - 1;
+        downBtn.onclick = () => sendWS({ type: "queue_move", queueItemId: item.id, toIndex: idx + 1 });
+
+        row.append(title, upBtn, downBtn);
+      } else {
+        row.append(title);
+      }
 
       const playBtn = document.createElement("button");
       playBtn.type = "button";
@@ -438,9 +580,9 @@
       delBtn.textContent = "✕";
       delBtn.onclick = () => sendWS({ type: "queue_remove", queueItemId: item.id });
 
-      row.append(title, playBtn, delBtn);
+      row.append(playBtn, delBtn);
       queueList.appendChild(row);
-    }
+    });
   }
 
   function loadCurrentRoomMedia() {
@@ -488,17 +630,51 @@
           users: r.users || [],
           messages: r.messages || [],
           queue: r.queue || [],
+          pinnedMessageId: r.pinnedMessageId || "",
         };
+        for (const t of typingTimers.values()) clearTimeout(t);
+        typingTimers.clear();
+        for (const t of bufferingTimers.values()) clearTimeout(t);
+        bufferingTimers.clear();
+        lastSentBuffering = false;
+        autoPausedForPartnerBuffering = false;
+        lastSentReadId = "";
+        renderTypingBar();
         renderUsers();
         renderChat();
         renderQueue();
         loadCurrentRoomMedia();
         break;
       }
-      case "users":
+      case "users": {
         state.room.users = msg.users || [];
+        const aliveIds = new Set(state.room.users.map((u) => u.id));
+        for (const [uid, t] of typingTimers.entries()) {
+          if (!aliveIds.has(uid)) {
+            clearTimeout(t);
+            typingTimers.delete(uid);
+          }
+        }
+        for (const [uid, t] of bufferingTimers.entries()) {
+          if (!aliveIds.has(uid)) {
+            clearTimeout(t);
+            bufferingTimers.delete(uid);
+          }
+        }
+        if (bufferingTimers.size === 0 && autoPausedForPartnerBuffering) {
+          autoPausedForPartnerBuffering = false;
+          if (!state.room.playing && state.room.videoId) {
+            const t = expectedRoomTime();
+            state.room.playing = true;
+            state.room.time = t;
+            state.room.updatedAt = serverNowMs();
+            sendWS({ type: "playback", action: "play", time: t, seq: state.room.seq });
+          }
+        }
+        renderTypingBar();
         renderUsers();
         break;
+      }
       case "video_load":
         state.room.provider = msg.provider || "youtube";
         state.room.videoId = msg.videoId || "";
@@ -528,9 +704,102 @@
       }
       case "chat_message":
         if (msg.message) {
+          if (msg.message.user?.id && typingTimers.has(msg.message.user.id)) {
+            clearTimeout(typingTimers.get(msg.message.user.id));
+            typingTimers.delete(msg.message.user.id);
+            renderTypingBar();
+          }
           state.room.messages.push(msg.message);
           if (state.room.messages.length > 100) state.room.messages.shift();
           appendChatMessage(msg.message);
+          markLatestChatRead();
+        }
+        break;
+      case "chat_pin":
+        state.room.pinnedMessageId = msg.messageId || "";
+        renderPinBanner();
+        renderChat();
+        break;
+      case "chat_typing":
+        if (msg.senderId && msg.senderId !== state.cfg.userId) {
+          if (typingTimers.has(msg.senderId)) {
+            clearTimeout(typingTimers.get(msg.senderId));
+            typingTimers.delete(msg.senderId);
+          }
+          if (msg.typing) {
+            typingTimers.set(
+              msg.senderId,
+              setTimeout(() => {
+                typingTimers.delete(msg.senderId);
+                renderTypingBar();
+              }, 5000)
+            );
+          }
+          renderTypingBar();
+        }
+        break;
+      case "chat_read":
+        if (msg.senderId && msg.messageId) {
+          let reached = false;
+          for (const m of state.room.messages) {
+            if (!Array.isArray(m.readBy)) m.readBy = [];
+            if (!m.readBy.includes(msg.senderId)) m.readBy.push(msg.senderId);
+            if (m.id === msg.messageId) {
+              reached = true;
+              break;
+            }
+          }
+          if (reached) renderChat();
+        }
+        break;
+      case "buffering":
+        if (msg.senderId && msg.senderId !== state.cfg.userId) {
+          if (bufferingTimers.has(msg.senderId)) {
+            clearTimeout(bufferingTimers.get(msg.senderId));
+            bufferingTimers.delete(msg.senderId);
+          }
+          const peer = (state.room.users || []).find((u) => u.id === msg.senderId);
+          const peerName = peer?.name || "партнёр";
+          if (msg.buffering) {
+            bufferingTimers.set(
+              msg.senderId,
+              setTimeout(() => {
+                bufferingTimers.delete(msg.senderId);
+                if (bufferingTimers.size === 0 && autoPausedForPartnerBuffering) {
+                  autoPausedForPartnerBuffering = false;
+                  if (!state.room.playing && state.room.videoId) {
+                    const t = expectedRoomTime();
+                    state.room.playing = true;
+                    state.room.time = t;
+                    state.room.updatedAt = serverNowMs();
+                    sendWS({ type: "playback", action: "play", time: t, seq: state.room.seq });
+                  }
+                }
+                if (state.connected && bufferingTimers.size === 0) syncPill.textContent = "synced";
+              }, 12000)
+            );
+            syncPill.textContent = `${peerName} буферизует…`;
+            if (state.cfg.autoPauseOnBuffering && state.room.playing && !autoPausedForPartnerBuffering && state.room.videoId) {
+              autoPausedForPartnerBuffering = true;
+              const t = expectedRoomTime();
+              state.room.playing = false;
+              state.room.time = t;
+              state.room.updatedAt = serverNowMs();
+              sendWS({ type: "playback", action: "pause", time: t, seq: state.room.seq });
+            }
+          } else {
+            if (bufferingTimers.size === 0 && state.connected) syncPill.textContent = "synced";
+            if (bufferingTimers.size === 0 && autoPausedForPartnerBuffering) {
+              autoPausedForPartnerBuffering = false;
+              if (!state.room.playing && state.room.videoId) {
+                const t = expectedRoomTime();
+                state.room.playing = true;
+                state.room.time = t;
+                state.room.updatedAt = serverNowMs();
+                sendWS({ type: "playback", action: "play", time: t, seq: state.room.seq });
+              }
+            }
+          }
         }
         break;
       case "chat_reaction": {
@@ -666,6 +935,11 @@
       sendWS({ type: "playback", action: p.action, time: t, seq: state.room.seq });
     } else if (p.type === "sync_status" && p.mode) {
       syncPill.textContent = p.mode;
+      const isBuffering = p.mode === "buffering" && !!state.room.videoId && state.connected;
+      if (isBuffering !== lastSentBuffering) {
+        lastSentBuffering = isBuffering;
+        if (state.connected) sendWS({ type: "buffering", buffering: isBuffering });
+      }
     }
   });
 
@@ -690,9 +964,42 @@
     }
   });
 
+  async function enqueueBatch(rawText) {
+    const lines = String(rawText || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let added = 0;
+    for (const line of lines) {
+      try {
+        const media = await resolveInput(line);
+        sendWS({
+          type: "queue_add",
+          provider: media.provider,
+          videoId: media.videoId,
+          embedUrl: media.embedUrl,
+          sourceUrl: media.sourceUrl,
+          title: media.sourceUrl || line,
+        });
+        added++;
+      } catch (_) {}
+    }
+    return added;
+  }
+
   $("queue-add-btn").addEventListener("click", async () => {
     const raw = $("url-input").value.trim();
     if (!raw) return;
+    if (raw.includes("\n")) {
+      const added = await enqueueBatch(raw);
+      if (added > 0) {
+        $("url-input").value = "";
+        syncPill.textContent = `+${added} в очередь`;
+      } else {
+        syncPill.textContent = "нет валидных ссылок";
+      }
+      return;
+    }
     try {
       const media = await resolveInput(raw);
       sendWS({
@@ -709,12 +1016,58 @@
     }
   });
 
+  $("queue-paste-btn")?.addEventListener("click", async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      const added = await enqueueBatch(text);
+      syncPill.textContent = added > 0 ? `+${added} в очередь` : "в буфере нет ссылок";
+    } catch (_) {
+      syncPill.textContent = "нет доступа к буферу";
+    }
+  });
+
+  $("queue-copy-btn")?.addEventListener("click", async () => {
+    const lines = (state.room.queue || [])
+      .map((i) => i.sourceUrl || i.embedUrl)
+      .filter(Boolean)
+      .join("\n");
+    if (!lines) {
+      syncPill.textContent = "очередь пуста";
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(lines);
+      syncPill.textContent = "очередь скопирована";
+    } catch (_) {
+      syncPill.textContent = "не удалось скопировать";
+    }
+  });
+
   $("queue-next-btn").addEventListener("click", () => {
     sendWS({ type: "queue_play_next" });
   });
 
+  $("chat-timecode-btn")?.addEventListener("click", () => {
+    const input = $("chat-input");
+    const tc = formatTimecode(expectedRoomTime());
+    const prefix = input.value && !input.value.endsWith(" ") ? " " : "";
+    input.value = `${input.value}${prefix}${tc} `;
+    input.focus();
+  });
+
+  $("chat-input")?.addEventListener("input", (e) => {
+    if (!chatEditing) {
+      notifyLocalTyping(e.target.value.trim().length > 0);
+    }
+  });
+
+  $("chat-input")?.addEventListener("blur", () => {
+    notifyLocalTyping(false);
+  });
+
   $("chat-form").addEventListener("submit", (e) => {
     e.preventDefault();
+    notifyLocalTyping(false);
     const text = $("chat-input").value.trim();
     if (!text) return;
     if (chatEditing) {
@@ -748,6 +1101,7 @@
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       $(`tab-${btn.dataset.tab}`).classList.add("active");
+      if (btn.dataset.tab === "chat") markLatestChatRead();
     });
   });
 
@@ -768,6 +1122,8 @@
     $("cfg-server").value = state.cfg.server;
     $("cfg-secret").value = state.cfg.secret;
     $("cfg-name").value = state.cfg.name;
+    const autoPauseEl = $("cfg-auto-pause-buffering");
+    if (autoPauseEl) autoPauseEl.checked = !!state.cfg.autoPauseOnBuffering;
     setInviteStatus("");
     state.modalOpen = true;
     settingsModal.classList.remove("hidden");
@@ -838,6 +1194,7 @@
     state.cfg.server = server;
     state.cfg.secret = secret;
     state.cfg.name = $("cfg-name").value.trim() || "guest";
+    state.cfg.autoPauseOnBuffering = !!$("cfg-auto-pause-buffering")?.checked;
     saveConfig(state.cfg);
     closeSettings();
     connect();

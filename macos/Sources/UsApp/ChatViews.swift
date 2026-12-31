@@ -2657,7 +2657,17 @@ private enum ChatEmojiShortcodes {
     }
 }
 
+@MainActor
 private enum ChatRichTextBuilder {
+    private struct CacheKey: Hashable {
+        let raw: String
+        let linkColor: Color
+        let enableTimecodes: Bool
+    }
+
+    private static var cache: [CacheKey: AttributedString] = [:]
+    private static let maxCacheEntries = 256
+
     private static let urlRegex = try? NSRegularExpression(
         pattern: #"https?://[^\s<>()\[\]]+"#,
         options: [.caseInsensitive]
@@ -2671,6 +2681,11 @@ private enum ChatRichTextBuilder {
         linkColor: Color,
         enableTimecodes: Bool
     ) -> AttributedString {
+        let key = CacheKey(raw: raw, linkColor: linkColor, enableTimecodes: enableTimecodes)
+        if let cached = cache[key] {
+            return cached
+        }
+
         var result: AttributedString
         if let parsed = try? AttributedString(
             markdown: raw,
@@ -2687,11 +2702,19 @@ private enum ChatRichTextBuilder {
         if let urlRegex {
             for match in urlRegex.matches(in: plain, range: nsRange) {
                 guard let range = Range(match.range, in: plain) else { continue }
-                var urlStr = String(plain[range])
-                while let last = urlStr.last, ".,!?;:".contains(last) {
-                    urlStr.removeLast()
+                var trimmedEnd = range.upperBound
+                while trimmedEnd > range.lowerBound {
+                    let prev = plain.index(before: trimmedEnd)
+                    if ".,!?;:".contains(plain[prev]) {
+                        trimmedEnd = prev
+                    } else {
+                        break
+                    }
                 }
-                guard let attrRange = Range(match.range, in: result) else { continue }
+                let urlStr = String(plain[range.lowerBound..<trimmedEnd])
+                guard !urlStr.isEmpty else { continue }
+                let trimmedNSRange = NSRange(range.lowerBound..<trimmedEnd, in: plain)
+                guard let attrRange = Range(trimmedNSRange, in: result) else { continue }
                 if MediaURLParser.parse(urlStr) != nil {
                     var comps = URLComponents()
                     comps.scheme = "us-media"
@@ -2734,6 +2757,10 @@ private enum ChatRichTextBuilder {
             }
         }
 
+        if cache.count >= maxCacheEntries {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = result
         return result
     }
 }

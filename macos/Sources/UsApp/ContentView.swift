@@ -2483,6 +2483,7 @@ private struct QueuePopoverView: View {
     @Bindable var store: RoomStore
     @Binding var isPresented: Bool
     let palette: AppPalette
+    @State private var dropTargetItemId: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -2501,24 +2502,71 @@ private struct QueuePopoverView: View {
 
                 Spacer()
 
-                if !store.queue.isEmpty {
+                HStack(spacing: 4) {
                     Button {
-                        store.playNextInQueue(autoTriggered: false)
-                        isPresented = false
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "forward.end.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("следующее")
-                                .font(.system(size: 11, weight: .medium))
+                        if let clip = NSPasteboard.general.string(forType: .string) {
+                            let added = store.addURLsToQueueBatch(clip)
+                            if added == 0 {
+                                store.pushToast(
+                                    title: "в буфере нет ссылок",
+                                    detail: "нужны ссылки youtube, vk или .mp4/.m3u8",
+                                    icon: "doc.on.clipboard",
+                                    tone: .warning,
+                                    duration: 2.2
+                                )
+                            }
                         }
-                        .foregroundStyle(AppPalette.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(palette.accentSoft))
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.secondary)
+                            .frame(width: 24, height: 24)
+                            .subtleHoverBackground(cornerRadius: 6)
                     }
                     .buttonStyle(.plain)
-                    .help("включить следующее видео из очереди")
+                    .help("вставить список ссылок из буфера")
+
+                    if !store.queue.isEmpty {
+                        Button {
+                            let text = store.exportQueueURLsText()
+                            guard !text.isEmpty else { return }
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            store.pushToast(
+                                title: "очередь скопирована",
+                                detail: "\(store.queue.count) шт.",
+                                icon: "doc.on.doc",
+                                tone: .success,
+                                duration: 2.0
+                            )
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.secondary)
+                                .frame(width: 24, height: 24)
+                                .subtleHoverBackground(cornerRadius: 6)
+                        }
+                        .buttonStyle(.plain)
+                        .help("скопировать очередь текстом")
+
+                        Button {
+                            store.playNextInQueue(autoTriggered: false)
+                            isPresented = false
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "forward.end.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("следующее")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(AppPalette.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(palette.accentSoft))
+                        }
+                        .buttonStyle(.plain)
+                        .help("включить следующее видео из очереди")
+                    }
                 }
             }
 
@@ -2554,7 +2602,16 @@ private struct QueuePopoverView: View {
 
     private func queueRow(_ item: QueueItem, index: Int) -> some View {
         let provider = MediaProvider(rawOrDefault: item.provider)
-        return HStack(spacing: 10) {
+        let isDropTarget = dropTargetItemId == item.id
+        return HStack(spacing: 8) {
+            if store.queue.count > 1 {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.secondary.opacity(0.6))
+                    .frame(width: 14, height: 22)
+                    .help("перетащи, чтобы изменить порядок")
+            }
+
             Button {
                 store.playNextInQueue(autoTriggered: false, itemId: item.id)
                 isPresented = false
@@ -2625,7 +2682,24 @@ private struct QueuePopoverView: View {
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(index == 0 ? AppPalette.accent.opacity(0.08) : palette.surfaceMuted.opacity(0.55))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(isDropTarget ? AppPalette.accent : Color.clear, lineWidth: 1.25)
+                )
         )
+        .draggable(item.id)
+        .dropDestination(for: String.self) { items, _ in
+            dropTargetItemId = nil
+            guard let draggedId = items.first, draggedId != item.id else { return false }
+            store.moveQueueItem(id: draggedId, toIndex: index)
+            return true
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetItemId = item.id
+            } else if dropTargetItemId == item.id {
+                dropTargetItemId = nil
+            }
+        }
     }
 
     private func providerLabel(_ provider: MediaProvider) -> String {

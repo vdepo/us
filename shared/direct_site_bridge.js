@@ -964,6 +964,7 @@
   function startObserving() {
     if (document.documentElement) {
       const observer = new MutationObserver((mutations) => {
+        if (isVideoHealthy(currentVideo)) return;
         let hasStructuralChange = false;
         for (let i = 0; i < mutations.length; i++) {
           const m = mutations[i];
@@ -973,7 +974,7 @@
           }
         }
         if (!hasStructuralChange) return;
-        scheduleScan(isVideoHealthy(currentVideo) ? 650 : 160);
+        scheduleScan(160);
       });
       observer.observe(document.documentElement, { childList: true, subtree: true });
     }

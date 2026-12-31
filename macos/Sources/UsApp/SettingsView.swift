@@ -903,6 +903,38 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         sectionLabel("плеер")
                         HStack(spacing: 10) {
+                            Image(systemName: "hourglass")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.secondary)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("мягкая пауза при буферизации")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(palette.foreground)
+                                Text("ставить видео на паузу, пока партнёр подгружает")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.secondary)
+                            }
+
+                            Spacer()
+
+                            Toggle("", isOn: $store.autoPauseOnPartnerBuffering)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+
+                        HStack(spacing: 10) {
                             Image(systemName: "trash")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(store.hasActiveMedia ? AppPalette.danger : palette.secondary.opacity(0.5))

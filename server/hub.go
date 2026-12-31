@@ -97,6 +97,7 @@ type IncomingMessage struct {
 	URL         string       `json:"url,omitempty"`
 	Title       string       `json:"title,omitempty"`
 	QueueItemID string       `json:"queueItemId,omitempty"`
+	ToIndex     int          `json:"toIndex,omitempty"`
 	Action      string       `json:"action,omitempty"`
 	Time        float64      `json:"time,omitempty"`
 	StartTime   float64      `json:"startTime,omitempty"`
@@ -108,6 +109,7 @@ type IncomingMessage struct {
 	MessageID   string       `json:"messageId,omitempty"`
 	Emoji       string       `json:"emoji,omitempty"`
 	Typing      bool         `json:"typing,omitempty"`
+	Buffering   bool         `json:"buffering,omitempty"`
 }
 
 type OutgoingMessage struct {
@@ -134,6 +136,7 @@ type OutgoingMessage struct {
 	Queue      []QueueItem         `json:"queue,omitempty"`
 	Emoji      string              `json:"emoji,omitempty"`
 	Typing     *bool               `json:"typing,omitempty"`
+	Buffering  *bool               `json:"buffering,omitempty"`
 }
 
 func (m OutgoingMessage) MarshalJSON() ([]byte, error) {
@@ -429,10 +432,14 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 		h.handleQueueAdd(c, msg)
 	case "queue_remove":
 		h.handleQueueRemove(c, msg.QueueItemID)
+	case "queue_move":
+		h.handleQueueMove(c, msg.QueueItemID, msg.ToIndex)
 	case "queue_play_next":
 		h.handleQueuePlayNext(c, msg)
 	case "video_reaction":
 		h.handleVideoReaction(c, msg.Emoji)
+	case "buffering":
+		h.handleBuffering(c, msg.Buffering)
 	}
 }
 
@@ -948,6 +955,21 @@ func (h *Hub) handleChatTyping(c *Client, typing bool) {
 	}, c)
 }
 
+func (h *Hub) handleBuffering(c *Client, buffering bool) {
+	h.mu.RLock()
+	senderID := c.user.ID
+	h.mu.RUnlock()
+	if senderID == "" {
+		return
+	}
+	val := buffering
+	h.broadcast(OutgoingMessage{
+		Type:      "buffering",
+		SenderID:  senderID,
+		Buffering: &val,
+	}, c)
+}
+
 func (h *Hub) handleQueueAdd(c *Client, msg IncomingMessage) {
 	provider, videoID, embedURL, sourceURL, ok := parseMediaInput(msg)
 	if !ok {
@@ -1001,6 +1023,49 @@ func (h *Hub) handleQueueRemove(c *Client, itemID string) {
 		return
 	}
 	h.queue = slices.Delete(h.queue, idx, idx+1)
+	cloned := make([]QueueItem, len(h.queue))
+	copy(cloned, h.queue)
+	senderID := c.user.ID
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:     "queue_state",
+		SenderID: senderID,
+		Queue:    cloned,
+	}, nil)
+}
+
+func (h *Hub) handleQueueMove(c *Client, itemID string, toIndex int) {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return
+	}
+
+	h.mu.Lock()
+	idx := -1
+	for i := range h.queue {
+		if h.queue[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || len(h.queue) < 2 {
+		h.mu.Unlock()
+		return
+	}
+	if toIndex < 0 {
+		toIndex = 0
+	}
+	if toIndex >= len(h.queue) {
+		toIndex = len(h.queue) - 1
+	}
+	if idx == toIndex {
+		h.mu.Unlock()
+		return
+	}
+	item := h.queue[idx]
+	h.queue = slices.Delete(h.queue, idx, idx+1)
+	h.queue = slices.Insert(h.queue, toIndex, item)
 	cloned := make([]QueueItem, len(h.queue))
 	copy(cloned, h.queue)
 	senderID := c.user.ID

@@ -238,6 +238,7 @@ struct OutgoingWSMessage: Encodable, Sendable {
     var url: String?
     var title: String?
     var queueItemId: String?
+    var toIndex: Int?
     var action: String?
     var time: Double?
     var startTime: Double?
@@ -248,6 +249,7 @@ struct OutgoingWSMessage: Encodable, Sendable {
     var messageId: String?
     var emoji: String?
     var typing: Bool?
+    var buffering: Bool?
 }
 
 struct IncomingWSMessage: Decodable, Sendable {
@@ -274,6 +276,7 @@ struct IncomingWSMessage: Decodable, Sendable {
     var queue: [QueueItem]?
     var emoji: String?
     var typing: Bool?
+    var buffering: Bool?
 }
 
 enum SyncStatus: Equatable, Sendable {
@@ -440,8 +443,7 @@ enum MediaURLParser {
             )
         }
 
-        let pairPattern = #"(?:video|clip)(-?\d+)_(\d+)"#
-        if let regex = try? NSRegularExpression(pattern: pairPattern) {
+        if let regex = Self.vkPairRegex {
             let candidates = [url.path, queryValue("z") ?? ""]
             for candidate in candidates where !candidate.isEmpty {
                 let range = NSRange(candidate.startIndex..., in: candidate)
@@ -463,6 +465,8 @@ enum MediaURLParser {
 
         return nil
     }
+
+    private static let vkPairRegex = try? NSRegularExpression(pattern: #"(?:video|clip)(-?\d+)_(\d+)"#)
 
     private static func buildVKEmbedURL(oid: String, id: String, hash: String) -> String {
         var comps = URLComponents(string: "https://vkvideo.ru/video_ext.php")!
