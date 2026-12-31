@@ -134,7 +134,7 @@ final class AppIconManager {
         let key: String
         switch preset {
         case .classic:
-            key = "classic"
+            key = "classic-\(suffix)"
         case .glass:
             key = "glass-\(isDark ? "dark" : "light")-\(suffix)"
         case .accent:
@@ -147,7 +147,7 @@ final class AppIconManager {
         let loaded: NSImage?
         switch preset {
         case .classic:
-            loaded = loadIconFile(named: "classic.png") ?? loadClassicICNS()
+            loaded = loadIconFile(named: "classic-\(suffix).png") ?? loadIconFile(named: "classic.png") ?? loadClassicICNS()
         case .glass:
             loaded = loadIconFile(named: "glass-\(isDark ? "dark" : "light")-\(suffix).png")
         case .accent:
@@ -201,8 +201,11 @@ final class AppIconManager {
         let shouldPersist = persistToBundle && isPackagedApp && !RoomStore.isSnapshotMock
 
         if preset == .classic {
-            let classicImage = image(for: .classic, isDark: isDark)
-            NSApp?.applicationIconImage = classicImage
+            if isPackagedApp {
+                NSApp?.applicationIconImage = nil
+            } else {
+                NSApp?.applicationIconImage = image(for: .classic, isDark: isDark)
+            }
             if shouldPersist {
                 NSWorkspace.shared.setIcon(nil, forFile: Bundle.main.bundlePath, options: [])
             }
@@ -309,12 +312,10 @@ final class AppIconManager {
 
         base.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1.0)
 
-        // Matches SVG accent dot coordinates scaled around (512, 512) for macOS 26 (748/824) vs macOS 15 (1.0)
-        let scale: CGFloat = Self.isLiquidGlassOS ? (748.0 / 824.0) : 1.0
-        let cx: CGFloat = 512 + (768 - 512) * scale
-        let cyTop: CGFloat = 512 + (256 - 512) * scale
-        let cy: CGFloat = 1024 - cyTop
-        let r: CGFloat = 42.5 * scale
+        // Matches SVG accent dot coordinates on 824x824 squircle grid (both macOS 15 and macOS 26/27)
+        let cx: CGFloat = 768
+        let cy: CGFloat = 1024 - 256
+        let r: CGFloat = 42.5
         let dotRect = NSRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
 
         // Cover default blue glow/dot with local background color, then paint tinted dot
