@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import Sparkle
 import SwiftUI
-import UserNotifications
+@preconcurrency import UserNotifications
 
 @MainActor
 @Observable

@@ -5,6 +5,17 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach assets to (e.g. v0.4.5)"
+        required: false
+        type: string
+        default: ""
+      macos_only:
+        description: "Build and attach only macOS app + appcast.xml"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -12,6 +23,7 @@ permissions:
 jobs:
   build-server:
     name: Build server binaries
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.macos_only) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,9 +58,15 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build macOS bundle
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            export APP_VERSION="${GITHUB_REF_NAME#v}"
+          TARGET_TAG="${INPUT_TAG:-}"
+          if [ -z "$TARGET_TAG" ] && [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TARGET_TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ "$TARGET_TAG" == v* ]]; then
+            export APP_VERSION="${TARGET_TAG#v}"
             export APP_BUILD="${APP_VERSION}"
           fi
           ./macos/scripts/build_app.sh
@@ -60,13 +78,18 @@ jobs:
       - name: Sign macOS archive & generate appcast.xml
         working-directory: macos/dist
         env:
+          INPUT_TAG: ${{ inputs.tag }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           SPARKLE_VERSION: "2.11.1"
         run: |
           set -euo pipefail
           set +x
+          TARGET_TAG="${INPUT_TAG:-}"
+          if [ -z "$TARGET_TAG" ] && [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TARGET_TAG="${GITHUB_REF_NAME}"
+          fi
           if [ -z "${SPARKLE_PRIVATE_KEY:-}" ]; then
-            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            if [[ "$TARGET_TAG" == v* ]]; then
               echo "SPARKLE_PRIVATE_KEY secret is required for tagged releases" >&2
               exit 1
             fi
@@ -92,7 +115,7 @@ jobs:
           SIGN_ATTRS="$("$SIGN_UPDATE" --ed-key-file "$KEY_FILE" us-macos-arm64.zip)"
           rm -f "$KEY_FILE"
 
-          TAG="${GITHUB_REF_NAME:-v0.0.0}"
+          TAG="${TARGET_TAG:-v0.0.0}"
           APP_VERSION="${TAG#v}"
           APP_BUILD="${APP_VERSION}"
           PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
@@ -128,6 +151,7 @@ jobs:
 
   build-desktop:
     name: Build Desktop (${{ matrix.os }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.macos_only) }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -293,7 +317,7 @@ jobs:
   publish-macos:
     name: Attach macOS assets to Release
     needs: [build-macos, publish]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ always() && needs.build-macos.result == 'success' && ((startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -311,4 +335,5 @@ jobs:
       - name: Upload macOS assets
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
           files: artifacts-macos/*
