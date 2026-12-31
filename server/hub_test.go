@@ -1071,3 +1071,66 @@ func TestHubQueueMoveAndBuffering(t *testing.T) {
 		t.Fatalf("unexpected buffering false: %+v", bufOff)
 	}
 }
+
+func TestHubChatStatePresence(t *testing.T) {
+	hub := NewHub()
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	defer c1.Close()
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+
+	openTrue := true
+	openFalse := false
+
+	// 1. c1 announces chatOpen=true in hello; c2 is legacy (chatOpen=nil)
+	_ = c1.WriteJSON(IncomingMessage{
+		Type: "hello",
+		User: &UserProfile{ID: "u1", Name: "depo", ChatOpen: &openTrue},
+	})
+	_ = readUntilType(t, c1, "state")
+
+	_ = c2.WriteJSON(IncomingMessage{
+		Type: "hello",
+		User: &UserProfile{ID: "u2", Name: "nina"},
+	})
+	st2 := readUntilType(t, c2, "state")
+	var foundU1, foundU2 *UserProfile
+	for i := range st2.Room.Users {
+		u := &st2.Room.Users[i]
+		if u.ID == "u1" {
+			foundU1 = u
+		}
+		if u.ID == "u2" {
+			foundU2 = u
+		}
+	}
+	if foundU1 == nil || foundU1.ChatOpen == nil || !*foundU1.ChatOpen {
+		t.Fatalf("expected u1 chatOpen=true in snapshot, got %+v", foundU1)
+	}
+	if foundU2 == nil || foundU2.ChatOpen != nil {
+		t.Fatalf("expected legacy u2 chatOpen=nil in snapshot, got %+v", foundU2)
+	}
+
+	// 2. c1 closes chat -> broadcasts chat_state to peers
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_state", ChatOpen: &openFalse})
+	cs := readUntilType(t, c2, "chat_state")
+	if cs.SenderID != "u1" || cs.ChatOpen == nil || *cs.ChatOpen {
+		t.Fatalf("unexpected chat_state: %+v", cs)
+	}
+
+	// 3. profile_update without chatOpen preserves existing chatOpen=false
+	_ = c1.WriteJSON(IncomingMessage{Type: "profile_update", User: &UserProfile{ID: "u1", Name: "depo2"}})
+	usersMsg := readUntilType(t, c2, "users")
+	var updatedU1 *UserProfile
+	for i := range usersMsg.Users {
+		if usersMsg.Users[i].ID == "u1" {
+			updatedU1 = &usersMsg.Users[i]
+		}
+	}
+	if updatedU1 == nil || updatedU1.Name != "depo2" || updatedU1.ChatOpen == nil || *updatedU1.ChatOpen {
+		t.Fatalf("expected preserved chatOpen=false after profile_update, got %+v", updatedU1)
+	}
+}

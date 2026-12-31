@@ -753,6 +753,38 @@ struct SettingsView: View {
                                 )
                         )
 
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.secondary)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("анимация сообщений")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(palette.foreground)
+                                Text("плавное появление новых сообщений в чате")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.secondary)
+                            }
+
+                            Spacer()
+
+                            Toggle("", isOn: $store.chatMessageAnimationsEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.85)
+                                )
+                        )
+
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 10) {
                                 Image(systemName: "hand.tap")

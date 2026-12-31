@@ -102,6 +102,7 @@ final class RoomStore {
         static let notificationSound = "us.notificationSound"
         static let chatPanelWidth = "us.chatPanelWidth"
         static let chatMessageStyle = "us.chatMessageStyle"
+        static let chatMessageAnimationsEnabled = "us.chatMessageAnimationsEnabled"
         static let chatQuickReactionEmoji = "us.chatQuickReactionEmoji"
         static let autoPauseOnPartnerBuffering = "us.autoPauseOnPartnerBuffering"
     }
@@ -193,6 +194,13 @@ final class RoomStore {
             UserDefaults.standard.set(chatMessageStyle.rawValue, forKey: Keys.chatMessageStyle)
         }
     }
+    var chatMessageAnimationsEnabled: Bool = true {
+        didSet {
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(chatMessageAnimationsEnabled, forKey: Keys.chatMessageAnimationsEnabled)
+            }
+        }
+    }
     var chatQuickReactionEmoji: String = RoomStore.defaultChatQuickReactionEmoji {
         didSet {
             let trimmed = chatQuickReactionEmoji.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -216,7 +224,9 @@ final class RoomStore {
 
     var connectionState: ConnectionState = .disconnected
     var users: [UserProfile] = []
+    var lastKnownPartner: UserProfile? = nil
     var messages: [ChatMessage] = []
+    var lastLiveMessageId: String? = nil
     var toasts: [CinemaToast] = []
     var chatDraftText: String = ""
     var chatReplyingTo: ChatMessage? = nil
@@ -285,7 +295,13 @@ final class RoomStore {
     var videoReactions: [FloatingVideoReaction] = []
     var reactionCombo: ReactionComboBadge? = nil
     var centerHUD: CenterHUDNotice? = nil
-    var isMiniMode: Bool = false
+    var isMiniMode: Bool = false {
+        didSet {
+            if isMiniMode != oldValue {
+                syncLocalChatStateIfNeeded()
+            }
+        }
+    }
     var isPlayerMuted: Bool = false
     var customVideoReactions: [String] = RoomStore.quickVideoReactions {
         didSet {
@@ -370,11 +386,15 @@ final class RoomStore {
     @ObservationIgnored private var hoveredToastIds: Set<UUID> = []
     @ObservationIgnored private var lastSentReadMessageId: String = ""
     @ObservationIgnored private var hasReceivedInitialState: Bool = false
+    @ObservationIgnored private var lastSentChatOpen: Bool? = nil
 
     var isChatExpanded: Bool = true {
         didSet {
             if isChatExpanded {
                 unreadCount = 0
+            }
+            if isChatExpanded != oldValue {
+                syncLocalChatStateIfNeeded()
             }
         }
     }
@@ -388,6 +408,9 @@ final class RoomStore {
             } else {
                 showFullscreenChatOverlay = false
             }
+            if isWindowFullscreen != oldValue {
+                syncLocalChatStateIfNeeded()
+            }
         }
     }
     var showFullscreenChatOverlay: Bool = false {
@@ -395,11 +418,35 @@ final class RoomStore {
             if showFullscreenChatOverlay {
                 unreadCount = 0
             }
+            if showFullscreenChatOverlay != oldValue {
+                syncLocalChatStateIfNeeded()
+            }
         }
     }
 
     var isChatVisible: Bool {
         isWindowFullscreen ? showFullscreenChatOverlay : isChatExpanded
+    }
+
+    var isChatEffectivelyOpen: Bool {
+        !isMiniMode && isChatVisible
+    }
+
+    private func syncLocalChatStateIfNeeded(force: Bool = false) {
+        let open = isChatEffectivelyOpen
+        guard connectionState == .connected else { return }
+        if !force, lastSentChatOpen == open { return }
+        lastSentChatOpen = open
+        send(OutgoingWSMessage(type: "chat_state", chatOpen: open))
+    }
+
+    private func updateLastKnownPartner() {
+        if let onlinePartner = users.first(where: { $0.id != userId }) {
+            lastKnownPartner = onlinePartner
+        } else if lastKnownPartner == nil,
+                  let msgPartner = messages.last(where: { $0.user.id != userId })?.user {
+            lastKnownPartner = msgPartner
+        }
     }
 
     func setChatVisible(_ visible: Bool) {
@@ -703,7 +750,8 @@ final class RoomStore {
         UserProfile(
             id: userId,
             name: nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "guest" : nickname.trimmingCharacters(in: .whitespacesAndNewlines),
-            avatar: avatar
+            avatar: avatar,
+            chatOpen: isChatEffectivelyOpen
         )
     }
 
@@ -731,6 +779,9 @@ final class RoomStore {
         self.appIconAppearance = d.string(forKey: Keys.appIconAppearance).flatMap(AppIconAppearance.init(rawValue:)) ?? .matchTheme
         self.notificationSound = d.string(forKey: Keys.notificationSound).flatMap(NotificationSoundOption.init(rawValue:)) ?? .note
         self.chatMessageStyle = d.string(forKey: Keys.chatMessageStyle).flatMap(ChatMessageStyle.init(rawValue:)) ?? .bubbles
+        if d.object(forKey: Keys.chatMessageAnimationsEnabled) != nil {
+            self.chatMessageAnimationsEnabled = d.bool(forKey: Keys.chatMessageAnimationsEnabled)
+        }
         if let savedQuickReaction = d.string(forKey: Keys.chatQuickReactionEmoji)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !savedQuickReaction.isEmpty {
@@ -965,6 +1016,7 @@ final class RoomStore {
         startupBestRttMs = .greatestFiniteMagnitude
         recentClockSamples.removeAll()
         send(OutgoingWSMessage(type: "ping", clientTime: Self.nowMillis()))
+        lastSentChatOpen = isChatEffectivelyOpen
         send(OutgoingWSMessage(type: "hello", user: currentUser))
 
         startupPingTask = Task { [weak self] in
@@ -997,6 +1049,7 @@ final class RoomStore {
         verifyConnectionTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
+        lastSentChatOpen = nil
         if hadTask {
             logger.info("ws disconnect")
         }
@@ -1370,7 +1423,9 @@ final class RoomStore {
             let previousMedia = currentMedia
             self.users = room.users
             self.hasReceivedInitialState = true
+            self.lastLiveMessageId = nil
             self.messages = room.messages
+            self.updateLastKnownPartner()
             self.lastSentReadMessageId = ""
             self.pinnedMessageId = (room.pinnedMessageId?.isEmpty == false) ? room.pinnedMessageId : nil
             self.typingUserIds.removeAll()
@@ -1435,6 +1490,8 @@ final class RoomStore {
                         )
                     }
                     for u in previous where u.id != userId && newById[u.id] == nil {
+                        self.typingExpiryTasks.removeValue(forKey: u.id)?.cancel()
+                        self.typingUserIds.remove(u.id)
                         self.bufferingExpiryTasks.removeValue(forKey: u.id)?.cancel()
                         self.bufferingUserIds.remove(u.id)
                         pushToast(
@@ -1447,6 +1504,7 @@ final class RoomStore {
                         )
                     }
                 }
+                self.updateLastKnownPartner()
             }
 
         case "video_load":
@@ -1529,7 +1587,11 @@ final class RoomStore {
             if let chatMsg = msg.message {
                 self.typingUserIds.remove(chatMsg.user.id)
                 self.typingExpiryTasks.removeValue(forKey: chatMsg.user.id)?.cancel()
+                self.lastLiveMessageId = chatMsg.id
                 self.messages.append(chatMsg)
+                if chatMsg.user.id != userId {
+                    self.lastKnownPartner = chatMsg.user
+                }
                 if self.messages.count > 100 {
                     self.messages.removeFirst(self.messages.count - 100)
                 }
@@ -1635,6 +1697,16 @@ final class RoomStore {
                     }
                 } else {
                     self.typingUserIds.remove(senderId)
+                }
+            }
+
+        case "chat_state":
+            if let senderId = msg.senderId, !senderId.isEmpty, senderId != userId,
+               let chatOpen = msg.chatOpen,
+               let idx = self.users.firstIndex(where: { $0.id == senderId }) {
+                self.users[idx].chatOpen = chatOpen
+                if self.lastKnownPartner?.id == senderId {
+                    self.lastKnownPartner?.chatOpen = chatOpen
                 }
             }
 

@@ -512,7 +512,7 @@ private struct ComposerBannerState: Equatable {
 struct SideChatPanelView: View {
     private static let bottomAnchorID = "chat-bottom-anchor"
     private static let composerBannerAnimation: Animation = .spring(response: 0.28, dampingFraction: 0.86)
-    private static let messageAppearAnimation: Animation = .spring(response: 0.30, dampingFraction: 0.86)
+    private static let messageAppearAnimation: Animation = .timingCurve(0.2, 0.9, 0.25, 1.0, duration: 0.18)
 
     @Bindable var store: RoomStore
     let isFullscreen: Bool
@@ -526,6 +526,7 @@ struct SideChatPanelView: View {
     @State private var unreadWhileScrolledUp: Int = 0
     @State private var lastHandledFocusRequestID: Int = 0
     @State private var lastObservedMessageCount: Int = 0
+    @State private var lastObservedLastMessageId: String? = nil
     @State private var scrollPosition: ScrollPosition = ScrollPosition(edge: .bottom)
     @State private var isRestoringScroll: Bool = false
     @State private var isSearchPresented: Bool = false
@@ -596,8 +597,35 @@ struct SideChatPanelView: View {
         return nil
     }
 
+    private func singlePartnerStatus(for partner: UserProfile) -> (text: String, isAccent: Bool) {
+        if let typing = typingStatusLabel {
+            return (typing, true)
+        }
+        if let chatOpen = partner.chatOpen {
+            return (chatOpen ? "в сети · чат открыт" : "в сети · чат закрыт", false)
+        }
+        return ("в сети", false)
+    }
+
+    private var multiPartnerStatus: (text: String, isAccent: Bool) {
+        if let typing = typingStatusLabel {
+            return (typing, true)
+        }
+        let openCount = otherUsers.filter { $0.chatOpen == true }.count
+        if openCount > 0 {
+            return ("\(otherUsers.count) в сети · чат открыт (\(openCount))", false)
+        }
+        return ("\(otherUsers.count) в сети", false)
+    }
+
     private var shouldAnimateMessageInsertion: Bool {
-        abs(store.messages.count - lastObservedMessageCount) <= 1
+        guard store.chatMessageAnimationsEnabled,
+              let liveId = store.lastLiveMessageId,
+              liveId == store.messages.last?.id,
+              liveId != lastObservedLastMessageId else {
+            return false
+        }
+        return true
     }
 
     private var chatToggleHelp: String {
@@ -744,18 +772,20 @@ struct SideChatPanelView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 if otherUsers.count == 1, let partner = otherUsers.first {
+                    let status = singlePartnerStatus(for: partner)
                     AvatarView(avatar: partner.avatar, name: partner.name, size: 22, showPulse: true)
                     VStack(alignment: .leading, spacing: 0.5) {
                         Text(partner.name)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(palette.foreground)
                             .lineLimit(1)
-                        Text(typingStatusLabel ?? "в комнате")
+                        Text(status.text)
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(typingStatusLabel != nil ? palette.accent : palette.secondary)
+                            .foregroundStyle(status.isAccent ? palette.accent : palette.secondary)
                             .lineLimit(1)
                     }
                 } else if otherUsers.count > 1 {
+                    let status = multiPartnerStatus
                     HStack(spacing: -7) {
                         ForEach(otherUsers.prefix(3)) { user in
                             AvatarView(avatar: user.avatar, name: user.name, size: 22)
@@ -768,9 +798,22 @@ struct SideChatPanelView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(palette.foreground)
                             .lineLimit(1)
-                        Text(typingStatusLabel ?? "\(store.users.count) в комнате")
+                        Text(status.text)
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(typingStatusLabel != nil ? palette.accent : palette.secondary)
+                            .foregroundStyle(status.isAccent ? palette.accent : palette.secondary)
+                            .lineLimit(1)
+                    }
+                } else if let offlinePartner = store.lastKnownPartner {
+                    AvatarView(avatar: offlinePartner.avatar, name: offlinePartner.name, size: 22, showPulse: false)
+                        .opacity(0.6)
+                    VStack(alignment: .leading, spacing: 0.5) {
+                        Text(offlinePartner.name)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(palette.foreground)
+                            .lineLimit(1)
+                        Text("не в сети")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(palette.secondary)
                             .lineLimit(1)
                     }
                 } else {
@@ -778,9 +821,16 @@ struct SideChatPanelView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.accent)
 
-                    Text("чат")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.foreground)
+                    VStack(alignment: .leading, spacing: 0.5) {
+                        Text("чат")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(palette.foreground)
+                            .lineLimit(1)
+                        Text("не в сети")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer()
@@ -931,12 +981,15 @@ struct SideChatPanelView: View {
                                         .zIndex(isMenuFocused ? 5 : 0)
                                         .animation(.easeOut(duration: 0.16), value: focusedMenuMessageId)
                                         .padding(.top, isFirstInSection ? 4 : (groupedPrev ? 1.5 : 8))
-                                        .transition(.asymmetric(
-                                            insertion: .opacity
-                                                .combined(with: .offset(y: 12))
-                                                .combined(with: .scale(scale: 0.94, anchor: isOwn ? .bottomTrailing : .bottomLeading)),
-                                            removal: .opacity
-                                        ))
+                                        .transition(
+                                            (shouldAnimateMessageInsertion && msg.id == store.lastLiveMessageId)
+                                                ? .asymmetric(
+                                                    insertion: .offset(y: 6)
+                                                        .combined(with: .scale(scale: 0.985, anchor: isOwn ? .bottomTrailing : .bottomLeading)),
+                                                    removal: .identity
+                                                )
+                                                : .identity
+                                        )
                                         .id(msg.id)
                                     }
                                 } header: {
@@ -1031,12 +1084,15 @@ struct SideChatPanelView: View {
                 .animation(.spring(response: 0.24, dampingFraction: 0.78), value: unreadWhileScrolledUp)
                 .onAppear {
                     lastObservedMessageCount = store.messages.count
+                    lastObservedLastMessageId = store.messages.last?.id
                     restoreScrollPosition(proxy: proxy)
                 }
                 .onChange(of: store.messages.last?.id) { oldId, newId in
                     let isBulkLoad = (oldId == nil && store.messages.count > 1)
                         || (store.messages.count - lastObservedMessageCount > 1)
+                        || (newId != store.lastLiveMessageId)
                     lastObservedMessageCount = store.messages.count
+                    lastObservedLastMessageId = newId
                     guard newId != nil else { return }
                     if isBulkLoad {
                         if isNearBottom {
@@ -1049,7 +1105,7 @@ struct SideChatPanelView: View {
                     let isOwnLast = store.messages.last?.user.id == store.userId
                     if isNearBottom || isOwnLast {
                         unreadWhileScrolledUp = 0
-                        scrollToBottom(proxy: proxy, animated: true)
+                        scrollToBottom(proxy: proxy, animated: store.chatMessageAnimationsEnabled)
                         markVisibleMessagesRead()
                     } else {
                         unreadWhileScrolledUp += 1

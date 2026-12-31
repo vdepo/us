@@ -38,9 +38,10 @@ const (
 var ytIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 
 type UserProfile struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Avatar string `json:"avatar"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Avatar   string `json:"avatar"`
+	ChatOpen *bool  `json:"chatOpen,omitempty"`
 }
 
 type ChatReplyPreview struct {
@@ -110,6 +111,7 @@ type IncomingMessage struct {
 	Emoji       string       `json:"emoji,omitempty"`
 	Typing      bool         `json:"typing,omitempty"`
 	Buffering   bool         `json:"buffering,omitempty"`
+	ChatOpen    *bool        `json:"chatOpen,omitempty"`
 }
 
 type OutgoingMessage struct {
@@ -137,6 +139,7 @@ type OutgoingMessage struct {
 	Emoji      string              `json:"emoji,omitempty"`
 	Typing     *bool               `json:"typing,omitempty"`
 	Buffering  *bool               `json:"buffering,omitempty"`
+	ChatOpen   *bool               `json:"chatOpen,omitempty"`
 }
 
 func (m OutgoingMessage) MarshalJSON() ([]byte, error) {
@@ -407,7 +410,7 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 			ClientTime: msg.ClientTime,
 		})
 	case "hello", "profile_update":
-		h.handleProfile(c, msg.User, msg.Type == "hello")
+		h.handleProfile(c, msg.User, msg.ChatOpen, msg.Type == "hello")
 	case "video_load":
 		h.handleVideoLoad(c, msg)
 	case "video_clear":
@@ -424,6 +427,8 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 		h.handleChatPin(c, msg.MessageID)
 	case "chat_typing":
 		h.handleChatTyping(c, msg.Typing)
+	case "chat_state":
+		h.handleChatState(c, msg.ChatOpen)
 	case "chat_read":
 		h.handleChatRead(c, msg.MessageID)
 	case "chat_react":
@@ -443,7 +448,7 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 	}
 }
 
-func (h *Hub) handleProfile(c *Client, u *UserProfile, sendSnapshot bool) {
+func (h *Hub) handleProfile(c *Client, u *UserProfile, topLevelChatOpen *bool, sendSnapshot bool) {
 	h.mu.Lock()
 	if u != nil {
 		if id := strings.TrimSpace(u.ID); id != "" {
@@ -455,6 +460,14 @@ func (h *Hub) handleProfile(c *Client, u *UserProfile, sendSnapshot bool) {
 		if len(u.Avatar) <= maxAvatarBytes {
 			c.user.Avatar = strings.TrimSpace(u.Avatar)
 		}
+		if u.ChatOpen != nil {
+			val := *u.ChatOpen
+			c.user.ChatOpen = &val
+		}
+	}
+	if topLevelChatOpen != nil {
+		val := *topLevelChatOpen
+		c.user.ChatOpen = &val
 	}
 	if c.user.ID == "" {
 		c.user.ID = randomID(8)
@@ -952,6 +965,27 @@ func (h *Hub) handleChatTyping(c *Client, typing bool) {
 		Type:     "chat_typing",
 		SenderID: senderID,
 		Typing:   &val,
+	}, c)
+}
+
+func (h *Hub) handleChatState(c *Client, chatOpen *bool) {
+	if chatOpen == nil {
+		return
+	}
+	val := *chatOpen
+	h.mu.Lock()
+	senderID := c.user.ID
+	if senderID == "" {
+		h.mu.Unlock()
+		return
+	}
+	c.user.ChatOpen = &val
+	h.mu.Unlock()
+
+	h.broadcast(OutgoingMessage{
+		Type:     "chat_state",
+		SenderID: senderID,
+		ChatOpen: &val,
 	}, c)
 }
 

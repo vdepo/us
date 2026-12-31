@@ -46,12 +46,14 @@ JSON text frames, max message size `512 KB`, per-client rate limit (`burst=25`, 
 | `type` | Key fields | Behavior |
 | --- | --- | --- |
 | `ping` | `clientTime` (ms) | Replies with `pong` (`serverTime`, `clientTime`) for RTT/clock offset |
-| `hello` | `user: { id, name, avatar }` | Registers profile, sends full `state` snapshot to caller, broadcasts `users` |
+| `hello` | `user: { id, name, avatar, chatOpen? }` | Registers profile (optional `chatOpen` bool), sends full `state` snapshot to caller, broadcasts `users` |
 | `profile_update` | `user: { id, name, avatar }` | Updates profile (`avatar` <= 256 KB), broadcasts `users` |
 | `video_load` | `provider`, `videoId`/`url`/`embedUrl`/`sourceUrl`, `startTime` | Loads media for room, increments `seq`, broadcasts `video_load` |
 | `video_clear` | — | Clears active media, increments `seq`, broadcasts `video_clear` |
 | `playback` | `action` (`play`\|`pause`\|`seek`), `time` (sec), `seq` | Updates playback state, increments `seq`, broadcasts `playback` |
 | `chat_send` | `text` (<= 1000 runes) | Appends to history (last 100), broadcasts `chat_message` |
+| `chat_typing` | `typing` (bool) | Broadcasts ephemeral `chat_typing` to peers |
+| `chat_state` | `chatOpen` (bool) | Updates caller's `chatOpen` presence and broadcasts `chat_state` to peers |
 | `chat_react` | `messageId`, `emoji` | Toggles emoji (<= 3 per user per message), broadcasts `chat_reaction` |
 | `queue_add` | `provider`, `videoId`/`url`/`embedUrl`/`sourceUrl`, `title` (<= 140 runes) | Appends to queue (max 50), broadcasts `queue_state` |
 | `queue_remove` | `queueItemId` | Removes item from queue, broadcasts `queue_state` |
@@ -67,6 +69,8 @@ JSON text frames, max message size `512 KB`, per-client rate limit (`burst=25`, 
 - `video_clear`: `{ type, senderId, seq }`
 - `playback`: `{ type, senderId, action, time, updatedAt, serverTime, seq }`
 - `chat_message`: `{ type, message }`
+- `chat_typing`: `{ type, senderId, typing }`
+- `chat_state`: `{ type, senderId, chatOpen }`
 - `chat_reaction`: `{ type, messageId, reactions }`
 - `queue_state`: `{ type, queue }`
 - `video_reaction`: `{ type, senderId, emoji }`

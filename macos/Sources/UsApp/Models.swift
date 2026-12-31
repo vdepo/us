@@ -4,6 +4,7 @@ struct UserProfile: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var name: String
     var avatar: String
+    var chatOpen: Bool? = nil
 }
 
 struct ChatReplyPreview: Codable, Equatable, Sendable {
@@ -250,6 +251,7 @@ struct OutgoingWSMessage: Encodable, Sendable {
     var emoji: String?
     var typing: Bool?
     var buffering: Bool?
+    var chatOpen: Bool?
 }
 
 struct IncomingWSMessage: Decodable, Sendable {
@@ -277,6 +279,7 @@ struct IncomingWSMessage: Decodable, Sendable {
     var emoji: String?
     var typing: Bool?
     var buffering: Bool?
+    var chatOpen: Bool?
 }
 
 enum SyncStatus: Equatable, Sendable {
