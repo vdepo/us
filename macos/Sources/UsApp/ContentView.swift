@@ -641,6 +641,9 @@ struct ContentView: View {
             if !combo.bypassesTextFocus && isTextFocused {
                 return false
             }
+            if event.isARepeat && action != .seekBack && action != .seekForward {
+                return true
+            }
             return performShortcut(action)
         }
 
@@ -2359,7 +2362,6 @@ private struct WatchHistoryPopoverView: View {
             }
         }
         .frame(width: 340)
-        .background(palette.background)
     }
 
     private func historyRow(_ item: WatchHistoryItem) -> some View {
@@ -2548,7 +2550,6 @@ private struct QueuePopoverView: View {
         }
         .padding(14)
         .frame(width: 340)
-        .background(palette.background)
     }
 
     private func queueRow(_ item: QueueItem, index: Int) -> some View {

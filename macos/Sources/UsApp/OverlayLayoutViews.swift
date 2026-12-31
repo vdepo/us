@@ -568,7 +568,6 @@ struct ReactionBarEditorPopover: View {
         }
         .padding(14)
         .frame(width: 304)
-        .background(palette.background)
         .foregroundStyle(palette.foreground)
     }
 

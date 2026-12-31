@@ -39,6 +39,325 @@ enum ThemeMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum AppIconPreset: String, CaseIterable, Identifiable, Sendable {
+    case classic
+    case glass
+    case accent
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .classic: return "классика"
+        case .glass: return "glass"
+        case .accent: return "акцент"
+        }
+    }
+}
+
+enum AppIconAppearance: String, CaseIterable, Identifiable, Sendable {
+    case matchTheme
+    case light
+    case dark
+    case system
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .matchTheme: return "по теме"
+        case .light: return "светлая"
+        case .dark: return "тёмная"
+        case .system: return "система"
+        }
+    }
+}
+
+@MainActor
+final class AppIconManager {
+    static let shared = AppIconManager()
+
+    static let presetStorageKey = "us.appIconPreset"
+    static let appearanceStorageKey = "us.appIconAppearance"
+
+    private var currentPreset: AppIconPreset = .classic
+    private var currentAppearance: AppIconAppearance = .matchTheme
+    private var currentThemeMode: ThemeMode = .dark
+    private var currentAccentTheme: AccentTheme = .blue
+    private var systemThemeObserver: NSObjectProtocol?
+    private var imageCache: [String: NSImage] = [:]
+    private var lastAppliedKey: String?
+
+    private init() {}
+
+    func isSystemDark() -> Bool {
+        if let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") {
+            return style.lowercased() == "dark"
+        }
+        return NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    func resolveIsDark(appearance: AppIconAppearance, themeMode: ThemeMode) -> Bool {
+        switch appearance {
+        case .light: return false
+        case .dark: return true
+        case .system: return isSystemDark()
+        case .matchTheme:
+            switch themeMode {
+            case .dark: return true
+            case .light: return false
+            case .system: return isSystemDark()
+            }
+        }
+    }
+
+    func previewImage(
+        preset: AppIconPreset,
+        appearance: AppIconAppearance,
+        themeMode: ThemeMode,
+        accentTheme: AccentTheme
+    ) -> NSImage? {
+        let isDark = resolveIsDark(appearance: appearance, themeMode: themeMode)
+        return image(for: preset, isDark: isDark, accentTheme: accentTheme)
+    }
+
+    func image(for preset: AppIconPreset, isDark: Bool, accentTheme: AccentTheme = .blue) -> NSImage? {
+        let key: String
+        switch preset {
+        case .classic:
+            key = "classic"
+        case .glass:
+            key = "glass-\(isDark ? "dark" : "light")"
+        case .accent:
+            key = "accent-\(isDark ? "dark" : "light")-\(accentTheme.rawValue)"
+        }
+        if let cached = imageCache[key] {
+            return cached
+        }
+
+        let loaded: NSImage?
+        switch preset {
+        case .classic:
+            loaded = loadIconFile(named: "classic.png") ?? loadClassicICNS()
+        case .glass:
+            loaded = loadIconFile(named: isDark ? "glass-dark.png" : "glass-light.png")
+        case .accent:
+            if let base = loadIconFile(named: isDark ? "accent-dark.png" : "accent-light.png") {
+                if accentTheme == .blue {
+                    loaded = base
+                } else {
+                    loaded = tintAccentDot(on: base, accentTheme: accentTheme, isDark: isDark)
+                }
+            } else {
+                loaded = nil
+            }
+        }
+
+        if let loaded {
+            imageCache[key] = loaded
+        }
+        return loaded
+    }
+
+    func applySaved() {
+        let d = UserDefaults.standard
+        let preset = d.string(forKey: Self.presetStorageKey).flatMap(AppIconPreset.init(rawValue:)) ?? .classic
+        let appearance = d.string(forKey: Self.appearanceStorageKey).flatMap(AppIconAppearance.init(rawValue:)) ?? .matchTheme
+        let themeMode = d.string(forKey: AppThemeState.themeModeStorageKey).flatMap(ThemeMode.init(rawValue:)) ?? .dark
+        let accentTheme = d.string(forKey: AppThemeState.accentStorageKey).flatMap(AccentTheme.init(rawValue:)) ?? .blue
+        apply(preset: preset, appearance: appearance, themeMode: themeMode, accentTheme: accentTheme, persistToBundle: true)
+    }
+
+    func apply(
+        preset: AppIconPreset,
+        appearance: AppIconAppearance,
+        themeMode: ThemeMode,
+        accentTheme: AccentTheme,
+        persistToBundle: Bool = true
+    ) {
+        currentPreset = preset
+        currentAppearance = appearance
+        currentThemeMode = themeMode
+        currentAccentTheme = accentTheme
+        ensureSystemThemeObserver()
+
+        let isDark = resolveIsDark(appearance: appearance, themeMode: themeMode)
+        let applyKey = "\(preset.rawValue)-\(isDark ? "d" : "l")-\(preset == .accent ? accentTheme.rawValue : "base")"
+        if lastAppliedKey == applyKey && !persistToBundle {
+            return
+        }
+        lastAppliedKey = applyKey
+
+        let isPackagedApp = Bundle.main.bundlePath.hasSuffix(".app")
+        let shouldPersist = persistToBundle && isPackagedApp && !RoomStore.isSnapshotMock
+
+        if preset == .classic {
+            let classicImage = image(for: .classic, isDark: isDark)
+            NSApp?.applicationIconImage = classicImage
+            if shouldPersist {
+                NSWorkspace.shared.setIcon(nil, forFile: Bundle.main.bundlePath, options: [])
+            }
+            return
+        }
+
+        guard let iconImage = image(for: preset, isDark: isDark, accentTheme: accentTheme) else {
+            return
+        }
+        NSApp?.applicationIconImage = iconImage
+        if shouldPersist {
+            NSWorkspace.shared.setIcon(iconImage, forFile: Bundle.main.bundlePath, options: [])
+        }
+    }
+
+    private func ensureSystemThemeObserver() {
+        guard systemThemeObserver == nil else { return }
+        systemThemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let tracksSystem = self.currentAppearance == .system ||
+                    (self.currentAppearance == .matchTheme && self.currentThemeMode == .system)
+                guard tracksSystem, self.currentPreset != .classic else { return }
+                self.apply(
+                    preset: self.currentPreset,
+                    appearance: self.currentAppearance,
+                    themeMode: self.currentThemeMode,
+                    accentTheme: self.currentAccentTheme,
+                    persistToBundle: true
+                )
+            }
+        }
+    }
+
+    private func iconsDirectoryCandidates() -> [URL] {
+        var dirs: [URL] = []
+        if let resURL = Bundle.main.resourceURL {
+            dirs.append(resURL.appendingPathComponent("Icons", isDirectory: true))
+        }
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        dirs.append(cwd.appendingPathComponent("Resources/Icons", isDirectory: true))
+        dirs.append(cwd.appendingPathComponent("macos/Resources/Icons", isDirectory: true))
+
+        var cursor = Bundle.main.bundleURL
+        for _ in 0..<6 {
+            cursor.deleteLastPathComponent()
+            dirs.append(cursor.appendingPathComponent("Resources/Icons", isDirectory: true))
+            dirs.append(cursor.appendingPathComponent("macos/Resources/Icons", isDirectory: true))
+        }
+        return dirs
+    }
+
+    private func loadIconFile(named filename: String) -> NSImage? {
+        let fm = FileManager.default
+        for dir in iconsDirectoryCandidates() {
+            let url = dir.appendingPathComponent(filename)
+            if fm.fileExists(atPath: url.path), let img = NSImage(contentsOf: url) {
+                return img
+            }
+        }
+        return nil
+    }
+
+    private func loadClassicICNS() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        let fm = FileManager.default
+        for dir in iconsDirectoryCandidates() {
+            let url = dir.deletingLastPathComponent().appendingPathComponent("AppIcon.icns")
+            if fm.fileExists(atPath: url.path), let img = NSImage(contentsOf: url) {
+                return img
+            }
+        }
+        return nil
+    }
+
+    private func tintAccentDot(on base: NSImage, accentTheme: AccentTheme, isDark: Bool) -> NSImage {
+        let size = NSSize(width: 1024, height: 1024)
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 1024,
+            pixelsHigh: 1024,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )
+        guard let rep, let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+            return base
+        }
+        rep.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+
+        base.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1.0)
+
+        // Matches SVG accent dot coordinates: cx=768, cy=256 (top-origin) -> y=768 in AppKit bottom-origin
+        let cx: CGFloat = 768
+        let cy: CGFloat = 1024 - 256
+        let r: CGFloat = 42.5
+        let dotRect = NSRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
+
+        // Cover default blue glow/dot with local background color, then paint tinted dot
+        let bgHex: UInt32 = isDark ? 0x1A1D24 : 0xF5F7FB
+        let coverRect = dotRect.insetBy(dx: -16, dy: -16)
+        Self.nsColor(hex: bgHex).setFill()
+        NSBezierPath(ovalIn: coverRect).fill()
+
+        let hex = accentTheme.accentHex(isDark: isDark)
+        let dotColor = Self.nsColor(hex: hex)
+
+        ctx.cgContext.saveGState()
+        ctx.cgContext.setShadow(
+            offset: CGSize(width: 0, height: -5),
+            blur: 14,
+            color: dotColor.withAlphaComponent(0.42).cgColor
+        )
+        dotColor.setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
+        ctx.cgContext.restoreGState()
+
+        if let sheen = NSGradient(colors: [
+            NSColor.white.withAlphaComponent(0.42),
+            NSColor.white.withAlphaComponent(0.06),
+            NSColor.black.withAlphaComponent(0.14),
+        ]) {
+            ctx.cgContext.saveGState()
+            NSBezierPath(ovalIn: dotRect).addClip()
+            sheen.draw(
+                fromCenter: NSPoint(x: cx - r * 0.3, y: cy + r * 0.35),
+                radius: 0,
+                toCenter: NSPoint(x: cx, y: cy),
+                radius: r * 1.15,
+                options: []
+            )
+            ctx.cgContext.restoreGState()
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        let result = NSImage(size: size)
+        result.addRepresentation(rep)
+        return result
+    }
+
+    private static func nsColor(hex: UInt32) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+}
+
 enum AccentTheme: String, CaseIterable, Identifiable, Sendable {
     case blue
     case monochrome
@@ -1046,6 +1365,7 @@ struct WindowFullscreenObserver: NSViewRepresentable {
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
             window.styleMask.insert(.fullSizeContentView)
+            window.titlebarSeparatorStyle = .none
             if #available(macOS 26.0, *) {
                 if window.toolbar == nil {
                     let toolbar = NSToolbar(identifier: "us.main.toolbar")
@@ -1053,7 +1373,6 @@ struct WindowFullscreenObserver: NSViewRepresentable {
                     window.toolbar = toolbar
                 }
                 window.toolbarStyle = .unified
-                window.titlebarSeparatorStyle = .none
             }
             window.isOpaque = true
             window.backgroundColor = Self.windowBackgroundColor(for: colorScheme)
@@ -1105,6 +1424,7 @@ struct WindowPointerActivityMonitor: NSViewRepresentable {
         private weak var observedWindow: NSWindow?
         private nonisolated(unsafe) var monitor: Any?
         private var lastFireTime: TimeInterval = 0
+        private var swallowedKeyCodes: Set<UInt16> = []
 
         init(onActivity: @escaping () -> Void, onKeyDown: ((NSEvent) -> Bool)?) {
             self.onActivity = onActivity
@@ -1117,11 +1437,18 @@ struct WindowPointerActivityMonitor: NSViewRepresentable {
             observedWindow = window
             guard window != nil else { return }
 
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown, .keyUp]) { [weak self] event in
                 guard let self, let targetWindow = self.observedWindow else { return event }
                 if event.type == .keyDown {
                     let isTargetOrChild = (event.window === targetWindow) || (event.window?.parent === targetWindow)
                     if isTargetOrChild, self.onKeyDown?(event) == true {
+                        self.swallowedKeyCodes.insert(event.keyCode)
+                        return nil
+                    }
+                    return event
+                }
+                if event.type == .keyUp {
+                    if self.swallowedKeyCodes.remove(event.keyCode) != nil {
                         return nil
                     }
                     return event
@@ -1157,6 +1484,7 @@ struct WindowPointerActivityMonitor: NSViewRepresentable {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
             }
+            swallowedKeyCodes.removeAll()
             observedWindow = nil
         }
 

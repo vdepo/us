@@ -88,6 +88,8 @@ final class RoomStore {
         static let themeMode = "us.themeMode"
         static let accentTheme = "us.accentTheme"
         static let visualStyle = "us.visualStyle"
+        static let appIconPreset = "us.appIconPreset"
+        static let appIconAppearance = "us.appIconAppearance"
         static let fullscreenChatSide = "us.fullscreenChatSide"
         static let watchHistory = "us.watchHistory"
         static let customVideoReactions = "us.customVideoReactions"
@@ -131,6 +133,9 @@ final class RoomStore {
                 UserDefaults.standard.set(themeMode.rawValue, forKey: Keys.themeMode)
             }
             AppThemeState.shared.themeMode = themeMode
+            if appIconAppearance == .matchTheme {
+                applyAppIcon()
+            }
         }
     }
     var accentTheme: AccentTheme {
@@ -139,6 +144,9 @@ final class RoomStore {
                 UserDefaults.standard.set(accentTheme.rawValue, forKey: Keys.accentTheme)
             }
             AppThemeState.shared.accentTheme = accentTheme
+            if appIconPreset == .accent {
+                applyAppIcon()
+            }
         }
     }
     var visualStyle: VisualStyle {
@@ -147,6 +155,32 @@ final class RoomStore {
                 UserDefaults.standard.set(visualStyle.rawValue, forKey: Keys.visualStyle)
             }
         }
+    }
+    var appIconPreset: AppIconPreset {
+        didSet {
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(appIconPreset.rawValue, forKey: Keys.appIconPreset)
+            }
+            applyAppIcon()
+        }
+    }
+    var appIconAppearance: AppIconAppearance {
+        didSet {
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(appIconAppearance.rawValue, forKey: Keys.appIconAppearance)
+            }
+            applyAppIcon()
+        }
+    }
+
+    func applyAppIcon() {
+        AppIconManager.shared.apply(
+            preset: appIconPreset,
+            appearance: appIconAppearance,
+            themeMode: themeMode,
+            accentTheme: accentTheme,
+            persistToBundle: true
+        )
     }
     var notificationSound: NotificationSoundOption = .note {
         didSet {
@@ -677,6 +711,8 @@ final class RoomStore {
         AppThemeState.shared.themeMode = savedThemeMode
         AppThemeState.shared.accentTheme = savedAccentTheme
         self.visualStyle = d.string(forKey: Keys.visualStyle).flatMap(VisualStyle.init(rawValue:)) ?? .liquidGlass
+        self.appIconPreset = d.string(forKey: Keys.appIconPreset).flatMap(AppIconPreset.init(rawValue:)) ?? .classic
+        self.appIconAppearance = d.string(forKey: Keys.appIconAppearance).flatMap(AppIconAppearance.init(rawValue:)) ?? .matchTheme
         self.notificationSound = d.string(forKey: Keys.notificationSound).flatMap(NotificationSoundOption.init(rawValue:)) ?? .note
         self.chatMessageStyle = d.string(forKey: Keys.chatMessageStyle).flatMap(ChatMessageStyle.init(rawValue:)) ?? .bubbles
         if let savedQuickReaction = d.string(forKey: Keys.chatQuickReactionEmoji)?

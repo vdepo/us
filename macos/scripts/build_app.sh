@@ -61,6 +61,10 @@ install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents
 if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
+if [ -d "$ROOT_DIR/Resources/Icons" ]; then
+    mkdir -p "$APP_DIR/Contents/Resources/Icons"
+    cp "$ROOT_DIR/Resources/Icons/"*.png "$APP_DIR/Contents/Resources/Icons/"
+fi
 
 BRIDGE_JS="$ROOT_DIR/../shared/direct_site_bridge.js"
 if [ ! -f "$BRIDGE_JS" ]; then

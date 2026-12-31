@@ -331,6 +331,114 @@ struct SettingsView: View {
                                     )
                             )
                         }
+
+                        Divider().opacity(0.35)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text("иконка")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(palette.foreground.opacity(0.9))
+                                    Text(store.appIconPreset.label)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(palette.secondary)
+                                }
+                                Spacer()
+                                HStack(spacing: 8) {
+                                    ForEach(AppIconPreset.allCases) { preset in
+                                        let isSelected = store.appIconPreset == preset
+                                        let preview = AppIconManager.shared.previewImage(
+                                            preset: preset,
+                                            appearance: store.appIconAppearance,
+                                            themeMode: store.themeMode,
+                                            accentTheme: store.accentTheme
+                                        )
+                                        Button {
+                                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                                store.appIconPreset = preset
+                                            }
+                                        } label: {
+                                            VStack(spacing: 4) {
+                                                Group {
+                                                    if let preview {
+                                                        Image(nsImage: preview)
+                                                            .resizable()
+                                                            .interpolation(.high)
+                                                            .aspectRatio(contentMode: .fit)
+                                                    } else {
+                                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                            .fill(palette.activeSegmentBg)
+                                                    }
+                                                }
+                                                .frame(width: 40, height: 40)
+                                                Text(preset.label)
+                                                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                                                    .foregroundStyle(isSelected ? palette.foreground : palette.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: 68)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .fill(isSelected ? palette.activeSegmentBg : Color.black.opacity(palette.isDark ? 0.16 : 0.03))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                            .strokeBorder(
+                                                                isSelected ? AnyShapeStyle(palette.accent.opacity(0.85)) : AnyShapeStyle(palette.border),
+                                                                lineWidth: isSelected ? 1.2 : 0.65
+                                                            )
+                                                    )
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+
+                            HStack(spacing: 12) {
+                                Text("полярность")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.secondary)
+                                Spacer()
+                                HStack(spacing: 2) {
+                                    ForEach(AppIconAppearance.allCases) { mode in
+                                        let isSelected = store.appIconAppearance == mode
+                                        Button {
+                                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                                store.appIconAppearance = mode
+                                            }
+                                        } label: {
+                                            Text(mode.label)
+                                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                                .foregroundStyle(isSelected ? palette.foreground : palette.secondary)
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 4)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                                        .fill(isSelected ? palette.activeSegmentBg : Color.clear)
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                                                .strokeBorder(isSelected ? AnyShapeStyle(palette.specularBorder) : AnyShapeStyle(Color.clear), lineWidth: 0.7)
+                                                        )
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(Color.black.opacity(palette.isDark ? 0.28 : 0.05))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .strokeBorder(palette.border, lineWidth: 0.65)
+                                        )
+                                )
+                            }
+                            .opacity(store.appIconPreset == .classic ? 0.45 : 1.0)
+                            .disabled(store.appIconPreset == .classic)
+                        }
                     }
 
                     // Server settings card
@@ -1322,7 +1430,6 @@ struct SettingsView: View {
         }
         .padding(14)
         .frame(width: 304)
-        .background(palette.background)
         .foregroundStyle(palette.foreground)
         .preferredColorScheme(store.themeMode.colorScheme)
         .tint(palette.accent)

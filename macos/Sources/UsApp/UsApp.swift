@@ -135,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
         NSApp.setActivationPolicy(.regular)
+        AppIconManager.shared.applySaved()
         NSApp.activate(ignoringOtherApps: true)
         if RoomStore.isSnapshotMock, mainWindow == nil,
            let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
