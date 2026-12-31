@@ -50,6 +50,7 @@ struct CinemaToast: Identifiable, Equatable, Sendable {
     let avatar: String?
     let actorName: String?
     let tone: CinemaToastTone
+    let opensChatOnTap: Bool
 
     init(
         id: UUID = UUID(),
@@ -58,7 +59,8 @@ struct CinemaToast: Identifiable, Equatable, Sendable {
         icon: String? = nil,
         avatar: String? = nil,
         actorName: String? = nil,
-        tone: CinemaToastTone = .neutral
+        tone: CinemaToastTone = .neutral,
+        opensChatOnTap: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -67,6 +69,7 @@ struct CinemaToast: Identifiable, Equatable, Sendable {
         self.avatar = avatar
         self.actorName = actorName
         self.tone = tone
+        self.opensChatOnTap = opensChatOnTap
     }
 }
 
@@ -177,6 +180,9 @@ final class RoomStore {
     var users: [UserProfile] = []
     var messages: [ChatMessage] = []
     var toasts: [CinemaToast] = []
+    var chatDraftText: String = ""
+    var chatReplyingTo: ChatMessage? = nil
+    var chatEditingMessage: ChatMessage? = nil
     var currentProvider: MediaProvider = .youtube
     var currentVideoID: String = ""
     var currentEmbedURL: String = ""
@@ -275,6 +281,7 @@ final class RoomStore {
     @ObservationIgnored private var chatExpandedBeforeMiniMode: Bool = true
     @ObservationIgnored private var reactionRemovalTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastSentReadMessageId: String = ""
+    @ObservationIgnored private var hasReceivedInitialState: Bool = false
 
     var isChatExpanded: Bool = true {
         didSet {
@@ -315,6 +322,20 @@ final class RoomStore {
         }
         if visible {
             ChatNotificationManager.shared.clearDeliveredChatNotifications()
+            toasts.removeAll { $0.opensChatOnTap }
+        }
+    }
+
+    var hasActiveChatComposerMode: Bool {
+        chatEditingMessage != nil || chatReplyingTo != nil
+    }
+
+    func cancelChatComposerMode() {
+        if chatEditingMessage != nil {
+            chatEditingMessage = nil
+            chatDraftText = ""
+        } else if chatReplyingTo != nil {
+            chatReplyingTo = nil
         }
     }
 
@@ -1181,6 +1202,7 @@ final class RoomStore {
             guard let room = msg.room else { return }
             let previousMedia = currentMedia
             self.users = room.users
+            self.hasReceivedInitialState = true
             self.messages = room.messages
             self.lastSentReadMessageId = ""
             self.queue = room.queue ?? []
@@ -1221,7 +1243,32 @@ final class RoomStore {
 
         case "users":
             if let users = msg.users {
+                let previous = self.users
                 self.users = users
+                if hasReceivedInitialState {
+                    let oldById = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
+                    let newById = Dictionary(uniqueKeysWithValues: users.map { ($0.id, $0) })
+                    for u in users where u.id != userId && oldById[u.id] == nil {
+                        pushToast(
+                            title: "\(u.name) в комнате",
+                            icon: "person.fill.checkmark",
+                            avatar: u.avatar,
+                            actorName: u.name,
+                            tone: .success,
+                            duration: 2.8
+                        )
+                    }
+                    for u in previous where u.id != userId && newById[u.id] == nil {
+                        pushToast(
+                            title: "\(u.name) вышел",
+                            icon: "person.fill.xmark",
+                            avatar: u.avatar,
+                            actorName: u.name,
+                            tone: .neutral,
+                            duration: 2.8
+                        )
+                    }
+                }
             }
 
         case "video_load":
@@ -1312,6 +1359,18 @@ final class RoomStore {
                 }
                 if chatMsg.user.id != userId {
                     let windowActive = isMainWindowActiveAndVisible()
+                    if !chatVisible && windowActive {
+                        pushToast(
+                            title: chatMsg.user.name,
+                            detail: Self.chatToastPreview(chatMsg.text),
+                            icon: "bubble.left.fill",
+                            avatar: chatMsg.user.avatar,
+                            actorName: chatMsg.user.name,
+                            tone: .accent,
+                            duration: 4.0,
+                            opensChatOnTap: true
+                        )
+                    }
                     if !chatVisible || !windowActive {
                         playIncomingMessageSoundIfNeeded()
                         ChatNotificationManager.shared.postChatMessage(
@@ -1340,6 +1399,9 @@ final class RoomStore {
                 let preview = newText.count > 120 ? String(newText.prefix(120)) : newText
                 for j in self.messages.indices where self.messages[j].replyTo?.id == messageId {
                     self.messages[j].replyTo?.text = preview
+                }
+                if self.chatReplyingTo?.id == messageId {
+                    self.chatReplyingTo?.text = newText
                 }
             }
 
@@ -1377,7 +1439,8 @@ final class RoomStore {
         avatar: String? = nil,
         actorName: String? = nil,
         tone: CinemaToastTone = .neutral,
-        duration: TimeInterval = 3.2
+        duration: TimeInterval = 3.2,
+        opensChatOnTap: Bool = false
     ) {
         let toast = CinemaToast(
             title: title,
@@ -1385,7 +1448,8 @@ final class RoomStore {
             icon: icon,
             avatar: avatar,
             actorName: actorName,
-            tone: tone
+            tone: tone,
+            opensChatOnTap: opensChatOnTap
         )
         withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
             toasts.append(toast)
@@ -1401,6 +1465,33 @@ final class RoomStore {
                 self.toasts.removeAll { $0.id == toast.id }
             }
         }
+    }
+
+    private static func chatToastPreview(_ raw: String) -> String {
+        var result = ""
+        var cursor = raw.startIndex
+        while cursor < raw.endIndex {
+            guard let openRange = raw.range(of: "||", range: cursor..<raw.endIndex) else {
+                result += raw[cursor..<raw.endIndex]
+                break
+            }
+            result += raw[cursor..<openRange.lowerBound]
+            if let closeRange = raw.range(of: "||", range: openRange.upperBound..<raw.endIndex),
+               closeRange.lowerBound > openRange.upperBound {
+                result += "••••"
+                cursor = closeRange.upperBound
+            } else {
+                result += raw[openRange.lowerBound..<raw.endIndex]
+                break
+            }
+        }
+        let collapsed = result
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if collapsed.count > 48 {
+            return String(collapsed.prefix(48)) + "…"
+        }
+        return collapsed
     }
 
     private func enqueueToast(for event: SyncEvent) {

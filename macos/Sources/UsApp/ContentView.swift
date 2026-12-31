@@ -316,7 +316,14 @@ struct ContentView: View {
                         safeInsets: overlaySafeInsets,
                         edgeMargin: CGSize(width: 110, height: 28)
                     ) {
-                        CinemaToastOverlay(toasts: displayToasts)
+                        CinemaToastOverlay(
+                            toasts: displayToasts,
+                            onOpenChat: {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    store.openChatFromNotification()
+                                }
+                            }
+                        )
                     }
                 }
 
@@ -476,6 +483,12 @@ struct ContentView: View {
 
         let hasNoModifiers = event.modifierFlags.intersection(KeyCombo.relevantModifiers).isEmpty
         if event.keyCode == 53 && hasNoModifiers {
+            if !store.isMiniMode && store.isChatVisible && store.hasActiveChatComposerMode {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    store.cancelChatComposerMode()
+                }
+                return true
+            }
             var didResign = false
             if isURLFieldFocused {
                 isURLFieldFocused = false
@@ -1030,6 +1043,7 @@ struct ContentView: View {
                         .onSubmit {
                             store.submitVideoURL()
                             isURLFieldFocused = false
+                            NSApp.keyWindow?.makeFirstResponder(nil)
                         }
 
                     WatchHistoryButtonView(
@@ -1046,6 +1060,8 @@ struct ContentView: View {
 
                     Button {
                         store.addURLToQueue()
+                        isURLFieldFocused = false
+                        NSApp.keyWindow?.makeFirstResponder(nil)
                     } label: {
                         Image(systemName: "text.badge.plus")
                             .font(.system(size: 11, weight: .semibold))
@@ -1059,6 +1075,8 @@ struct ContentView: View {
 
                     Button {
                         store.submitVideoURL()
+                        isURLFieldFocused = false
+                        NSApp.keyWindow?.makeFirstResponder(nil)
                     } label: {
                         Group {
                             if store.isResolvingURL {

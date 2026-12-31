@@ -5,6 +5,7 @@ private let quickEmojis = ["🍿", "❤️", "😂", "🔥", "👍", "😮", "�
 
 struct CinemaToastOverlay: View {
     let toasts: [CinemaToast]
+    var onOpenChat: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     private var palette: AppPalette {
@@ -14,18 +15,31 @@ struct CinemaToastOverlay: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(toasts) { toast in
-                CinemaToastRow(toast: toast, palette: palette)
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.92, anchor: .bottomLeading)
-                            .combined(with: .move(edge: .bottom))
-                            .combined(with: .opacity),
-                        removal: .scale(scale: 0.96, anchor: .bottomLeading)
-                            .combined(with: .opacity)
-                    ))
+                Group {
+                    if toast.opensChatOnTap, let onOpenChat {
+                        Button {
+                            onOpenChat()
+                        } label: {
+                            CinemaToastRow(toast: toast, palette: palette)
+                        }
+                        .buttonStyle(.plain)
+                        .help("открыть чат")
+                        .allowsHitTesting(true)
+                    } else {
+                        CinemaToastRow(toast: toast, palette: palette)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .transition(.asymmetric(
+                    insertion: .scale(scale: 0.92, anchor: .bottomLeading)
+                        .combined(with: .move(edge: .bottom))
+                        .combined(with: .opacity),
+                    removal: .scale(scale: 0.96, anchor: .bottomLeading)
+                        .combined(with: .opacity)
+                ))
             }
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: toasts.map(\.id))
-        .allowsHitTesting(false)
     }
 }
 
@@ -68,11 +82,18 @@ private struct CinemaToastRow: View {
 
                 if let detail = toast.detail, !detail.isEmpty {
                     Text(detail)
-                        .font(AppTypography.monoMicro)
-                        .foregroundStyle(palette.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(palette.hoverSurface))
+                        .font(toast.opensChatOnTap ? AppTypography.caption : AppTypography.monoMicro)
+                        .foregroundStyle(toast.opensChatOnTap ? palette.foreground.opacity(0.86) : palette.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: toast.opensChatOnTap ? 240 : nil, alignment: .leading)
+                        .padding(.horizontal, toast.opensChatOnTap ? 0 : 6)
+                        .padding(.vertical, toast.opensChatOnTap ? 0 : 2)
+                        .background {
+                            if !toast.opensChatOnTap {
+                                Capsule().fill(palette.hoverSurface)
+                            }
+                        }
                 }
             }
         }
@@ -425,9 +446,6 @@ struct SideChatPanelView: View {
     let isFullscreen: Bool
     var panelWidth: CGFloat? = nil
     @Environment(\.colorScheme) private var colorScheme
-    @State private var draftText: String = ""
-    @State private var replyingTo: ChatMessage? = nil
-    @State private var editingMessage: ChatMessage? = nil
     @State private var highlightedMessageId: String? = nil
     @State private var highlightClearTask: Task<Void, Never>? = nil
     @State private var sendError: String? = nil
@@ -441,7 +459,7 @@ struct SideChatPanelView: View {
     @FocusState private var isDraftFocused: Bool
 
     private var activeComposerBanner: ComposerBannerState? {
-        if let editing = editingMessage {
+        if let editing = store.chatEditingMessage {
             return ComposerBannerState(
                 id: "edit:\(editing.id)",
                 icon: "pencil",
@@ -449,7 +467,7 @@ struct SideChatPanelView: View {
                 preview: editing.text
             )
         }
-        if let reply = replyingTo {
+        if let reply = store.chatReplyingTo {
             return ComposerBannerState(
                 id: "reply:\(reply.id)",
                 icon: "arrowshape.turn.up.left.fill",
@@ -479,12 +497,12 @@ struct SideChatPanelView: View {
         store.visualStyle == .liquidGlass
     }
 
-    private var partner: UserProfile? {
-        store.users.first(where: { $0.id != store.userId })
+    private var otherUsers: [UserProfile] {
+        store.users.filter { $0.id != store.userId }
     }
 
     private var canSend: Bool {
-        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !store.chatDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var shouldShowIncomingSenderName: Bool {
@@ -607,7 +625,7 @@ struct SideChatPanelView: View {
     private var chatPanelContent: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                if let partner {
+                if otherUsers.count == 1, let partner = otherUsers.first {
                     AvatarView(avatar: partner.avatar, name: partner.name, size: 22, showPulse: true)
                     VStack(alignment: .leading, spacing: 0.5) {
                         Text(partner.name)
@@ -615,6 +633,23 @@ struct SideChatPanelView: View {
                             .foregroundStyle(palette.foreground)
                             .lineLimit(1)
                         Text("в комнате")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(palette.secondary)
+                    }
+                } else if otherUsers.count > 1 {
+                    HStack(spacing: -7) {
+                        ForEach(otherUsers.prefix(3)) { user in
+                            AvatarView(avatar: user.avatar, name: user.name, size: 22)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 0.5) {
+                        let shownNames = otherUsers.prefix(2).map(\.name).joined(separator: ", ")
+                        let extra = otherUsers.count > 2 ? " +\(otherUsers.count - 2)" : ""
+                        Text("\(shownNames)\(extra)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(palette.foreground)
+                            .lineLimit(1)
+                        Text("\(store.users.count) в комнате")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(palette.secondary)
                     }
@@ -901,7 +936,7 @@ struct SideChatPanelView: View {
                             anchorView: anchorView,
                             colorScheme: colorScheme
                         ) { emoji in
-                            draftText += emoji
+                            store.chatDraftText += emoji
                         }
                     }
                 } label: {
@@ -920,8 +955,8 @@ struct SideChatPanelView: View {
                 .help("эмодзи")
 
                 TextField(
-                    editingMessage != nil ? "изменить сообщение..." : "написать сообщение...",
-                    text: $draftText,
+                    store.chatEditingMessage != nil ? "изменить сообщение..." : "написать сообщение...",
+                    text: $store.chatDraftText,
                     axis: .vertical
                 )
                     .textFieldStyle(.plain)
@@ -934,7 +969,7 @@ struct SideChatPanelView: View {
                         sendDraft()
                     }
                     .onKeyPress(.upArrow, phases: .down) { _ in
-                        guard draftText.isEmpty, editingMessage == nil else {
+                        guard store.chatDraftText.isEmpty, store.chatEditingMessage == nil else {
                             return .ignored
                         }
                         if let lastOwn = store.messages.last(where: { $0.user.id == store.userId }) {
@@ -944,7 +979,7 @@ struct SideChatPanelView: View {
                         return .ignored
                     }
                     .onKeyPress(.escape) {
-                        guard editingMessage != nil || replyingTo != nil else {
+                        guard store.hasActiveChatComposerMode else {
                             return .ignored
                         }
                         cancelComposerMode()
@@ -954,7 +989,7 @@ struct SideChatPanelView: View {
                 Button {
                     sendDraft()
                 } label: {
-                    Image(systemName: editingMessage != nil ? "checkmark" : "arrow.up")
+                    Image(systemName: store.chatEditingMessage != nil ? "checkmark" : "arrow.up")
                         .font(.system(size: 11.5, weight: .bold))
                         .foregroundStyle(canSend ? Color.white : palette.secondary.opacity(0.65))
                         .frame(width: 26, height: 26)
@@ -974,7 +1009,7 @@ struct SideChatPanelView: View {
                 .buttonStyle(.plain)
                 .disabled(!canSend)
                 .animation(.spring(response: 0.22, dampingFraction: 0.78), value: canSend)
-                .animation(.spring(response: 0.22, dampingFraction: 0.82), value: editingMessage != nil)
+                .animation(.spring(response: 0.22, dampingFraction: 0.82), value: store.chatEditingMessage != nil)
             }
             .padding(.leading, 8)
             .padding(.trailing, 5)
@@ -1105,29 +1140,24 @@ struct SideChatPanelView: View {
 
     private func startReply(to message: ChatMessage) {
         withAnimation(Self.composerBannerAnimation) {
-            editingMessage = nil
-            replyingTo = message
+            store.chatEditingMessage = nil
+            store.chatReplyingTo = message
         }
         focusDraft()
     }
 
     private func startEditing(_ message: ChatMessage) {
         withAnimation(Self.composerBannerAnimation) {
-            replyingTo = nil
-            editingMessage = message
-            draftText = message.text
+            store.chatReplyingTo = nil
+            store.chatEditingMessage = message
+            store.chatDraftText = message.text
         }
         focusDraft(moveCursorToEnd: true)
     }
 
     private func cancelComposerMode() {
         withAnimation(Self.composerBannerAnimation) {
-            if editingMessage != nil {
-                editingMessage = nil
-                draftText = ""
-            } else if replyingTo != nil {
-                replyingTo = nil
-            }
+            store.cancelChatComposerMode()
             sendError = nil
         }
         focusDraft()
@@ -1170,14 +1200,14 @@ struct SideChatPanelView: View {
     }
 
     private func sendDraft() {
-        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = store.chatDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if let editing = editingMessage {
+        if let editing = store.chatEditingMessage {
             if text == editing.text {
                 withAnimation(Self.composerBannerAnimation) {
-                    editingMessage = nil
+                    store.chatEditingMessage = nil
                     sendError = nil
-                    draftText = ""
+                    store.chatDraftText = ""
                 }
                 focusDraft()
                 return
@@ -1187,21 +1217,21 @@ struct SideChatPanelView: View {
                 return
             }
             withAnimation(Self.composerBannerAnimation) {
-                editingMessage = nil
+                store.chatEditingMessage = nil
                 sendError = nil
-                draftText = ""
+                store.chatDraftText = ""
             }
             focusDraft()
             return
         }
-        guard store.sendChatMessage(text, replyToId: replyingTo?.id) else {
+        guard store.sendChatMessage(text, replyToId: store.chatReplyingTo?.id) else {
             sendError = "нет связи — сообщение не отправлено"
             return
         }
         withAnimation(Self.composerBannerAnimation) {
-            replyingTo = nil
+            store.chatReplyingTo = nil
             sendError = nil
-            draftText = ""
+            store.chatDraftText = ""
         }
         focusDraft()
     }
