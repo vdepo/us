@@ -229,6 +229,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+extension Notification.Name {
+    static let usOpenChatSearch = Notification.Name("us.openChatSearch")
+}
+
 @main
 struct UsApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -271,12 +275,64 @@ struct UsApp: App {
             CommandGroup(after: .toolbar) {
                 Divider()
                 Toggle("Панель реакций", isOn: $store.showVideoReactionsBar)
+                    .keyboardShortcut("e", modifiers: .command)
                 Button(store.isLayoutEditMode ? "Завершить настройку панелей" : "Настроить расположение панелей…") {
                     if store.isMiniMode {
                         store.toggleMiniMode()
                     }
                     store.isLayoutEditMode.toggle()
                 }
+            }
+            CommandMenu("Плеер") {
+                Button("Воспроизведение / Пауза") {
+                    store.togglePlayPauseFromHotkey()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!store.hasActiveMedia)
+                Button(store.isPlayerMuted ? "Включить звук" : "Выключить звук") {
+                    store.toggleMuteFromHotkey()
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(!store.hasActiveMedia)
+            }
+            CommandMenu("Комната") {
+                Button(store.isChatVisible ? "Скрыть чат" : "Показать чат") {
+                    store.setChatVisible(!store.isChatVisible)
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                Button(store.isMiniMode ? "Развернуть окно" : "Мини-режим") {
+                    store.toggleMiniMode()
+                }
+                .keyboardShortcut("m", modifiers: [.command, .option])
+                Divider()
+                Button("Переподключиться") {
+                    store.connect()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
+            CommandMenu("Чат") {
+                Button("Поиск по чату…") {
+                    if !store.isChatVisible {
+                        store.setChatVisible(true)
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(name: .usOpenChatSearch, object: nil)
+                        }
+                    } else {
+                        NotificationCenter.default.post(name: .usOpenChatSearch, object: nil)
+                    }
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                Button("Вставить текущий таймкод") {
+                    let tc = store.formattedCurrentTimecode()
+                    if store.chatDraftText.isEmpty || store.chatDraftText.last?.isWhitespace == true {
+                        store.chatDraftText += tc + " "
+                    } else {
+                        store.chatDraftText += " " + tc + " "
+                    }
+                    store.openChatFromNotification()
+                }
+                .keyboardShortcut("t", modifiers: .command)
+                .disabled(!store.hasActiveMedia)
             }
         }
 

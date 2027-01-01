@@ -22,16 +22,21 @@
       </form>
 
       <div class="actions">
-        <div class="reactions-bar" id="video-reactions">
-          <button type="button" class="icon-btn" data-emoji="❤️">❤️</button>
-          <button type="button" class="icon-btn" data-emoji="😂">😂</button>
-          <button type="button" class="icon-btn" data-emoji="🔥">🔥</button>
-          <button type="button" class="icon-btn" data-emoji="😮">😮</button>
+        <div class="reactions-bar" id="video-reactions" aria-label="Реакции на видео">
+          <button type="button" class="icon-btn" data-emoji="❤️" aria-label="Реакция сердце">❤️</button>
+          <button type="button" class="icon-btn" data-emoji="😂" aria-label="Реакция смех">😂</button>
+          <button type="button" class="icon-btn" data-emoji="🔥" aria-label="Реакция огонь">🔥</button>
+          <button type="button" class="icon-btn" data-emoji="😮" aria-label="Реакция удивление">😮</button>
         </div>
         <button type="button" id="update-pill" class="btn update-pill hidden" title="Доступно обновление">Обновить</button>
-        <span class="pill" id="sync-pill">offline</span>
-        <button type="button" id="toggle-sidebar-btn" class="btn" title="Скрыть/показать панель">Чат</button>
-        <button type="button" id="settings-btn" class="btn" title="Настройки">⚙</button>
+        <span class="pill" id="sync-pill" aria-live="polite">offline</span>
+        <button type="button" id="toggle-sidebar-btn" class="btn" title="Скрыть/показать панель">Чат <span id="chat-unread-badge" class="unread-badge hidden">0</span></button>
+        <button type="button" id="settings-btn" class="btn" title="Настройки" aria-label="Настройки">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.2" />
+            <path d="M8 1.6v1.8M8 12.6v1.8M1.6 8h1.8M12.6 8h1.8M3.47 3.47l1.27 1.27M11.26 11.26l1.27 1.27M12.53 3.47l-1.27 1.27M4.74 11.26l-1.27 1.27" />
+          </svg>
+        </button>
       </div>
     </header>
 
@@ -39,29 +44,60 @@
       <section id="player-stage">
         <div class="stage-placeholder">
           <div class="stage-logo">us</div>
-          <div class="stage-hint" id="stage-hint">подключи сервер в ⚙ и вставь ссылку сверху</div>
+          <div class="stage-hint" id="stage-hint">подключи сервер в настройках и вставь ссылку сверху</div>
         </div>
-        <div id="reaction-toast-layer"></div>
+
       </section>
 
       <aside id="sidebar">
-        <div class="tabs">
-          <button type="button" class="tab active" data-tab="chat">Чат</button>
-          <button type="button" class="tab" data-tab="queue">Очередь <span id="queue-count">0</span></button>
+        <div class="tabs" role="tablist" aria-label="Панель комнаты">
+          <button type="button" id="tab-btn-chat" class="tab active" data-tab="chat" role="tab" aria-selected="true" aria-controls="tab-chat">Чат</button>
+          <button type="button" id="tab-btn-queue" class="tab" data-tab="queue" role="tab" aria-selected="false" aria-controls="tab-queue">Очередь <span id="queue-count">0</span></button>
         </div>
 
-        <div id="tab-chat" class="tab-panel active">
+        <div id="tab-chat" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-chat">
+          <div id="chat-header" class="chat-header">
+            <div id="chat-header-avatar" class="chat-avatar">?</div>
+            <div class="chat-header-info">
+              <div id="chat-header-name" class="chat-header-name">чат</div>
+              <div id="chat-header-status" class="chat-header-status">не в сети</div>
+            </div>
+            <button type="button" id="chat-search-btn" class="msg-act-btn chat-header-btn" title="Поиск по чату (Ctrl+F)" aria-label="Поиск по чату">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.5" />
+                <path d="M10.5 10.5 14 14" />
+              </svg>
+            </button>
+          </div>
+          <div id="chat-search-bar" class="chat-search-bar hidden">
+            <input id="chat-search-input" type="text" placeholder="поиск по сообщениям..." autocomplete="off" />
+            <span id="chat-search-count" class="chat-search-count"></span>
+            <button type="button" id="chat-search-close" class="msg-act-btn" title="Закрыть поиск" aria-label="Закрыть поиск">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
+            </button>
+          </div>
           <div id="chat-pin-banner" class="chat-pin-banner hidden"></div>
           <div id="chat-list" class="scroll-list"></div>
-          <div id="chat-typing-bar" class="chat-typing-bar hidden"></div>
+          <div id="chat-offline-banner" class="chat-offline-banner hidden" role="alert"></div>
           <form id="chat-form" class="chat-form">
-            <button type="button" id="chat-timecode-btn" class="btn" title="Вставить текущий таймкод">⏱</button>
+            <button type="button" id="chat-timecode-btn" class="btn" title="Вставить текущий таймкод" aria-label="Вставить текущий таймкод">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8.5" r="5.5" />
+                <path d="M8 5.5v3l2 1.2M6.2 1.5h3.6" />
+              </svg>
+            </button>
             <input id="chat-input" type="text" placeholder="сообщение..." maxlength="1000" autocomplete="off" />
-            <button type="submit" class="btn primary">→</button>
+            <button type="submit" class="btn primary" aria-label="Отправить сообщение">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 8h10M9 4l4 4-4 4" />
+              </svg>
+            </button>
           </form>
         </div>
 
-        <div id="tab-queue" class="tab-panel">
+        <div id="tab-queue" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-queue">
           <div id="queue-list" class="scroll-list"></div>
           <div class="queue-footer">
             <div class="queue-io-row">
@@ -75,9 +111,9 @@
     </main>
   </div>
 
-  <div id="settings-modal" class="modal hidden">
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="modal-card">
-      <h2>Настройки</h2>
+      <h2 id="settings-title">Настройки</h2>
       <form id="settings-form">
         <label>
           <span>Сервер (https://... или host:8765)</span>
@@ -99,6 +135,10 @@
         <label class="checkbox-row">
           <input id="cfg-auto-pause-buffering" type="checkbox" />
           <span>Мягкая пауза при буферизации партнёра</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="cfg-chat-animations" type="checkbox" checked />
+          <span>Анимация сообщений в чате</span>
         </label>
 
         <div class="login-row">

@@ -116,7 +116,7 @@ final class RoomStore {
 
     static func maxChatWidth(forWindowWidth windowWidth: CGFloat) -> CGFloat {
         guard windowWidth > 0 else { return maxChatWidth }
-        return max(minChatWidth, min(maxChatWidth, windowWidth - 420))
+        return max(minChatWidth, min(maxChatWidth, windowWidth - 480))
     }
 
     struct NormalizedPosition: Codable, Equatable {
@@ -227,6 +227,17 @@ final class RoomStore {
     var lastKnownPartner: UserProfile? = nil
     var messages: [ChatMessage] = []
     var lastLiveMessageId: String? = nil
+    @ObservationIgnored var onBeforeAppendIncomingMessage: ((ChatMessage) -> Void)?
+    private var pendingLocalMessageIDs: [String] = []
+    private var stableRenderIdByMessageId: [String: String] = [:]
+
+    func stableRenderId(for message: ChatMessage) -> String {
+        stableRenderIdByMessageId[message.id] ?? message.id
+    }
+
+    func stableRenderId(forMessageId messageId: String) -> String {
+        stableRenderIdByMessageId[messageId] ?? messageId
+    }
     var toasts: [CinemaToast] = []
     var chatDraftText: String = ""
     var chatReplyingTo: ChatMessage? = nil
@@ -235,7 +246,9 @@ final class RoomStore {
     var typingUserIds: Set<String> = []
     private var typingExpiryTasks: [String: Task<Void, Never>] = [:]
     private var localTypingStopTask: Task<Void, Never>? = nil
+    private var localTypingFalseDebounceTask: Task<Void, Never>? = nil
     private var isLocalTypingSent: Bool = false
+    private var lastLocalTypingSentAt: Date? = nil
     var bufferingUserIds: Set<String> = []
     private var bufferingExpiryTasks: [String: Task<Void, Never>] = [:]
     private var lastSentBuffering: Bool = false
@@ -322,24 +335,30 @@ final class RoomStore {
     }
     var reactionBarPosition: NormalizedPosition? = nil {
         didSet {
-            if let pos = reactionBarPosition, let data = try? JSONEncoder().encode(pos) {
-                UserDefaults.standard.set(data, forKey: Keys.reactionBarPosition)
-            } else {
-                UserDefaults.standard.removeObject(forKey: Keys.reactionBarPosition)
+            if !Self.isSnapshotMock {
+                if let pos = reactionBarPosition, let data = try? JSONEncoder().encode(pos) {
+                    UserDefaults.standard.set(data, forKey: Keys.reactionBarPosition)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: Keys.reactionBarPosition)
+                }
             }
         }
     }
     var reactionBarVertical: Bool = true {
         didSet {
-            UserDefaults.standard.set(reactionBarVertical, forKey: Keys.reactionBarVertical)
+            if !Self.isSnapshotMock {
+                UserDefaults.standard.set(reactionBarVertical, forKey: Keys.reactionBarVertical)
+            }
         }
     }
     var fullscreenControlsPosition: NormalizedPosition? = nil {
         didSet {
-            if let pos = fullscreenControlsPosition, let data = try? JSONEncoder().encode(pos) {
-                UserDefaults.standard.set(data, forKey: Keys.fullscreenControlsPosition)
-            } else {
-                UserDefaults.standard.removeObject(forKey: Keys.fullscreenControlsPosition)
+            if !Self.isSnapshotMock {
+                if let pos = fullscreenControlsPosition, let data = try? JSONEncoder().encode(pos) {
+                    UserDefaults.standard.set(data, forKey: Keys.fullscreenControlsPosition)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: Keys.fullscreenControlsPosition)
+                }
             }
         }
     }
@@ -447,6 +466,26 @@ final class RoomStore {
                   let msgPartner = messages.last(where: { $0.user.id != userId })?.user {
             lastKnownPartner = msgPartner
         }
+    }
+
+    private func hydrateUserAvatar(_ user: UserProfile) -> UserProfile {
+        if !user.avatar.isEmpty { return user }
+        if let known = users.first(where: { $0.id == user.id && !$0.avatar.isEmpty }) {
+            var copy = user
+            copy.avatar = known.avatar
+            return copy
+        }
+        if user.id == userId && !avatar.isEmpty {
+            var copy = user
+            copy.avatar = avatar
+            return copy
+        }
+        if let partner = lastKnownPartner, partner.id == user.id, !partner.avatar.isEmpty {
+            var copy = user
+            copy.avatar = partner.avatar
+            return copy
+        }
+        return user
     }
 
     func setChatVisible(_ visible: Bool) {
@@ -1009,6 +1048,7 @@ final class RoomStore {
         connectionState = .connecting
         logger.info("ws connect: \(ep.wsURL.host ?? "unknown", privacy: .public)")
         let task = session.webSocketTask(with: ep.wsURL)
+        task.maximumMessageSize = 8 * 1024 * 1024
         self.wsTask = task
         task.resume()
 
@@ -1050,6 +1090,20 @@ final class RoomStore {
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
         lastSentChatOpen = nil
+        localTypingStopTask?.cancel()
+        localTypingStopTask = nil
+        localTypingFalseDebounceTask?.cancel()
+        localTypingFalseDebounceTask = nil
+        isLocalTypingSent = false
+        lastLocalTypingSentAt = nil
+        typingExpiryTasks.values.forEach { $0.cancel() }
+        typingExpiryTasks.removeAll()
+        typingUserIds.removeAll()
+        bufferingExpiryTasks.values.forEach { $0.cancel() }
+        bufferingExpiryTasks.removeAll()
+        bufferingUserIds.removeAll()
+        lastSentBuffering = false
+        autoPausedForPartnerBuffering = false
         if hadTask {
             logger.info("ws disconnect")
         }
@@ -1059,6 +1113,7 @@ final class RoomStore {
         while !Task.isCancelled {
             do {
                 let message = try await task.receive()
+                guard !Task.isCancelled, self.wsTask === task else { return }
                 if connectionState != .connected {
                     connectionState = .connected
                     reconnectAttempt = 0
@@ -1149,6 +1204,9 @@ final class RoomStore {
 
     private func performDriftCheckIfNeeded(forceStateSync: Bool = false) {
         guard connectionState == .connected, hasActiveMedia, isVideoHooked else {
+            return
+        }
+        if !forceStateSync && !roomIsPlaying, case .synced = syncStatus {
             return
         }
         let expected = expectedRoomTime()
@@ -1424,7 +1482,13 @@ final class RoomStore {
             self.users = room.users
             self.hasReceivedInitialState = true
             self.lastLiveMessageId = nil
-            self.messages = room.messages
+            self.pendingLocalMessageIDs.removeAll()
+            self.stableRenderIdByMessageId.removeAll()
+            self.messages = room.messages.map { m in
+                var copy = m
+                copy.user = self.hydrateUserAvatar(m.user)
+                return copy
+            }
             self.updateLastKnownPartner()
             self.lastSentReadMessageId = ""
             self.pinnedMessageId = (room.pinnedMessageId?.isEmpty == false) ? room.pinnedMessageId : nil
@@ -1503,8 +1567,20 @@ final class RoomStore {
                             duration: 2.8
                         )
                     }
+                    if self.bufferingUserIds.isEmpty && self.autoPausedForPartnerBuffering {
+                        self.autoPausedForPartnerBuffering = false
+                        if !self.roomIsPlaying && self.currentMedia != nil {
+                            self.sendPlayback(action: "play", time: self.expectedRoomTime())
+                        }
+                    }
                 }
                 self.updateLastKnownPartner()
+                for i in self.messages.indices where self.messages[i].user.avatar.isEmpty {
+                    let hydrated = self.hydrateUserAvatar(self.messages[i].user)
+                    if !hydrated.avatar.isEmpty {
+                        self.messages[i].user = hydrated
+                    }
+                }
             }
 
         case "video_load":
@@ -1584,16 +1660,42 @@ final class RoomStore {
             }
 
         case "chat_message":
-            if let chatMsg = msg.message {
+            if var chatMsg = msg.message {
+                chatMsg.user = self.hydrateUserAvatar(chatMsg.user)
                 self.typingUserIds.remove(chatMsg.user.id)
                 self.typingExpiryTasks.removeValue(forKey: chatMsg.user.id)?.cancel()
-                self.lastLiveMessageId = chatMsg.id
-                self.messages.append(chatMsg)
+                if chatMsg.user.id == userId,
+                   let pendingIdx = self.messages.firstIndex(where: { existing in
+                       self.pendingLocalMessageIDs.contains(existing.id)
+                           && existing.text == chatMsg.text
+                           && existing.replyTo?.id == chatMsg.replyTo?.id
+                   })
+                {
+                    let pendingId = self.messages[pendingIdx].id
+                    var ackTx = Transaction()
+                    ackTx.disablesAnimations = true
+                    withTransaction(ackTx) {
+                        self.pendingLocalMessageIDs.removeAll { $0 == pendingId }
+                        self.stableRenderIdByMessageId[chatMsg.id] = pendingId
+                        self.messages[pendingIdx] = chatMsg
+                        if self.lastLiveMessageId == pendingId {
+                            self.lastLiveMessageId = chatMsg.id
+                        }
+                    }
+                } else {
+                    self.lastLiveMessageId = chatMsg.id
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        self.onBeforeAppendIncomingMessage?(chatMsg)
+                        self.messages.append(chatMsg)
+                        if self.messages.count > 100 {
+                            self.messages.removeFirst(self.messages.count - 100)
+                        }
+                    }
+                }
                 if chatMsg.user.id != userId {
                     self.lastKnownPartner = chatMsg.user
-                }
-                if self.messages.count > 100 {
-                    self.messages.removeFirst(self.messages.count - 100)
                 }
                 let chatVisible = !isMiniMode && (isWindowFullscreen ? showFullscreenChatOverlay : isChatExpanded)
                 if !chatVisible {
@@ -1690,7 +1792,7 @@ final class RoomStore {
                 if active {
                     self.typingUserIds.insert(senderId)
                     self.typingExpiryTasks[senderId] = Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .seconds(5))
+                        try? await Task.sleep(for: .seconds(6))
                         guard !Task.isCancelled else { return }
                         self?.typingUserIds.remove(senderId)
                         self?.typingExpiryTasks.removeValue(forKey: senderId)
@@ -2503,16 +2605,52 @@ final class RoomStore {
         recordSyncEvent(senderId: userId, kind: kind, mediaTime: cleanTime, isLocal: true)
     }
 
+    static let maxChatMessageRunes = 1000
+
+    static func truncateToMaxRunes(_ text: String, maxRunes: Int = RoomStore.maxChatMessageRunes) -> String {
+        let scalars = text.unicodeScalars
+        guard scalars.count > maxRunes else { return text }
+        return String(String.UnicodeScalarView(scalars.prefix(maxRunes)))
+    }
+
     @discardableResult
     func sendChatMessage(_ text: String, replyToId: String? = nil) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.truncateToMaxRunes(text.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !trimmed.isEmpty else { return false }
         guard connectionState == .connected, wsTask != nil else {
             logger.warning("chat_send blocked: state=\(self.connectionState.label, privacy: .public)")
             return false
         }
         logger.debug("chat_send len=\(trimmed.count)")
-        notifyLocalTyping(active: false)
+        notifyLocalTyping(active: false, immediate: true)
+        let pendingId = "local-pending-\(UUID().uuidString)"
+        let replyPreview: ChatReplyPreview? = replyToId.flatMap { rid in
+            if let target = messages.first(where: { $0.id == rid }) {
+                return ChatReplyPreview(id: target.id, author: target.user.name, text: target.text)
+            }
+            if let replying = chatReplyingTo, replying.id == rid {
+                return ChatReplyPreview(id: replying.id, author: replying.user.name, text: replying.text)
+            }
+            return nil
+        }
+        let localUser = users.first(where: { $0.id == userId })
+            ?? UserProfile(id: userId, name: nickname, avatar: avatar, chatOpen: true)
+        let pendingMessage = ChatMessage(
+            id: pendingId,
+            user: localUser,
+            text: trimmed,
+            ts: Int64(Date().timeIntervalSince1970 * 1000),
+            reactions: [:],
+            replyTo: replyPreview,
+            editedAt: nil,
+            readBy: nil
+        )
+        pendingLocalMessageIDs.append(pendingId)
+        lastLiveMessageId = pendingId
+        messages.append(pendingMessage)
+        if messages.count > 100 {
+            messages.removeFirst(messages.count - 100)
+        }
         send(OutgoingWSMessage(type: "chat_send", text: trimmed, replyToId: replyToId))
         return true
     }
@@ -2526,7 +2664,7 @@ final class RoomStore {
             return false
         }
         logger.debug("chat_edit id=\(messageId, privacy: .public) len=\(trimmed.count)")
-        notifyLocalTyping(active: false)
+        notifyLocalTyping(active: false, immediate: true)
         send(OutgoingWSMessage(type: "chat_edit", text: trimmed, messageId: messageId))
         return true
     }
@@ -2541,30 +2679,54 @@ final class RoomStore {
         send(OutgoingWSMessage(type: "chat_pin", messageId: messageId ?? ""))
     }
 
-    func notifyLocalTyping(active: Bool) {
+    func notifyLocalTyping(active: Bool, immediate: Bool = false) {
         guard connectionState == .connected, wsTask != nil else {
             isLocalTypingSent = false
+            lastLocalTypingSentAt = nil
             localTypingStopTask?.cancel()
             localTypingStopTask = nil
+            localTypingFalseDebounceTask?.cancel()
+            localTypingFalseDebounceTask = nil
             return
         }
         if active {
-            if !isLocalTypingSent {
+            localTypingFalseDebounceTask?.cancel()
+            localTypingFalseDebounceTask = nil
+            let now = Date()
+            let shouldRefresh = !isLocalTypingSent
+                || (lastLocalTypingSentAt.map { now.timeIntervalSince($0) >= 2.5 } ?? true)
+            if shouldRefresh {
                 isLocalTypingSent = true
+                lastLocalTypingSentAt = now
                 send(OutgoingWSMessage(type: "chat_typing", typing: true))
             }
             localTypingStopTask?.cancel()
             localTypingStopTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(3.5))
                 guard !Task.isCancelled else { return }
-                self?.notifyLocalTyping(active: false)
+                self?.notifyLocalTyping(active: false, immediate: true)
             }
         } else {
             localTypingStopTask?.cancel()
             localTypingStopTask = nil
-            if isLocalTypingSent {
+            guard isLocalTypingSent else {
+                localTypingFalseDebounceTask?.cancel()
+                localTypingFalseDebounceTask = nil
+                return
+            }
+            if immediate {
+                localTypingFalseDebounceTask?.cancel()
+                localTypingFalseDebounceTask = nil
                 isLocalTypingSent = false
+                lastLocalTypingSentAt = nil
                 send(OutgoingWSMessage(type: "chat_typing", typing: false))
+            } else {
+                localTypingFalseDebounceTask?.cancel()
+                localTypingFalseDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard !Task.isCancelled else { return }
+                    self?.notifyLocalTyping(active: false, immediate: true)
+                }
             }
         }
     }

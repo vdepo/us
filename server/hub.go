@@ -24,6 +24,8 @@ const (
 	maxReplyPreviewRunes      = 120
 	maxReactionsPerUser       = 2
 	maxAvatarBytes            = 256 * 1024
+	maxEmbeddedAvatarBytes    = 64
+	maxMediaTimeSec           = 7 * 86400
 	maxReadBytes              = 512 * 1024
 	writeWait                 = 10 * time.Second
 	pongWait                  = 35 * time.Second
@@ -73,15 +75,15 @@ type QueueItem struct {
 }
 
 type RoomSnapshot struct {
-	Provider   string        `json:"provider,omitempty"`
-	VideoID    string        `json:"videoId"`
-	EmbedURL   string        `json:"embedUrl,omitempty"`
-	SourceURL  string        `json:"sourceUrl,omitempty"`
-	Playing    bool          `json:"playing"`
-	Time       float64       `json:"time"`
-	UpdatedAt  int64         `json:"updatedAt"`
-	ServerTime int64         `json:"serverTime,omitempty"`
-	Seq        uint64        `json:"seq"`
+	Provider        string        `json:"provider,omitempty"`
+	VideoID         string        `json:"videoId"`
+	EmbedURL        string        `json:"embedUrl,omitempty"`
+	SourceURL       string        `json:"sourceUrl,omitempty"`
+	Playing         bool          `json:"playing"`
+	Time            float64       `json:"time"`
+	UpdatedAt       int64         `json:"updatedAt"`
+	ServerTime      int64         `json:"serverTime,omitempty"`
+	Seq             uint64        `json:"seq"`
 	Users           []UserProfile `json:"users"`
 	Messages        []ChatMessage `json:"messages"`
 	Queue           []QueueItem   `json:"queue,omitempty"`
@@ -316,7 +318,7 @@ func (h *Hub) Register(c *Client) bool {
 	return true
 }
 
-func (h *Hub) Unregister(c *Client) {
+func (h *Hub) unregisterClient(c *Client, broadcastUsers bool) bool {
 	h.mu.Lock()
 	_, ok := h.clients[c]
 	userID := c.user.ID
@@ -347,8 +349,15 @@ func (h *Hub) Unregister(c *Client) {
 
 	if ok {
 		log.Printf("ws unregister: user=%s clients=%d autopaused=%v", userID, remaining, autoPaused)
-		h.broadcast(OutgoingMessage{Type: "users", Users: users}, nil)
+		if broadcastUsers {
+			h.broadcast(OutgoingMessage{Type: "users", Users: users}, nil)
+		}
 	}
+	return ok
+}
+
+func (h *Hub) Unregister(c *Client) {
+	h.unregisterClient(c, true)
 }
 
 func (h *Hub) CloseAll() {
@@ -451,14 +460,29 @@ func (h *Hub) HandleMessage(c *Client, raw []byte) {
 func (h *Hub) handleProfile(c *Client, u *UserProfile, topLevelChatOpen *bool, sendSnapshot bool) {
 	h.mu.Lock()
 	if u != nil {
-		if id := strings.TrimSpace(u.ID); id != "" {
-			c.user.ID = truncateRunes(id, 64)
+		if sendSnapshot {
+			if id := truncateRunes(strings.TrimSpace(u.ID), 64); id != "" {
+				taken := false
+				for other := range h.clients {
+					if other != c && other.user.ID == id {
+						taken = true
+						break
+					}
+				}
+				if !taken {
+					c.user.ID = id
+				}
+			}
 		}
 		if name := strings.TrimSpace(u.Name); name != "" {
 			c.user.Name = truncateRunes(name, 40)
 		}
 		if len(u.Avatar) <= maxAvatarBytes {
-			c.user.Avatar = strings.TrimSpace(u.Avatar)
+			av := strings.TrimSpace(u.Avatar)
+			lowerAv := strings.ToLower(av)
+			if !strings.HasPrefix(lowerAv, "javascript:") && !strings.HasPrefix(lowerAv, "vbscript:") {
+				c.user.Avatar = av
+			}
 		}
 		if u.ChatOpen != nil {
 			val := *u.ChatOpen
@@ -567,8 +591,10 @@ func (h *Hub) handleVideoLoad(c *Client, msg IncomingMessage) {
 	h.playing = false
 	h.timeSec = startTime
 	h.updatedAt = now
-	h.lastMutator = c
-	h.lastMutatorBaseSeq = h.seq
+	if c != h.lastMutator {
+		h.lastMutator = c
+		h.lastMutatorBaseSeq = h.seq
+	}
 	h.seq++
 	h.mediaSeq = h.seq
 	seq := h.seq
@@ -600,8 +626,10 @@ func (h *Hub) handleVideoClear(c *Client) {
 	h.playing = false
 	h.timeSec = 0
 	h.updatedAt = now
-	h.lastMutator = c
-	h.lastMutatorBaseSeq = h.seq
+	if c != h.lastMutator {
+		h.lastMutator = c
+		h.lastMutatorBaseSeq = h.seq
+	}
 	h.seq++
 	h.mediaSeq = h.seq
 	seq := h.seq
@@ -624,36 +652,37 @@ func (h *Hub) handlePlayback(c *Client, action string, timeSec float64, clientSe
 	timeSec = sanitizeMediaTime(timeSec)
 
 	h.mu.Lock()
-	if clientSeq > 0 {
-		stale := (c != h.lastMutator && clientSeq < h.seq) ||
-			(c == h.lastMutator && clientSeq < h.lastMutatorBaseSeq)
-		if stale {
-			now := time.Now().UnixMilli()
-			curTime := h.timeSec
-			if h.playing && h.updatedAt > 0 {
-				if elapsed := float64(now-h.updatedAt) / 1000.0; elapsed > 0 {
-					curTime = sanitizeMediaTime(curTime + elapsed)
-				}
+	hasMedia := h.videoID != "" || h.embedURL != "" || h.sourceURL != ""
+	if !hasMedia {
+		h.mu.Unlock()
+		return
+	}
+	stale := (c != h.lastMutator && clientSeq < h.seq) ||
+		(c == h.lastMutator && clientSeq < h.lastMutatorBaseSeq)
+	if stale {
+		now := time.Now().UnixMilli()
+		curTime := h.timeSec
+		if h.playing && h.updatedAt > 0 {
+			if elapsed := float64(now-h.updatedAt) / 1000.0; elapsed > 0 {
+				curTime += elapsed
 			}
-			curAction := "pause"
-			if h.playing {
-				curAction = "play"
-			}
-			seq := h.seq
-			hasMedia := h.videoID != "" || h.embedURL != "" || h.sourceURL != ""
-			h.mu.Unlock()
-			if hasMedia {
-				h.sendTo(c, OutgoingMessage{
-					Type:       "playback",
-					Action:     curAction,
-					Time:       curTime,
-					UpdatedAt:  now,
-					ServerTime: now,
-					Seq:        seq,
-				})
-			}
-			return
 		}
+		curTime = sanitizeMediaTime(curTime)
+		curAction := "pause"
+		if h.playing {
+			curAction = "play"
+		}
+		seq := h.seq
+		h.mu.Unlock()
+		h.sendTo(c, OutgoingMessage{
+			Type:       "playback",
+			Action:     curAction,
+			Time:       curTime,
+			UpdatedAt:  now,
+			ServerTime: now,
+			Seq:        seq,
+		})
+		return
 	}
 	now := h.nextTimestampLocked()
 	switch action {
@@ -696,7 +725,22 @@ func sanitizeMediaTime(t float64) float64 {
 	if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 {
 		return 0
 	}
+	if t > maxMediaTimeSec {
+		return maxMediaTimeSec
+	}
 	return t
+}
+
+func compactUserProfile(u UserProfile) UserProfile {
+	av := u.Avatar
+	if len(av) > maxEmbeddedAvatarBytes || strings.HasPrefix(strings.ToLower(av), "data:") {
+		av = ""
+	}
+	return UserProfile{
+		ID:     u.ID,
+		Name:   u.Name,
+		Avatar: av,
+	}
 }
 
 func (h *Hub) handleChatSend(c *Client, text, replyToID string) {
@@ -723,22 +767,50 @@ func (h *Hub) handleChatSend(c *Client, text, replyToID string) {
 	}
 	msg := ChatMessage{
 		ID:        randomID(10),
-		User:      c.user,
+		User:      compactUserProfile(c.user),
 		Text:      cleaned,
 		Timestamp: time.Now().UnixMilli(),
 		Reactions: map[string][]string{},
 		ReplyTo:   replyPreview,
 	}
 	h.messages = append(h.messages, msg)
+	unpinnedEvicted := false
 	if len(h.messages) > maxChatHistory {
-		h.messages = h.messages[len(h.messages)-maxChatHistory:]
+		trimmed := make([]ChatMessage, maxChatHistory)
+		copy(trimmed, h.messages[len(h.messages)-maxChatHistory:])
+		h.messages = trimmed
+		if h.pinnedMessageID != "" {
+			stillPresent := false
+			for i := range h.messages {
+				if h.messages[i].ID == h.pinnedMessageID {
+					stillPresent = true
+					break
+				}
+			}
+			if !stillPresent {
+				h.pinnedMessageID = ""
+				unpinnedEvicted = true
+			}
+		}
+	}
+	outMsg := msg
+	outMsg.Reactions = map[string][]string{}
+	if msg.ReplyTo != nil {
+		r := *msg.ReplyTo
+		outMsg.ReplyTo = &r
 	}
 	h.mu.Unlock()
 
 	h.broadcast(OutgoingMessage{
 		Type:    "chat_message",
-		Message: &msg,
+		Message: &outMsg,
 	}, nil)
+	if unpinnedEvicted {
+		h.broadcast(OutgoingMessage{
+			Type:      "chat_pin",
+			MessageID: "",
+		}, nil)
+	}
 }
 
 func (h *Hub) handleChatEdit(c *Client, messageID, text string) {
@@ -901,6 +973,7 @@ func (h *Hub) handleChatDelete(c *Client, messageID string) {
 		return
 	}
 	h.messages = slices.Delete(h.messages, idx, idx+1)
+	senderID := c.user.ID
 	unpinned := false
 	if h.pinnedMessageID == messageID {
 		h.pinnedMessageID = ""
@@ -916,7 +989,7 @@ func (h *Hub) handleChatDelete(c *Client, messageID string) {
 		h.broadcast(OutgoingMessage{
 			Type:      "chat_pin",
 			MessageID: "",
-			SenderID:  c.user.ID,
+			SenderID:  senderID,
 		}, nil)
 	}
 }
@@ -1023,7 +1096,7 @@ func (h *Hub) handleQueueAdd(c *Client, msg IncomingMessage) {
 		EmbedURL:  embedURL,
 		SourceURL: sourceURL,
 		Title:     title,
-		AddedBy:   c.user,
+		AddedBy:   compactUserProfile(c.user),
 		AddedAt:   time.Now().UnixMilli(),
 	}
 	h.queue = append(h.queue, item)
@@ -1226,6 +1299,7 @@ func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
 			curTime += elapsed
 		}
 	}
+	curTime = sanitizeMediaTime(curTime)
 
 	msgs := make([]ChatMessage, len(h.messages))
 	for i, m := range h.messages {
@@ -1249,15 +1323,15 @@ func (h *Hub) snapshotLocked(users []UserProfile) RoomSnapshot {
 	}
 
 	return RoomSnapshot{
-		Provider:   h.provider,
-		VideoID:    h.videoID,
-		EmbedURL:   h.embedURL,
-		SourceURL:  h.sourceURL,
-		Playing:    h.playing,
-		Time:       curTime,
-		UpdatedAt:  now,
-		ServerTime: now,
-		Seq:        h.seq,
+		Provider:        h.provider,
+		VideoID:         h.videoID,
+		EmbedURL:        h.embedURL,
+		SourceURL:       h.sourceURL,
+		Playing:         h.playing,
+		Time:            curTime,
+		UpdatedAt:       now,
+		ServerTime:      now,
+		Seq:             h.seq,
 		Users:           users,
 		Messages:        msgs,
 		Queue:           queueCopy,
@@ -1320,8 +1394,22 @@ func (h *Hub) broadcast(out OutgoingMessage, exclude *Client) {
 	}
 	h.mu.RUnlock()
 
-	for _, c := range slow {
-		h.evictSlowClient(c)
+	if len(slow) > 0 {
+		evictedAny := false
+		for _, c := range slow {
+			if h.unregisterClient(c, false) {
+				evictedAny = true
+			}
+			if c.conn != nil {
+				_ = c.conn.Close()
+			}
+		}
+		if evictedAny {
+			h.mu.RLock()
+			users := h.collectUsersLocked()
+			h.mu.RUnlock()
+			h.broadcast(OutgoingMessage{Type: "users", Users: users}, nil)
+		}
 	}
 }
 

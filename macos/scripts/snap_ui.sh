@@ -16,8 +16,30 @@ else
     BIN="$(cd "$ROOT_DIR" && swift build --arch arm64 --show-bin-path)/us"
 fi
 
+BIN_DIR="$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BIN")")"
+SNAP_DYLD_PATH=""
+if [ -d "$BIN_DIR/Sparkle.framework" ]; then
+    SNAP_DYLD_PATH="$BIN_DIR"
+fi
+
 echo "Using binary: $BIN"
 echo "Output dir:   $OUT_DIR"
+
+CURRENT_SNAP_PID=""
+CURRENT_SNAP_LOG=""
+
+cleanup_snap() {
+    if [ -n "$CURRENT_SNAP_PID" ]; then
+        kill "$CURRENT_SNAP_PID" 2>/dev/null || true
+        wait "$CURRENT_SNAP_PID" 2>/dev/null || true
+        CURRENT_SNAP_PID=""
+    fi
+    if [ -n "$CURRENT_SNAP_LOG" ]; then
+        rm -f "$CURRENT_SNAP_LOG"
+        CURRENT_SNAP_LOG=""
+    fi
+}
+trap cleanup_snap EXIT INT TERM
 
 capture_one() {
     local screen="$1"
@@ -28,9 +50,11 @@ capture_one() {
     local out="$OUT_DIR/$name"
     local log_file
     log_file="$(mktemp -t us_snap_log.XXXXXX)"
+    CURRENT_SNAP_LOG="$log_file"
 
     local use_inprocess="${US_SNAP_INPROCESS:-0}"
     if [ "$use_inprocess" = "1" ]; then
+        DYLD_FRAMEWORK_PATH="${SNAP_DYLD_PATH}${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}" \
         US_SNAP_MOCK=1 \
         US_SNAP_SCREEN="$screen" \
         US_SNAP_THEME="$theme" \
@@ -39,6 +63,7 @@ capture_one() {
         US_SNAP_OUT="$out" \
         "$BIN" -NSQuitAlwaysKeepsWindows NO >"$log_file" 2>&1 &
     else
+        DYLD_FRAMEWORK_PATH="${SNAP_DYLD_PATH}${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}" \
         US_SNAP_MOCK=1 \
         US_SNAP_SCREEN="$screen" \
         US_SNAP_THEME="$theme" \
@@ -47,6 +72,7 @@ capture_one() {
         "$BIN" -NSQuitAlwaysKeepsWindows NO >"$log_file" 2>&1 &
     fi
     local pid=$!
+    CURRENT_SNAP_PID="$pid"
 
     local wid=""
     local tries=0
@@ -54,7 +80,7 @@ capture_one() {
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "FAIL $name (process exited early):" >&2
             cat "$log_file" >&2
-            rm -f "$log_file"
+            cleanup_snap
             return 1
         fi
         if [ "$use_inprocess" = "1" ]; then
@@ -74,9 +100,7 @@ capture_one() {
 
     if [ -z "$wid" ]; then
         echo "FAIL $name (timeout waiting for WINDOW_ID)" >&2
-        kill "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-        rm -f "$log_file"
+        cleanup_snap
         return 1
     fi
 
@@ -93,18 +117,14 @@ capture_one() {
         fi
 
         if ! screencapture -l "$wid" -o -x "$out" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            rm -f "$log_file"
+            cleanup_snap
             echo "WARN screencapture -l blocked (no Screen Recording permission); falling back to in-process NSView render" >&2
             US_SNAP_INPROCESS=1 capture_one "$screen" "$theme" "$style" "$accent"
             return $?
         fi
     fi
 
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    rm -f "$log_file"
+    cleanup_snap
     echo "OK   $name (wid=$wid)"
 }
 

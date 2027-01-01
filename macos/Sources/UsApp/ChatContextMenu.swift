@@ -1206,10 +1206,15 @@ private struct NativeGlassBackground: NSViewRepresentable {
     }
 
     private func configure(_ view: NSVisualEffectView) {
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         view.material = colorScheme == .dark ? .hudWindow : .popover
         view.blendingMode = .behindWindow
-        view.state = .active
+        view.state = opaque ? .inactive : .active
         view.appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        view.layer?.backgroundColor = opaque
+            ? (colorScheme == .dark ? NSColor(calibratedWhite: 0.12, alpha: 1.0).cgColor : NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor)
+            : nil
         view.layer?.cornerRadius = cornerRadius
         view.layer?.cornerCurve = .continuous
         view.layer?.masksToBounds = true
@@ -1312,7 +1317,6 @@ private final class MessageForceTouchCoordinator {
 
     func register(_ view: RightClickCatcherNSView) {
         boxes[ObjectIdentifier(view)] = WeakBox(view)
-        pruneDead()
         ensureMonitor()
     }
 
@@ -1324,7 +1328,6 @@ private final class MessageForceTouchCoordinator {
         if activeSwipeView === view {
             resetSwipeState(notifyCancel: false, suppressMomentum: false)
         }
-        pruneDead()
         if boxes.isEmpty {
             removeMonitor()
         }

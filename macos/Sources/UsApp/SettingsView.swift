@@ -22,6 +22,8 @@ struct SettingsView: View {
     @Environment(AppUpdater.self) private var updater
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var activeTab: SettingsTab = .general
     @State private var recordingAction: AppShortcutAction? = nil
@@ -40,7 +42,7 @@ struct SettingsView: View {
     @State private var inviteFeedback: String? = nil
 
     private var palette: AppPalette {
-        AppPalette(colorScheme: colorScheme)
+        AppPalette(colorScheme: colorScheme, contrast: colorSchemeContrast)
     }
 
     private var appVersionText: String {
@@ -740,7 +742,7 @@ struct SettingsView: View {
                             }
                             .labelsHidden()
                             .pickerStyle(.segmented)
-                            .frame(width: 146)
+                            .frame(width: 176)
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 8)
@@ -1143,7 +1145,12 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
-            .background(.ultraThinMaterial)
+            .background(palette.surface)
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(palette.border)
+                    .frame(height: 0.85)
+            }
         }
         .background(
             ShortcutCaptureOverlay(
@@ -1159,11 +1166,20 @@ struct SettingsView: View {
                 }
             )
         )
-        .frame(width: 470, height: 620)
+        .frame(
+            minWidth: 440,
+            idealWidth: 480,
+            maxWidth: 560,
+            minHeight: 540,
+            idealHeight: 640,
+            maxHeight: 760
+        )
         .background {
             ZStack {
                 palette.background
-                Rectangle().fill(.ultraThinMaterial).opacity(palette.isDark ? 0.55 : 0.85)
+                if !reduceTransparency && colorSchemeContrast != .increased {
+                    Rectangle().fill(.ultraThinMaterial).opacity(palette.isDark ? 0.55 : 0.85)
+                }
                 RadialGradient(
                     colors: [
                         Color.white.opacity(palette.isDark ? 0.065 : 0.35),

@@ -25,9 +25,22 @@ type ResolvedMedia struct {
 
 var (
 	vkVideoPairRe = regexp.MustCompile(`(?:video|clip)(-?\d+)_(\d+)`)
+	vkOIDRe       = regexp.MustCompile(`^-?\d+$`)
+	vkIDRe        = regexp.MustCompile(`^\d+$`)
 	vkEmbedHrefRe = regexp.MustCompile(`https?://(?:vkvideo\.ru|vk\.com)/video_ext\.php\?[^"'\s<>\\]+`)
 	vkHashParamRe = regexp.MustCompile(`(?:[?&]|&amp;)hash=([A-Za-z0-9_-]{8,64})`)
-	vkHTTPClient  = &http.Client{Timeout: 6 * time.Second}
+	vkHTTPClient  = &http.Client{
+		Timeout: 6 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if (req.URL.Scheme != "https" && req.URL.Scheme != "http") || !isVKHost(req.URL.Host) {
+				return errors.New("redirect to non-vk host blocked")
+			}
+			return nil
+		},
+	}
 )
 
 func isVKHost(host string) bool {
@@ -53,7 +66,7 @@ func parseVKURL(raw string) (oid, id, hash string, ok bool) {
 		oid = strings.TrimSpace(q.Get("oid"))
 		id = strings.TrimSpace(q.Get("id"))
 		hash = strings.TrimSpace(q.Get("hash"))
-		if oid != "" && id != "" {
+		if vkOIDRe.MatchString(oid) && vkIDRe.MatchString(id) {
 			return oid, id, hash, true
 		}
 	}
@@ -92,7 +105,7 @@ func isValidVKEmbedURL(raw string) bool {
 		return false
 	}
 	q := u.Query()
-	return q.Get("oid") != "" && q.Get("id") != ""
+	return vkOIDRe.MatchString(strings.TrimSpace(q.Get("oid"))) && vkIDRe.MatchString(strings.TrimSpace(q.Get("id")))
 }
 
 func isDirectMediaURL(raw string) bool {
@@ -201,11 +214,18 @@ type resolveCacheEntry struct {
 	expiresAt time.Time
 }
 
+type resolveInflight struct {
+	done  chan struct{}
+	media ResolvedMedia
+	err   error
+}
+
 type resolveCache struct {
 	mu         sync.RWMutex
 	ttl        time.Duration
 	maxEntries int
 	items      map[string]resolveCacheEntry
+	inflight   map[string]*resolveInflight
 }
 
 func newResolveCache(ttl time.Duration, maxEntries int) *resolveCache {
@@ -219,6 +239,7 @@ func newResolveCache(ttl time.Duration, maxEntries int) *resolveCache {
 		ttl:        ttl,
 		maxEntries: maxEntries,
 		items:      make(map[string]resolveCacheEntry, 64),
+		inflight:   make(map[string]*resolveInflight),
 	}
 }
 
@@ -278,15 +299,45 @@ func resolveMediaURLCached(ctx context.Context, raw string, cache *resolveCache)
 	if media, ok := cache.get(trimmed, now); ok {
 		return media, nil
 	}
-	media, err := resolveMediaURL(ctx, trimmed)
-	if err != nil {
-		return ResolvedMedia{}, err
+	if cache == nil {
+		return resolveMediaURL(ctx, trimmed)
 	}
-	// Do not cache VK responses that missed a hash due to transient fetch errors.
-	if media.Provider != "vk" || strings.Contains(media.EmbedURL, "hash=") {
-		cache.set(trimmed, media, now)
+	cache.mu.Lock()
+	if entry, ok := cache.items[trimmed]; ok && !now.After(entry.expiresAt) {
+		cache.mu.Unlock()
+		return entry.media, nil
 	}
-	return media, nil
+	if call, ok := cache.inflight[trimmed]; ok {
+		cache.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.media, call.err
+		case <-ctx.Done():
+			return ResolvedMedia{}, ctx.Err()
+		}
+	}
+	call := &resolveInflight{done: make(chan struct{})}
+	cache.inflight[trimmed] = call
+	cache.mu.Unlock()
+
+	var (
+		media ResolvedMedia
+		err   error
+	)
+	defer func() {
+		call.media = media
+		call.err = err
+		cache.mu.Lock()
+		delete(cache.inflight, trimmed)
+		close(call.done)
+		cache.mu.Unlock()
+	}()
+
+	media, err = resolveMediaURL(context.WithoutCancel(ctx), trimmed)
+	if err == nil && (media.Provider != "vk" || strings.Contains(media.EmbedURL, "hash=")) {
+		cache.set(trimmed, media, time.Now())
+	}
+	return media, err
 }
 
 type ipBucket struct {
@@ -327,6 +378,11 @@ func (l *ipRateLimiter) allow(ip string, now time.Time) bool {
 		for k, b := range l.buckets {
 			if b.last.Before(cutoff) {
 				delete(l.buckets, k)
+			}
+		}
+		if len(l.buckets) >= 4096 {
+			if _, exists := l.buckets[ip]; !exists {
+				return false
 			}
 		}
 	}

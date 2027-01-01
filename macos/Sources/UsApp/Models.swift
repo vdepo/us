@@ -22,7 +22,7 @@ enum ChatMessageStyle: String, CaseIterable, Identifiable, Sendable {
     var label: String {
         switch self {
         case .bubbles: return "баблы"
-        case .plain: return "текст"
+        case .plain: return "без баблов"
         }
     }
 }

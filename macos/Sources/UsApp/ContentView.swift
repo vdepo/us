@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @Bindable var store: RoomStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showHistoryPopover: Bool = false
     @State private var showQueuePopover: Bool = false
     @State private var showReactionsEditorPopover: Bool = false
@@ -34,16 +36,22 @@ struct ContentView: View {
 
     private var availableStageWidth: CGFloat {
         guard windowWidth > 0 else { return playerCanvasSize.width }
-        let chatW = (!store.isMiniMode && store.isChatVisible) ? effectiveChatPanelWidth : 0
+        let chatW = (!store.isMiniMode && store.isChatVisible) ? effectiveChatPanelWidth + 1 : 0
         return max(0, windowWidth - chatW)
     }
 
     private var isCompactTopBar: Bool {
-        availableStageWidth > 0 && availableStageWidth < 620
+        availableStageWidth > 0 && availableStageWidth < 740
     }
 
     private var palette: AppPalette {
-        AppPalette(colorScheme: colorScheme)
+        AppPalette(colorScheme: colorScheme, contrast: colorSchemeContrast)
+    }
+
+    private var overlayPalette: AppPalette {
+        store.hasActiveMedia
+            ? AppPalette(colorScheme: .dark, contrast: colorSchemeContrast)
+            : palette
     }
 
     private var overlaySafeInsets: EdgeInsets {
@@ -61,7 +69,7 @@ struct ContentView: View {
             )
         }
         return EdgeInsets(
-            top: 58,
+            top: 62,
             leading: chatOnLeading ? 14 : 12,
             bottom: 64,
             trailing: chatOnTrailing ? 14 : 12
@@ -71,7 +79,7 @@ struct ContentView: View {
     private var reactionBarPopoverEdge: Edge {
         let isControlsLeading = store.fullscreenChatSide == .leading
         let defaultNX: Double = isControlsLeading ? 1.0 : 0.0
-        let defaultNY: Double = 0.5
+        let defaultNY: Double = store.reactionBarVertical ? 0.5 : 0.0
         let nx = min(max(store.reactionBarPosition?.x ?? defaultNX, 0), 1)
         let ny = min(max(store.reactionBarPosition?.y ?? defaultNY, 0), 1)
 
@@ -190,8 +198,12 @@ struct ContentView: View {
                 }
 
                 if !store.hasActiveMedia {
-                    EmptyCinemaView(store: store, palette: palette)
-                        .transition(.opacity)
+                    EmptyCinemaView(
+                        store: store,
+                        palette: palette,
+                        isURLFieldFocused: $isURLFieldFocused
+                    )
+                    .transition(.opacity)
                 }
 
                 // Floating ephemeral video reactions overlay + sync combo badge (click-through)
@@ -205,7 +217,8 @@ struct ContentView: View {
 
                 // Cinematic center HUD for remote play/pause/seek events
                 if let hud = store.centerHUD, store.hasActiveMedia, !store.isMiniMode {
-                    CenterHUDPillView(notice: hud, palette: palette)
+                    CenterHUDPillView(notice: hud, palette: overlayPalette)
+                        .environment(\.colorScheme, .dark)
                         .allowsHitTesting(false)
                         .transition(.scale(scale: 0.9).combined(with: .opacity))
                         .zIndex(5)
@@ -225,28 +238,134 @@ struct ContentView: View {
                             UpNextBannerView(
                                 item: nextItem,
                                 remainingCount: store.queue.count,
-                                palette: palette,
+                                palette: overlayPalette,
                                 onPlayNow: {
                                     store.playNextInQueue(autoTriggered: false, itemId: nextItem.id)
                                 },
                                 onDismiss: {
-                                    withAnimation(.easeOut(duration: 0.18)) {
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                                         dismissedUpNextId = nextItem.id
                                     }
                                 }
                             )
+                            .environment(\.colorScheme, .dark)
                             .padding(.trailing, 16)
                             .padding(.bottom, 64)
                         }
                     }
                     .transition(.move(edge: .trailing).combined(with: .opacity))
-                    .animation(.spring(response: 0.3, dampingFraction: 0.84), value: nextItem.id)
+                    .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.84), value: nextItem.id)
                 }
 
-                // Floating auto-hiding top HUD in windowed mode
+                // Dim backdrop while editing overlay pill positions (blocks clicks into PlayerWebView)
+                if store.isLayoutEditMode && !store.isMiniMode {
+                    Color.black.opacity(0.32)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .allowsHitTesting(true)
+                }
+
+                // Floating auto-hiding corner controls in fullscreen mode (or layout edit preview)
+                if !store.isMiniMode && (store.isWindowFullscreen || store.isLayoutEditMode) {
+                    if !store.showFullscreenChatOverlay || store.isLayoutEditMode {
+                        let isLeading = store.fullscreenChatSide == .leading
+                        DraggableOverlayAnchor(
+                            normalizedPosition: $store.fullscreenControlsPosition,
+                            isEditing: store.isLayoutEditMode,
+                            label: "управление",
+                            defaultAlignment: isLeading ? .topLeading : .topTrailing,
+                            safeInsets: overlaySafeInsets,
+                            edgeMargin: CGSize(width: 110, height: 22)
+                        ) {
+                            fullscreenCornerControls
+                                .environment(\.colorScheme, .dark)
+                        }
+                    } else {
+                        fullscreenExitOnlyControl
+                            .environment(\.colorScheme, .dark)
+                    }
+                }
+
+                // Compact hover overlay in floating always-on-top mini mode
+                if store.isMiniMode {
+                    miniModeOverlay
+                }
+
+                // Quick video reaction bar (opposite edge from fullscreen controls by default; movable in layout edit mode)
+                if !store.isMiniMode && ((store.hasActiveMedia && store.showVideoReactionsBar) || store.isLayoutEditMode) {
+                    let isControlsLeading = store.fullscreenChatSide == .leading
+                    let defaultReactionAlignment: Alignment = store.reactionBarVertical
+                        ? (isControlsLeading ? .trailing : .leading)
+                        : (isControlsLeading ? .topTrailing : .topLeading)
+                    DraggableOverlayAnchor(
+                        normalizedPosition: $store.reactionBarPosition,
+                        isEditing: store.isLayoutEditMode,
+                        label: "реакции",
+                        defaultAlignment: defaultReactionAlignment,
+                        safeInsets: overlaySafeInsets,
+                        edgeMargin: CGSize(
+                            width: store.reactionBarVertical ? 22 : 115,
+                            height: store.reactionBarVertical ? 120 : 22
+                        )
+                    ) {
+                        videoReactionBar
+                            .environment(\.colorScheme, .dark)
+                    }
+                }
+
+                // Non-intrusive cinema toast stack (sync events & quick confirmations)
+                if !store.toasts.isEmpty || (store.isLayoutEditMode && !store.isMiniMode) {
+                    let displayToasts = store.toasts.isEmpty
+                        ? [CinemaToast(title: "синхронизировано", detail: "уведомления плеера", icon: "sparkles", tone: .success)]
+                        : store.toasts
+                    DraggableOverlayAnchor(
+                        normalizedPosition: $store.toastPosition,
+                        isEditing: store.isLayoutEditMode && !store.isMiniMode,
+                        label: "уведомления",
+                        defaultAlignment: .bottomLeading,
+                        safeInsets: overlaySafeInsets,
+                        edgeMargin: CGSize(width: 110, height: 28)
+                    ) {
+                        CinemaToastOverlay(
+                            toasts: displayToasts,
+                            onOpenChat: {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                                    store.openChatFromNotification()
+                                }
+                            },
+                            onQuickReact: { messageId, emoji in
+                                store.toggleReaction(messageId: messageId, emoji: emoji)
+                            },
+                            onQuickReply: { messageId in
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                                    store.openChatReplyingTo(messageId: messageId)
+                                }
+                            },
+                            onHoverChange: { toastId, hovering in
+                                store.setToastHovered(toastId, hovered: hovering)
+                            }
+                        )
+                        .environment(\.colorScheme, store.hasActiveMedia ? .dark : colorScheme)
+                    }
+                }
+
+                // Top banner while positioning HUD pills
+                if store.isLayoutEditMode && !store.isMiniMode {
+                    LayoutEditBanner(store: store)
+                        .environment(\.colorScheme, store.hasActiveMedia ? .dark : colorScheme)
+                        .padding(.horizontal, 12)
+                        .padding(.top, store.isWindowFullscreen ? 18 : 60)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .overlay(alignment: .top) {
+                // Floating auto-hiding top HUD in windowed mode (overlay prevents topBar from widening stage)
                 if !store.isWindowFullscreen && !store.isMiniMode {
                     VStack(spacing: 0) {
                         topBar
+                            .environment(\.colorScheme, store.hasActiveMedia ? .dark : colorScheme)
                             .background(
                                 Group {
                                     if store.hasActiveMedia {
@@ -290,110 +409,14 @@ struct ContentView: View {
                                 .padding(.horizontal, 16)
                                 .transition(.opacity.combined(with: .move(edge: .top)))
                         }
-
-                        Spacer(minLength: 0)
                     }
                     .opacity(effectiveHUDVisible ? 1 : 0)
                     .offset(y: effectiveHUDVisible ? 0 : -8)
                     .allowsHitTesting(effectiveHUDVisible)
-                    .animation(.easeInOut(duration: 0.26), value: effectiveHUDVisible)
-                }
-
-                // Dim backdrop while editing overlay pill positions (blocks clicks into PlayerWebView)
-                if store.isLayoutEditMode && !store.isMiniMode {
-                    Color.black.opacity(0.32)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .allowsHitTesting(true)
-                }
-
-                // Floating auto-hiding corner controls in fullscreen mode (or layout edit preview)
-                if !store.isMiniMode && (store.isWindowFullscreen || store.isLayoutEditMode) {
-                    if !store.showFullscreenChatOverlay || store.isLayoutEditMode {
-                        let isLeading = store.fullscreenChatSide == .leading
-                        DraggableOverlayAnchor(
-                            normalizedPosition: $store.fullscreenControlsPosition,
-                            isEditing: store.isLayoutEditMode,
-                            label: "управление",
-                            defaultAlignment: isLeading ? .topLeading : .topTrailing,
-                            safeInsets: overlaySafeInsets,
-                            edgeMargin: CGSize(width: 110, height: 22)
-                        ) {
-                            fullscreenCornerControls
-                        }
-                    } else {
-                        fullscreenExitOnlyControl
-                    }
-                }
-
-                // Compact hover overlay in floating always-on-top mini mode
-                if store.isMiniMode {
-                    miniModeOverlay
-                }
-
-                // Quick video reaction bar (opposite edge from fullscreen controls by default; movable in layout edit mode)
-                if !store.isMiniMode && ((store.hasActiveMedia && store.showVideoReactionsBar) || store.isLayoutEditMode) {
-                    let isControlsLeading = store.fullscreenChatSide == .leading
-                    DraggableOverlayAnchor(
-                        normalizedPosition: $store.reactionBarPosition,
-                        isEditing: store.isLayoutEditMode,
-                        label: "реакции",
-                        defaultAlignment: isControlsLeading ? .trailing : .leading,
-                        safeInsets: overlaySafeInsets,
-                        edgeMargin: CGSize(
-                            width: store.reactionBarVertical ? 22 : 115,
-                            height: store.reactionBarVertical ? 120 : 22
-                        )
-                    ) {
-                        videoReactionBar
-                    }
-                }
-
-                // Non-intrusive cinema toast stack (sync events & quick confirmations)
-                if !store.toasts.isEmpty || (store.isLayoutEditMode && !store.isMiniMode) {
-                    let displayToasts = store.toasts.isEmpty
-                        ? [CinemaToast(title: "синхронизировано", detail: "уведомления плеера", icon: "sparkles", tone: .success)]
-                        : store.toasts
-                    DraggableOverlayAnchor(
-                        normalizedPosition: $store.toastPosition,
-                        isEditing: store.isLayoutEditMode && !store.isMiniMode,
-                        label: "уведомления",
-                        defaultAlignment: .bottomLeading,
-                        safeInsets: overlaySafeInsets,
-                        edgeMargin: CGSize(width: 110, height: 28)
-                    ) {
-                        CinemaToastOverlay(
-                            toasts: displayToasts,
-                            onOpenChat: {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    store.openChatFromNotification()
-                                }
-                            },
-                            onQuickReact: { messageId, emoji in
-                                store.toggleReaction(messageId: messageId, emoji: emoji)
-                            },
-                            onQuickReply: { messageId in
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    store.openChatReplyingTo(messageId: messageId)
-                                }
-                            },
-                            onHoverChange: { toastId, hovering in
-                                store.setToastHovered(toastId, hovered: hovering)
-                            }
-                        )
-                    }
-                }
-
-                // Top banner while positioning HUD pills
-                if store.isLayoutEditMode && !store.isMiniMode {
-                    LayoutEditBanner(store: store)
-                        .padding(.horizontal, 12)
-                        .padding(.top, store.isWindowFullscreen ? 18 : 60)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: effectiveHUDVisible)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
             } action: { newSize in
@@ -418,6 +441,7 @@ struct ContentView: View {
                     .transition(.move(edge: .trailing))
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in
@@ -425,15 +449,15 @@ struct ContentView: View {
                 windowWidth = newWidth
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.isChatVisible)
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.fullscreenChatSide)
-        .animation(.easeInOut(duration: 0.22), value: store.hasActiveMedia)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: store.isChatVisible)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: store.fullscreenChatSide)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: store.hasActiveMedia)
         .modifier(NativeToolbarTopSafeAreaModifier())
         .background(palette.background)
         .background(
             WindowFullscreenObserver(isMiniMode: store.isMiniMode, colorScheme: colorScheme) { full in
                 if store.isWindowFullscreen != full {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                         store.isWindowFullscreen = full
                     }
                 }
@@ -751,7 +775,7 @@ struct ContentView: View {
         .opacity(effectiveHUDVisible ? 1 : 0)
         .offset(y: effectiveHUDVisible ? 0 : -6)
         .allowsHitTesting(effectiveHUDVisible)
-        .animation(.easeInOut(duration: 0.24), value: effectiveHUDVisible)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: effectiveHUDVisible)
         .onHover { hovering in
             isReactionBarHovered = hovering
             if hovering {
@@ -791,12 +815,13 @@ struct ContentView: View {
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.foreground.opacity(0.8))
-                .frame(width: 26, height: 24)
-                .subtleHoverBackground(cornerRadius: 12)
+                .foregroundStyle(overlayPalette.foreground.opacity(0.85))
+                .frame(width: 28, height: 28)
+                .subtleHoverBackground(cornerRadius: 14)
         }
         .buttonStyle(.plain)
         .help("настроить 6 реакций")
+        .accessibilityLabel("настроить реакции")
     }
 
     private var miniModeOverlay: some View {
@@ -834,16 +859,17 @@ struct ContentView: View {
                         } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: "bubble.left.fill")
-                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold))
                                 Text("\(min(store.unreadCount, 99))")
-                                    .font(.system(size: 9.5, weight: .bold))
+                                    .font(.system(size: 10.5, weight: .bold))
                             }
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
                             .background(Capsule().fill(AppPalette.accentGradient))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("непрочитанные в чате: \(store.unreadCount)")
                         .help("непрочитанные в чате — развернуть")
                     }
 
@@ -852,13 +878,14 @@ struct ContentView: View {
                         registerHUDActivity()
                     } label: {
                         Image(systemName: store.isPlayerMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(store.isPlayerMuted ? AppPalette.warning : .white.opacity(0.92))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 28, height: 28)
                             .background(Circle().fill(Color.black.opacity(0.55)))
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(store.isPlayerMuted ? "включить звук" : "выключить звук")
                     .help(muteHint)
 
                     Button {
@@ -866,13 +893,14 @@ struct ContentView: View {
                         registerHUDActivity()
                     } label: {
                         Image(systemName: "playpause.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.92))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 28, height: 28)
                             .background(Circle().fill(Color.black.opacity(0.55)))
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("воспроизведение или пауза")
                     .help(playPauseHint)
 
                     Button {
@@ -881,11 +909,12 @@ struct ContentView: View {
                         Image(systemName: "pip.exit")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.92))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 28, height: 28)
                             .background(Circle().fill(Color.black.opacity(0.55)))
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("развернуть окно")
                     .help("развернуть окно")
                 }
                 .padding(.horizontal, 10)
@@ -1018,9 +1047,9 @@ struct ContentView: View {
             if isLeading {
                 fullscreenExitButton
                 fullscreenChatToggleButton
-                SyncStatusPillView(store: store, palette: palette, isVisible: visible)
+                SyncStatusPillView(store: store, palette: overlayPalette, isVisible: visible)
             } else {
-                SyncStatusPillView(store: store, palette: palette, isVisible: visible)
+                SyncStatusPillView(store: store, palette: overlayPalette, isVisible: visible)
                 fullscreenChatToggleButton
                 fullscreenExitButton
             }
@@ -1028,7 +1057,7 @@ struct ContentView: View {
         .opacity(visible ? 1.0 : 0.0)
         .offset(y: visible ? 0 : -6)
         .allowsHitTesting(visible)
-        .animation(.easeInOut(duration: 0.26), value: visible)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: visible)
         .onHover { hovering in
             isFullscreenHUDHovered = hovering
             if hovering {
@@ -1058,7 +1087,7 @@ struct ContentView: View {
         .opacity(visible ? 1.0 : 0.0)
         .offset(y: visible ? 0 : -6)
         .allowsHitTesting(visible)
-        .animation(.easeInOut(duration: 0.26), value: visible)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: visible)
         .onHover { hovering in
             isFullscreenExitHovered = hovering
             if hovering {
@@ -1137,154 +1166,125 @@ struct ContentView: View {
     private var topBar: some View {
         let needsTrafficLightInset = !(store.isChatVisible && store.fullscreenChatSide == .leading)
         let compact = isCompactTopBar
+        let barPalette = overlayPalette
+        let buttonSize: CGFloat = compact ? 28 : 32
 
         return ZStack {
             WindowDragArea()
 
-            HStack(spacing: compact ? 6 : 8) {
-                if !compact {
-                    HeaderStarsDecor()
-                }
+            HStack(spacing: compact ? 5 : 8) {
+                if store.hasActiveMedia {
+                    // URL capsule with inline watch history & queue triggers
+                    HStack(spacing: compact ? 4 : 7) {
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(canSubmitURL ? AppPalette.accent : barPalette.secondary)
+                            .font(.system(size: compact ? 13 : 14))
 
-                // URL capsule with inline watch history trigger
-                HStack(spacing: compact ? 6 : 8) {
-                    Image(systemName: "play.circle.fill")
-                        .foregroundStyle(canSubmitURL ? AppPalette.accent : palette.secondary)
-                        .font(.system(size: 14))
+                        TextField(
+                            compact ? "ссылка..." : "ссылка на youtube, vk видео или .mp4/.m3u8...",
+                            text: $store.urlInput
+                        )
+                            .textFieldStyle(.plain)
+                            .font(AppTypography.body)
+                            .foregroundStyle(barPalette.foreground)
+                            .frame(minWidth: 36, maxWidth: .infinity)
+                            .focused($isURLFieldFocused)
+                            .onSubmit {
+                                store.submitVideoURL()
+                                isURLFieldFocused = false
+                                NSApp.keyWindow?.makeFirstResponder(nil)
+                            }
 
-                    TextField("ссылка на youtube, vk видео или .mp4/.m3u8...", text: $store.urlInput)
-                        .textFieldStyle(.plain)
-                        .font(AppTypography.body)
-                        .foregroundStyle(palette.foreground)
-                        .frame(minWidth: 40, maxWidth: .infinity)
-                        .focused($isURLFieldFocused)
-                        .onSubmit {
+                        WatchHistoryButtonView(
+                            store: store,
+                            showHistoryPopover: $showHistoryPopover,
+                            palette: barPalette,
+                            popoverPalette: palette
+                        )
+
+                        QueueButtonView(
+                            store: store,
+                            showQueuePopover: $showQueuePopover,
+                            palette: barPalette,
+                            popoverPalette: palette
+                        )
+
+                        if !compact || canSubmitURL {
+                            Button {
+                                store.addURLToQueue()
+                                isURLFieldFocused = false
+                                NSApp.keyWindow?.makeFirstResponder(nil)
+                            } label: {
+                                Image(systemName: "text.badge.plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(canSubmitURL ? AppPalette.accent : barPalette.secondary.opacity(0.45))
+                                    .frame(width: 24, height: 24)
+                                    .subtleHoverBackground(cornerRadius: 12)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canSubmitURL || store.isResolvingURL)
+                            .help("добавить в очередь")
+                            .accessibilityLabel("добавить ссылку в очередь")
+                        }
+
+                        Button {
                             store.submitVideoURL()
                             isURLFieldFocused = false
                             NSApp.keyWindow?.makeFirstResponder(nil)
-                        }
-
-                    WatchHistoryButtonView(
-                        store: store,
-                        showHistoryPopover: $showHistoryPopover,
-                        palette: palette
-                    )
-
-                    QueueButtonView(
-                        store: store,
-                        showQueuePopover: $showQueuePopover,
-                        palette: palette
-                    )
-
-                    Button {
-                        store.addURLToQueue()
-                        isURLFieldFocused = false
-                        NSApp.keyWindow?.makeFirstResponder(nil)
-                    } label: {
-                        Image(systemName: "text.badge.plus")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(canSubmitURL ? AppPalette.accent : palette.secondary.opacity(0.45))
-                            .frame(width: 24, height: 24)
-                            .subtleHoverBackground(cornerRadius: 12)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSubmitURL || store.isResolvingURL)
-                    .help("добавить в очередь")
-
-                    Button {
-                        store.submitVideoURL()
-                        isURLFieldFocused = false
-                        NSApp.keyWindow?.makeFirstResponder(nil)
-                    } label: {
-                        Group {
-                            if store.isResolvingURL {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "arrow.right")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.white)
-                            }
-                        }
-                        .frame(width: 24, height: 24)
-                        .background(
-                            Circle()
-                                .fill(canSubmitURL ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(palette.secondary.opacity(0.28)))
-                        )
-                        .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSubmitURL || store.isResolvingURL)
-                    .help("открыть видео")
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 5)
-                .padding(.vertical, 4)
-                .adaptiveGlassCapsule()
-
-                // Compact sync status indicator (live drift / reconnect / synced)
-                SyncStatusPillView(
-                    store: store,
-                    palette: palette,
-                    isVisible: effectiveHUDVisible,
-                    compact: compact
-                )
-
-                // Connection status + avatars pill
-                HStack(spacing: compact ? 5 : 7) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 7, height: 7)
-                        .shadow(color: statusColor.opacity(0.55), radius: 3)
-
-                    if !store.hasActiveMedia && !compact {
-                        Text(store.connectionState.label)
-                            .font(AppTypography.caption)
-                            .foregroundStyle(palette.secondary)
-                    }
-
-                    if !store.users.isEmpty {
-                        HStack(spacing: -6) {
-                            ForEach(store.users.prefix(compact ? 2 : 4)) { u in
-                                AvatarView(avatar: u.avatar, name: u.name, size: 22)
-                                    .help(u.name)
-                            }
-                        }
-                        .padding(.leading, (store.hasActiveMedia || compact) ? 0 : 2)
-                    }
-
-                    if case .error = store.connectionState {
-                        Button {
-                            store.connect()
                         } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(AppPalette.accent)
+                            Group {
+                                if store.isResolvingURL {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "arrow.right")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .frame(width: 24, height: 24)
+                            .background(
+                                Circle()
+                                    .fill(canSubmitURL ? AnyShapeStyle(AppPalette.accentGradient) : AnyShapeStyle(barPalette.secondary.opacity(0.28)))
+                            )
+                            .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .help("переподключиться")
+                        .disabled(!canSubmitURL || store.isResolvingURL)
+                        .help("открыть видео")
+                        .accessibilityLabel("открыть видео")
                     }
+                    .padding(.leading, compact ? 8 : 12)
+                    .padding(.trailing, compact ? 4 : 5)
+                    .padding(.vertical, 4)
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .layoutPriority(1)
+                    .adaptiveGlassCapsule()
+
+                    // Combined sync status + avatars pill (single capsule, no duplicate partner avatar)
+                    combinedSyncAndUsersPill(palette: barPalette, compact: compact)
+                } else {
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, compact ? 8 : 10)
-                .padding(.vertical, 5)
-                .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
 
                 // Chat toggle pill (unified side chat)
                 Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                         store.toggleChatVisible()
                     }
                 } label: {
                     HStack(spacing: compact ? 4 : 6) {
                         Image(systemName: store.fullscreenChatSide == .leading ? "sidebar.left" : "sidebar.right")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(store.isChatExpanded ? AppPalette.accent : palette.foreground.opacity(0.85))
+                            .foregroundStyle(store.isChatExpanded ? AppPalette.accent : barPalette.foreground.opacity(0.85))
 
                         if !compact {
                             Text("чат")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(store.isChatExpanded ? palette.foreground : palette.foreground.opacity(0.85))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(store.isChatExpanded ? barPalette.foreground : barPalette.foreground.opacity(0.85))
                         }
 
                         if !store.isChatExpanded && !store.typingUsers.isEmpty {
@@ -1299,16 +1299,17 @@ struct ContentView: View {
                                 .background(Capsule().fill(AppPalette.accentGradient))
                         }
                     }
-                    .padding(.horizontal, compact ? 9 : 11)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, compact ? 8 : 11)
+                    .padding(.vertical, compact ? 5 : 6)
                     .background(
                         Capsule()
-                            .fill(store.isChatExpanded ? palette.accentSoft : Color.clear)
+                            .fill(store.isChatExpanded ? barPalette.accentSoft : Color.clear)
                     )
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
+                .accessibilityLabel(store.isChatExpanded ? "скрыть чат" : "открыть чат")
                 .help({
                     let base = store.isChatExpanded ? "скрыть чат" : "открыть чат"
                     if let key = store.shortcut(for: .toggleChat)?.displayString {
@@ -1322,13 +1323,14 @@ struct ContentView: View {
                     store.toggleMiniMode()
                 } label: {
                     Image(systemName: "pip.enter")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.foreground.opacity(0.85))
-                        .frame(width: 32, height: 32)
+                        .font(.system(size: compact ? 11 : 12, weight: .medium))
+                        .foregroundStyle(barPalette.foreground.opacity(0.85))
+                        .frame(width: buttonSize, height: buttonSize)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
+                .accessibilityLabel("мини-окно")
                 .help("компактное мини-окно поверх всех окон")
 
                 // Fullscreen window button
@@ -1336,13 +1338,14 @@ struct ContentView: View {
                     NSApp.keyWindow?.toggleFullScreen(nil)
                 } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.foreground.opacity(0.85))
-                        .frame(width: 32, height: 32)
+                        .font(.system(size: compact ? 11 : 12, weight: .medium))
+                        .foregroundStyle(barPalette.foreground.opacity(0.85))
+                        .frame(width: buttonSize, height: buttonSize)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
+                .accessibilityLabel("на весь экран")
                 .help("на весь экран")
 
                 // Settings button (includes accounts & clear player)
@@ -1350,22 +1353,105 @@ struct ContentView: View {
                     store.showSettings = true
                 } label: {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(palette.foreground.opacity(0.85))
-                        .frame(width: 32, height: 32)
+                        .font(.system(size: compact ? 12 : 13, weight: .medium))
+                        .foregroundStyle(barPalette.foreground.opacity(0.85))
+                        .frame(width: buttonSize, height: buttonSize)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .adaptiveGlassCapsule(prominent: store.hasActiveMedia)
+                .accessibilityLabel("настройки")
                 .help("настройки, аккаунты и плеер")
             }
             .padding(.leading, needsTrafficLightInset ? trafficLightLeadingInset : 14)
-            .padding(.trailing, 14)
+            .padding(.trailing, compact ? 10 : 14)
             .padding(.top, 6)
             .padding(.bottom, 8)
         }
-        .frame(maxWidth: availableStageWidth > 0 ? availableStageWidth : .infinity)
+        .frame(minWidth: 0, maxWidth: availableStageWidth > 0 ? availableStageWidth : .infinity)
         .frame(height: 54)
+        .clipped()
+    }
+
+    @ViewBuilder
+    private func combinedSyncAndUsersPill(palette barPalette: AppPalette, compact: Bool) -> some View {
+        let indicator = store.syncIndicator
+        let dotColor: Color = {
+            if let indicator {
+                switch indicator.tone {
+                case .success: return AppPalette.success
+                case .warning: return AppPalette.warning
+                case .accent: return AppPalette.accent
+                case .neutral: return barPalette.secondary
+                }
+            }
+            return statusColor
+        }()
+        let driftHelp: String = {
+            let raw = store.latestRawDriftSeconds
+            let sign = raw >= 0 ? "+" : "-"
+            let formatted = String(format: "%@%.2fс", sign, abs(raw))
+            return "отклонение \(formatted) · нажми для синхронизации"
+        }()
+
+        HStack(spacing: compact ? 5 : 7) {
+            Button {
+                store.forceResyncNow()
+            } label: {
+                HStack(spacing: compact ? 0 : 6) {
+                    if let indicator, indicator.isActive, effectiveHUDVisible {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.72)
+                            .tint(dotColor)
+                            .frame(width: 11, height: 11)
+                    } else {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7, height: 7)
+                            .shadow(color: dotColor.opacity(0.6), radius: 3)
+                    }
+
+                    if !compact {
+                        Text(indicator?.text ?? store.connectionState.label)
+                            .font(AppTypography.monoMicro)
+                            .foregroundStyle(barPalette.foreground.opacity(0.92))
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("синхронизировать воспроизведение")
+            .help(indicator != nil ? driftHelp : store.connectionState.label)
+
+            if !store.users.isEmpty {
+                HStack(spacing: -6) {
+                    ForEach(store.users.prefix(compact ? 2 : 4)) { u in
+                        AvatarView(avatar: u.avatar, name: u.name, size: compact ? 18 : 20, showPulse: u.id != store.userId)
+                            .help(u.name)
+                    }
+                }
+            }
+
+            if store.connectionState != .connected {
+                Button {
+                    store.connect()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AppPalette.accent)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("переподключиться")
+                .help("переподключиться")
+            }
+        }
+        .padding(.horizontal, compact ? 7 : 9)
+        .padding(.vertical, 4)
+        .adaptiveGlassCapsule(prominent: true)
     }
 
     private var trafficLightLeadingInset: CGFloat {
@@ -1426,10 +1512,6 @@ private struct SyncStatusPillView: View {
     let isVisible: Bool
     var compact: Bool = false
 
-    private var partner: UserProfile? {
-        store.users.first(where: { $0.id != store.userId })
-    }
-
     var body: some View {
         if let indicator = store.syncIndicator {
             let dotColor: Color = switch indicator.tone {
@@ -1467,23 +1549,15 @@ private struct SyncStatusPillView: View {
                             .font(AppTypography.monoMicro)
                             .foregroundStyle(palette.foreground.opacity(0.92))
                             .lineLimit(1)
-
-                        if let partner {
-                            AvatarView(
-                                avatar: partner.avatar,
-                                name: partner.name,
-                                size: 18,
-                                showPulse: true
-                            )
-                        }
                     }
                 }
                 .padding(.leading, compact ? 9 : 10)
-                .padding(.trailing, compact ? 9 : (partner == nil ? 10 : 5))
+                .padding(.trailing, compact ? 9 : 10)
                 .padding(.vertical, compact ? 8 : 5)
                 .adaptiveGlassCapsule(prominent: true)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("синхронизировать воспроизведение")
             .help(driftHelp)
             .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
@@ -1513,6 +1587,7 @@ private struct WatchHistoryButtonView: View {
     @Bindable var store: RoomStore
     @Binding var showHistoryPopover: Bool
     let palette: AppPalette
+    var popoverPalette: AppPalette? = nil
 
     var body: some View {
         Button {
@@ -1525,12 +1600,13 @@ private struct WatchHistoryButtonView: View {
                 .subtleHoverBackground(cornerRadius: 12)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("история просмотров")
         .help("история просмотров")
         .popover(isPresented: $showHistoryPopover, arrowEdge: .bottom) {
             WatchHistoryPopoverView(
                 store: store,
                 isPresented: $showHistoryPopover,
-                palette: palette
+                palette: popoverPalette ?? palette
             )
             .preferredColorScheme(store.themeMode.colorScheme)
             .tint(AppPalette.accent)
@@ -1542,6 +1618,7 @@ private struct QueueButtonView: View {
     @Bindable var store: RoomStore
     @Binding var showQueuePopover: Bool
     let palette: AppPalette
+    var popoverPalette: AppPalette? = nil
 
     var body: some View {
         Button {
@@ -1556,9 +1633,9 @@ private struct QueueButtonView: View {
 
                 if !store.queue.isEmpty {
                     Text("\(min(store.queue.count, 99))")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundStyle(palette.accentForeground)
-                        .padding(.horizontal, 3.5)
+                        .padding(.horizontal, 4)
                         .padding(.vertical, 0.5)
                         .background(Capsule().fill(AppPalette.accent))
                         .offset(x: 4, y: -2)
@@ -1566,12 +1643,13 @@ private struct QueueButtonView: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(store.queue.isEmpty ? "очередь видео" : "очередь видео, \(store.queue.count)")
         .help("очередь видео (\(store.queue.count))")
         .popover(isPresented: $showQueuePopover, arrowEdge: .bottom) {
             QueuePopoverView(
                 store: store,
                 isPresented: $showQueuePopover,
-                palette: palette
+                palette: popoverPalette ?? palette
             )
             .preferredColorScheme(store.themeMode.colorScheme)
             .tint(AppPalette.accent)
@@ -1582,6 +1660,7 @@ private struct QueueButtonView: View {
 private struct EmptyCinemaView: View {
     @Bindable var store: RoomStore
     let palette: AppPalette
+    var isURLFieldFocused: FocusState<Bool>.Binding
     @State private var didCopyInvite: Bool = false
     @State private var clipboardVideoURL: String? = nil
 
@@ -1661,15 +1740,18 @@ private struct EmptyCinemaView: View {
                                         .font(AppTypography.caption)
                                         .foregroundStyle(palette.secondary)
 
-                                    if case .error = store.connectionState {
+                                    if store.connectionState != .connected {
                                         Button {
                                             store.connect()
                                         } label: {
                                             Image(systemName: "arrow.clockwise")
                                                 .font(.system(size: 10.5, weight: .semibold))
                                                 .foregroundStyle(palette.foreground)
+                                                .frame(width: 24, height: 24)
+                                                .contentShape(Circle())
                                         }
                                         .buttonStyle(.plain)
+                                        .accessibilityLabel("переподключиться")
                                         .help("переподключиться")
                                     }
                                 }
@@ -1710,6 +1792,7 @@ private struct EmptyCinemaView: View {
                                 .textFieldStyle(.plain)
                                 .font(AppTypography.body)
                                 .foregroundStyle(palette.foreground)
+                                .focused(isURLFieldFocused)
                                 .onSubmit {
                                     store.submitVideoURL()
                                 }
@@ -1833,7 +1916,7 @@ private struct EmptyCinemaView: View {
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: "play.fill")
-                                            .font(.system(size: 9.5, weight: .bold))
+                                            .font(.system(size: 10, weight: .bold))
                                         Text("смотреть очередь")
                                             .font(.system(size: 11, weight: .semibold))
                                     }
@@ -1861,9 +1944,9 @@ private struct EmptyCinemaView: View {
                                             )
                                             .overlay(alignment: .topLeading) {
                                                 Text("\(idx + 1)")
-                                                    .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
                                                     .foregroundStyle(.white)
-                                                    .padding(.horizontal, 4)
+                                                    .padding(.horizontal, 4.5)
                                                     .padding(.vertical, 1)
                                                     .background(
                                                         RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -1877,6 +1960,7 @@ private struct EmptyCinemaView: View {
                                                     .font(.system(size: 12.5, weight: .medium))
                                                     .foregroundStyle(palette.foreground)
                                                     .lineLimit(1)
+                                                    .truncationMode(.middle)
                                                 Text("добавил \(item.addedBy.name)")
                                                     .font(.system(size: 10.5))
                                                     .foregroundStyle(palette.secondary)
@@ -1930,11 +2014,11 @@ private struct EmptyCinemaView: View {
                                 ],
                                 spacing: 14
                             ) {
-                                ForEach(Array(recentItems.enumerated()), id: \.element.id) { idx, item in
+                                ForEach(recentItems) { item in
                                     Button {
                                         store.resumeFromHistory(item)
                                     } label: {
-                                        recentPosterCard(item, index: idx + 1)
+                                        recentPosterCard(item)
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -2010,9 +2094,9 @@ private struct EmptyCinemaView: View {
     }
 
     @ViewBuilder
-    private func recentPosterCard(_ item: WatchHistoryItem, index: Int) -> some View {
+    private func recentPosterCard(_ item: WatchHistoryItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 16:9 poster with index badge + cobalt/tangerine progress bar
+            // 16:9 poster with cobalt/tangerine progress bar
             ZStack(alignment: .bottom) {
                 Color.clear
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -2038,18 +2122,6 @@ private struct EmptyCinemaView: View {
                             startPoint: .center,
                             endPoint: .bottom
                         )
-                    }
-                    .overlay(alignment: .topLeading) {
-                        Text(String(format: "%02d", index))
-                            .font(AppTypography.monoMicro)
-                            .foregroundStyle(.white.opacity(0.92))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.black.opacity(0.38))
-                            )
-                            .padding(8)
                     }
                     .overlay {
                         Image(systemName: "play.fill")
@@ -2087,6 +2159,7 @@ private struct EmptyCinemaView: View {
                     .font(AppTypography.controlSemibold)
                     .foregroundStyle(palette.foreground)
                     .lineLimit(1)
+                    .truncationMode(.middle)
 
                 HStack(spacing: 5) {
                     if item.lastPosition > 2 {
@@ -2283,30 +2356,6 @@ private struct LobbySurfaceModifier: ViewModifier {
     }
 }
 
-private struct HeaderStarsDecor: View {
-    var body: some View {
-        ZStack {
-            Image(systemName: "sparkle")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(AppPalette.accent)
-                .shadow(color: AppPalette.accent.opacity(0.55), radius: 3)
-                .offset(x: -5, y: -3)
-
-            Image(systemName: "star.fill")
-                .font(.system(size: 6.5))
-                .foregroundStyle(Color(hex: 0x7E8EE6).opacity(0.9))
-                .offset(x: 6, y: -6)
-
-            Image(systemName: "sparkle")
-                .font(.system(size: 8, weight: .medium))
-                .foregroundStyle(Color(hex: 0x6D7DD8).opacity(0.85))
-                .offset(x: 5, y: 5)
-        }
-        .frame(width: 24, height: 24)
-        .allowsHitTesting(false)
-    }
-}
-
 private struct WatchHistoryPopoverView: View {
     @Bindable var store: RoomStore
     @Binding var isPresented: Bool
@@ -2374,9 +2423,11 @@ private struct WatchHistoryPopoverView: View {
                 Image(systemName: item.isWatched ? "checkmark.circle.fill" : (item.lastPosition > 1 ? "play.circle.fill" : "circle"))
                     .font(.system(size: 15))
                     .foregroundStyle(item.isWatched ? Color(hex: 0x34C759) : (item.lastPosition > 1 ? AppPalette.accent : palette.secondary.opacity(0.6)))
-                    .frame(width: 22, height: 22)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(item.isWatched ? "снять отметку просмотренного" : "отметить просмотренным")
             .help(item.isWatched ? "снять отметку просмотренного" : "отметить просмотренным")
 
             Button {
@@ -2399,10 +2450,11 @@ private struct WatchHistoryPopoverView: View {
                                 .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
                                 .foregroundStyle(palette.foreground)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
 
                             if isCurrent {
                                 Text("сейчас")
-                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(AppPalette.accent)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
@@ -2626,9 +2678,9 @@ private struct QueuePopoverView: View {
                     )
                     .overlay(alignment: .topLeading) {
                         Text("\(index + 1)")
-                            .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 4)
+                            .padding(.horizontal, 4.5)
                             .padding(.vertical, 1)
                             .background(
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -2642,10 +2694,11 @@ private struct QueuePopoverView: View {
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(palette.foreground)
                             .lineLimit(1)
+                            .truncationMode(.middle)
 
                         HStack(spacing: 6) {
                             Text(providerLabel(provider))
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(AppPalette.accent)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
@@ -2794,7 +2847,7 @@ private struct FloatingReactionParticleView: View {
 
             if !item.senderName.isEmpty {
                 Text(item.senderName)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.94))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
@@ -2892,12 +2945,12 @@ private struct UpNextBannerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text("ДАЛЕЕ В ОЧЕРЕДИ")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .tracking(0.6)
                         .foregroundStyle(AppPalette.accent)
                     if remainingCount > 1 {
                         Text("+\(remainingCount - 1)")
-                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.secondary)
                     }
                 }
@@ -2905,6 +2958,7 @@ private struct UpNextBannerView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.foreground)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                     .frame(maxWidth: 160, alignment: .leading)
             }
 
@@ -2913,7 +2967,7 @@ private struct UpNextBannerView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                     Text("сейчас")
                         .font(.system(size: 11, weight: .semibold))
                 }
@@ -2929,12 +2983,14 @@ private struct UpNextBannerView: View {
                 onDismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(palette.secondary)
-                    .frame(width: 22, height: 22)
-                    .subtleHoverBackground(cornerRadius: 11)
+                    .frame(width: 26, height: 26)
+                    .subtleHoverBackground(cornerRadius: 13)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("скрыть подсказку")
             .help("скрыть подсказку")
         }
         .padding(.leading, 9)

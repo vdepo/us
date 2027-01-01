@@ -94,10 +94,38 @@ struct BoundsArgs {
     height: f64,
 }
 
+fn finite_non_neg(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn is_allowed_vk_url(u: &Url) -> bool {
+    if u.scheme() != "https" && u.scheme() != "http" {
+        return false;
+    }
+    match u.host_str().map(|h| h.to_ascii_lowercase()) {
+        Some(h) => {
+            h == "vk.com"
+                || h.ends_with(".vk.com")
+                || h == "vkvideo.ru"
+                || h.ends_with(".vkvideo.ru")
+        }
+        None => false,
+    }
+}
+
 fn direct_url_for(provider: &str, video_id: &str, source_url: &str) -> Option<Url> {
     match provider {
         "youtube" => {
-            if video_id.is_empty() {
+            if video_id.is_empty()
+                || video_id.len() > 32
+                || !video_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
                 return None;
             }
             Url::parse(&format!("https://www.youtube.com/watch?v={video_id}")).ok()
@@ -105,10 +133,16 @@ fn direct_url_for(provider: &str, video_id: &str, source_url: &str) -> Option<Ur
         "vk" => {
             if !source_url.is_empty() {
                 if let Ok(u) = Url::parse(source_url) {
-                    return Some(u);
+                    if is_allowed_vk_url(&u) {
+                        return Some(u);
+                    }
                 }
             }
-            if video_id.is_empty() {
+            if video_id.is_empty()
+                || !video_id
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '_' || c == '-')
+            {
                 return None;
             }
             Url::parse(&format!("https://vkvideo.ru/video{video_id}")).ok()
@@ -134,13 +168,15 @@ fn player_event(app: AppHandle, state: State<PlayerState>, payload: Value) {
                         } else {
                             0.0
                         };
-                        let start = (pending.start_seconds + elapsed).max(0.0);
+                        let start = finite_non_neg(pending.start_seconds + elapsed);
                         let play = if pending.should_play { "true" } else { "false" };
                         let js = format!(
                             "window.usPlayerAPI && window.usPlayerAPI.loadMedia({}, {start}, {play});",
                             pending.payload
                         );
-                        let _ = wv.eval(&js);
+                        if let Err(e) = wv.eval(&js) {
+                            eprintln!("[us] api_ready loadMedia eval failed: {e}");
+                        }
                     }
                 }
             }
@@ -178,12 +214,14 @@ fn load_media(
         state.set_mode(PlayerMode::DirectSite);
         let current = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
         if current == direct_url.as_str() {
-            let start = args.start_seconds.max(0.0);
+            let start = finite_non_neg(args.start_seconds);
             let play = if args.should_play { "true" } else { "false" };
             let init_js = format!(
                 "window.__usDirectAPI && window.__usDirectAPI.setInitialState({start}, {play});"
             );
-            let _ = wv.eval(&init_js);
+            if let Err(e) = wv.eval(&init_js) {
+                eprintln!("[us] load_media direct setInitialState eval failed: {e}");
+            }
         } else {
             let gen = state.nav_gen.fetch_add(1, Ordering::SeqCst) + 1;
             wv.navigate(direct_url).map_err(|e| e.to_string())?;
@@ -191,26 +229,31 @@ fn load_media(
             // still push the room position into the freshly loaded page.
             let nav_gen = Arc::clone(&state.nav_gen);
             let ready_gen = Arc::clone(&state.ready_gen);
-            let wv_fallback = wv.clone();
-            let base_start = args.start_seconds.max(0.0);
+            let app_handle = app.clone();
+            let base_start = finite_non_neg(args.start_seconds);
             let should_play = args.should_play;
             let issued_at = Instant::now();
-            std::thread::spawn(move || {
+            tauri::async_runtime::spawn(async move {
                 for delay in DIRECT_INIT_FALLBACK_DELAYS_MS {
                     let target = issued_at + Duration::from_millis(delay);
                     if let Some(wait) = target.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(wait);
+                        tokio::time::sleep(wait).await;
                     }
                     if nav_gen.load(Ordering::SeqCst) != gen || ready_gen.load(Ordering::SeqCst) == gen {
                         return;
                     }
+                    let Some(wv_fallback) = app_handle.get_webview("player") else {
+                        return;
+                    };
                     let elapsed = if should_play { issued_at.elapsed().as_secs_f64() } else { 0.0 };
                     let start = base_start + elapsed;
                     let play = if should_play { "true" } else { "false" };
                     let js = format!(
                         "window.__usDirectAPI && window.__usDirectAPI.setInitialState({start}, {play});"
                     );
-                    let _ = wv_fallback.eval(&js);
+                    if let Err(e) = wv_fallback.eval(&js) {
+                        eprintln!("[us] load_media fallback setInitialState eval failed: {e}");
+                    }
                 }
             });
         }
@@ -247,7 +290,9 @@ fn load_media(
         let js = format!(
             "window.usPlayerAPI && window.usPlayerAPI.loadMedia({payload}, {start}, {play});"
         );
-        let _ = wv.eval(&js);
+        if let Err(e) = wv.eval(&js) {
+            eprintln!("[us] load_media server loadMedia eval failed: {e}");
+        }
     }
     Ok(())
 }
@@ -261,9 +306,13 @@ fn clear_media(app: AppHandle, state: State<PlayerState>, server_player_url: Str
     state.set_pending_server_load(None);
     state.set_mode(PlayerMode::ServerPlayer);
     if let Ok(u) = Url::parse(&server_player_url) {
-        let _ = wv.navigate(u);
+        if let Err(e) = wv.navigate(u) {
+            eprintln!("[us] clear_media navigate server player failed: {e}");
+        }
     } else if let Ok(blank) = Url::parse("about:blank") {
-        let _ = wv.navigate(blank);
+        if let Err(e) = wv.navigate(blank) {
+            eprintln!("[us] clear_media navigate about:blank failed: {e}");
+        }
     }
     Ok(())
 }
@@ -271,12 +320,14 @@ fn clear_media(app: AppHandle, state: State<PlayerState>, server_player_url: Str
 #[tauri::command]
 fn set_direct_initial_state(app: AppHandle, start_seconds: f64, should_play: bool) {
     if let Some(wv) = app.get_webview("player") {
-        let start = start_seconds.max(0.0);
+        let start = finite_non_neg(start_seconds);
         let play = if should_play { "true" } else { "false" };
         let js = format!(
             "window.__usDirectAPI && window.__usDirectAPI.setInitialState({start}, {play});"
         );
-        let _ = wv.eval(&js);
+        if let Err(e) = wv.eval(&js) {
+            eprintln!("[us] set_direct_initial_state eval failed: {e}");
+        }
     }
 }
 
@@ -287,7 +338,7 @@ fn apply_playback(app: AppHandle, state: State<PlayerState>, action: String, tim
     };
     let mode = state.mode();
     let action_json = serde_json::to_string(&action).unwrap_or_else(|_| "\"pause\"".to_string());
-    let t = time.max(0.0);
+    let t = finite_non_neg(time);
     let js = match mode {
         PlayerMode::DirectSite => {
             format!("window.__usDirectAPI && window.__usDirectAPI.applyPlayback({action_json}, {t});")
@@ -296,7 +347,9 @@ fn apply_playback(app: AppHandle, state: State<PlayerState>, action: String, tim
             format!("window.usPlayerAPI && window.usPlayerAPI.applyPlayback({action_json}, {t});")
         }
     };
-    let _ = wv.eval(&js);
+    if let Err(e) = wv.eval(&js) {
+        eprintln!("[us] apply_playback eval failed: {e}");
+    }
 }
 
 #[tauri::command]
@@ -311,7 +364,7 @@ fn sync_drift(
         return;
     };
     let mode = state.mode();
-    let t = expected_time.max(0.0);
+    let t = finite_non_neg(expected_time);
     let play = if should_play { "true" } else { "false" };
     let force_str = if force { "true" } else { "false" };
     let js = match mode {
@@ -322,11 +375,16 @@ fn sync_drift(
             "window.usPlayerAPI && window.usPlayerAPI.syncDrift({t}, {play}, {force_str});"
         ),
     };
-    let _ = wv.eval(&js);
+    if let Err(e) = wv.eval(&js) {
+        eprintln!("[us] sync_drift eval failed: {e}");
+    }
 }
 
 #[tauri::command]
 fn seek_by(app: AppHandle, state: State<PlayerState>, delta: f64) {
+    if !delta.is_finite() {
+        return;
+    }
     let Some(wv) = app.get_webview("player") else {
         return;
     };
@@ -339,7 +397,9 @@ fn seek_by(app: AppHandle, state: State<PlayerState>, delta: f64) {
             "(function(){{var v=document.querySelector('video');if(!v)return;var d=isFinite(v.duration)&&v.duration>0?v.duration:Infinity;v.currentTime=Math.max(0,Math.min(d,(v.currentTime||0)+({delta})));}})();"
         ),
     };
-    let _ = wv.eval(&js);
+    if let Err(e) = wv.eval(&js) {
+        eprintln!("[us] seek_by eval failed: {e}");
+    }
 }
 
 #[tauri::command]
@@ -356,7 +416,9 @@ fn toggle_mute(app: AppHandle, state: State<PlayerState>) {
             "(function(){var v=document.querySelector('video');if(!v)return;v.muted=!v.muted;})();".to_string()
         }
     };
-    let _ = wv.eval(&js);
+    if let Err(e) = wv.eval(&js) {
+        eprintln!("[us] toggle_mute eval failed: {e}");
+    }
 }
 
 #[tauri::command]
@@ -367,7 +429,9 @@ fn open_login_window(app: AppHandle, provider: String) -> Result<(), String> {
     };
     let parsed = Url::parse(target_url).map_err(|e| e.to_string())?;
     if let Some(existing) = app.get_webview_window("login") {
-        let _ = existing.navigate(parsed);
+        if let Err(e) = existing.navigate(parsed) {
+            eprintln!("[us] open_login_window navigate failed: {e}");
+        }
         let _ = existing.set_focus();
         return Ok(());
     }
@@ -410,6 +474,37 @@ async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
+fn load_initial_config(app: AppHandle) -> Option<Value> {
+    let mut candidates = Vec::new();
+    if let Ok(dir) = app.path().app_config_dir() {
+        candidates.push(dir.join("config.json"));
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            candidates.push(std::path::PathBuf::from(xdg).join("dev.uswatch.us").join("config.json"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            candidates.push(
+                std::path::PathBuf::from(home)
+                    .join(".config")
+                    .join("dev.uswatch.us")
+                    .join("config.json"),
+            );
+        }
+    }
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
 async fn install_update(app: AppHandle) -> Result<bool, String> {
     let updater = app.updater().map_err(|e| e.to_string())?;
     let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
@@ -439,6 +534,7 @@ pub fn run() {
             seek_by,
             toggle_mute,
             open_login_window,
+            load_initial_config,
             check_update,
             install_update,
         ])

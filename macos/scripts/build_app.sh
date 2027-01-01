@@ -50,7 +50,9 @@ if [ -z "$SPARKLE_FRAMEWORK" ] || [ ! -d "$SPARKLE_FRAMEWORK" ]; then
     exit 1
 fi
 ditto "$SPARKLE_FRAMEWORK" "$APP_DIR/Contents/Frameworks/Sparkle.framework"
-install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/us" 2>/dev/null || true
+if ! otool -l "$APP_DIR/Contents/MacOS/us" | grep -Fq "path @executable_path/../Frameworks "; then
+    install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/us"
+fi
 
 if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
@@ -112,5 +114,6 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
 EOF
 
 codesign --force --deep --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 echo "Built: $APP_DIR (version ${APP_VERSION}, build ${APP_BUILD})"
 file "$APP_DIR/Contents/MacOS/us"

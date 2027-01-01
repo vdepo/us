@@ -2,7 +2,11 @@ import Foundation
 
 extension RoomStore {
     static var isSnapshotMock: Bool {
-        ProcessInfo.processInfo.environment["US_SNAP_MOCK"] == "1"
+        #if DEBUG
+        return ProcessInfo.processInfo.environment["US_SNAP_MOCK"] == "1"
+        #else
+        return false
+        #endif
     }
 
     static var snapshotScreen: String {
@@ -187,6 +191,9 @@ extension RoomStore {
 
         showVideoReactionsBar = true
         reactionBarVertical = false
+        reactionBarPosition = nil
+        fullscreenControlsPosition = nil
+        toastPosition = nil
         isLayoutEditMode = false
         chatPanelWidth = Self.defaultChatWidth
 

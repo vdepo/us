@@ -598,11 +598,17 @@ enum AppTypography {
 struct AppPalette {
     let colorScheme: ColorScheme
     let accentTheme: AccentTheme
+    let increasedContrast: Bool
 
     @MainActor
-    init(colorScheme: ColorScheme, accentTheme: AccentTheme? = nil) {
+    init(
+        colorScheme: ColorScheme,
+        accentTheme: AccentTheme? = nil,
+        contrast: ColorSchemeContrast = .standard
+    ) {
         self.colorScheme = colorScheme
         self.accentTheme = accentTheme ?? AppThemeState.shared.accentTheme
+        self.increasedContrast = contrast == .increased
     }
 
     @MainActor
@@ -666,11 +672,15 @@ struct AppPalette {
     }
 
     var secondary: Color {
-        foreground.opacity(isDark ? 0.54 : 0.54)
+        foreground.opacity(increasedContrast ? (isDark ? 0.80 : 0.78) : 0.54)
     }
 
     var tertiary: Color {
-        foreground.opacity(isDark ? 0.34 : 0.40)
+        foreground.opacity(
+            increasedContrast
+                ? (isDark ? 0.64 : 0.62)
+                : (isDark ? 0.34 : 0.40)
+        )
     }
 
     var surface: Color {
@@ -857,48 +867,77 @@ extension Color {
 
 struct AdaptiveGlassSurface<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let shape: S
     var prominent: Bool = false
 
     func body(content: Content) -> some View {
-        let palette = AppPalette(colorScheme: colorScheme)
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
+        let palette = AppPalette(colorScheme: colorScheme, contrast: colorSchemeContrast)
+        if reduceTransparency || colorSchemeContrast == .increased {
             content
-                .glassEffect(.regular.tint(prominent ? palette.prominentGlassTint : palette.glassTint), in: shape)
+                .background(palette.surface, in: shape)
+                .overlay(
+                    shape.strokeBorder(palette.border, lineWidth: colorSchemeContrast == .increased ? 1.25 : 0.85)
+                )
         } else {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(.regular.tint(prominent ? palette.prominentGlassTint : palette.glassTint), in: shape)
+            } else {
+                content
+                    .background(.ultraThinMaterial, in: shape)
+                    .background(palette.surface.opacity(prominent ? 0.82 : 0.68), in: shape)
+                    .overlay(
+                        shape.strokeBorder(palette.specularBorder, lineWidth: 0.85)
+                    )
+                    .shadow(color: palette.isDark ? .clear : palette.shadow, radius: prominent ? 10 : 5, x: 0, y: 2)
+            }
+            #else
             content
                 .background(.ultraThinMaterial, in: shape)
                 .background(palette.surface.opacity(prominent ? 0.82 : 0.68), in: shape)
                 .overlay(
                     shape.strokeBorder(palette.specularBorder, lineWidth: 0.85)
                 )
-                .shadow(color: palette.shadow, radius: prominent ? 12 : 6, x: 0, y: 3)
+                .shadow(color: palette.isDark ? .clear : palette.shadow, radius: prominent ? 10 : 5, x: 0, y: 2)
+            #endif
         }
-        #else
-        content
-            .background(.ultraThinMaterial, in: shape)
-            .background(palette.surface.opacity(prominent ? 0.82 : 0.68), in: shape)
-            .overlay(
-                shape.strokeBorder(palette.specularBorder, lineWidth: 0.85)
-            )
-            .shadow(color: palette.shadow, radius: prominent ? 12 : 6, x: 0, y: 3)
-        #endif
     }
 }
 
 struct CinemaToastGlass<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let shape: S
 
     func body(content: Content) -> some View {
-        let palette = AppPalette(colorScheme: colorScheme)
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
+        let palette = AppPalette(colorScheme: colorScheme, contrast: colorSchemeContrast)
+        if reduceTransparency || colorSchemeContrast == .increased {
             content
-                .glassEffect(.regular.tint(palette.toastTint), in: shape)
+                .background(palette.surface, in: shape)
+                .overlay(
+                    shape.strokeBorder(palette.toastBorder, lineWidth: colorSchemeContrast == .increased ? 1.25 : 0.85)
+                )
                 .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
         } else {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(.regular.tint(palette.toastTint), in: shape)
+                    .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
+            } else {
+                content
+                    .background(.ultraThinMaterial, in: shape)
+                    .background(palette.toastTint, in: shape)
+                    .overlay(
+                        shape.strokeBorder(palette.toastBorder, lineWidth: 0.85)
+                    )
+                    .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
+            }
+            #else
             content
                 .background(.ultraThinMaterial, in: shape)
                 .background(palette.toastTint, in: shape)
@@ -906,16 +945,8 @@ struct CinemaToastGlass<S: InsettableShape>: ViewModifier {
                     shape.strokeBorder(palette.toastBorder, lineWidth: 0.85)
                 )
                 .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
+            #endif
         }
-        #else
-        content
-            .background(.ultraThinMaterial, in: shape)
-            .background(palette.toastTint, in: shape)
-            .overlay(
-                shape.strokeBorder(palette.toastBorder, lineWidth: 0.85)
-            )
-            .shadow(color: Color.black.opacity(palette.isDark ? 0.48 : 0.16), radius: 14, x: 0, y: 6)
-        #endif
     }
 }
 

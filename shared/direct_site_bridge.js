@@ -66,7 +66,7 @@
     HTMLMediaElement.prototype.play = function(...args) {
       if (this && this.tagName === 'VIDEO') {
         trackedVideos.add(this);
-        setTimeout(() => hookVideo(this), 0);
+        scheduleScan(0);
       }
       return origPlay.apply(this, args);
     };
@@ -77,7 +77,7 @@
     HTMLMediaElement.prototype.pause = function(...args) {
       if (this && this.tagName === 'VIDEO') {
         trackedVideos.add(this);
-        setTimeout(() => hookVideo(this), 0);
+        scheduleScan(0);
       }
       return origPause.apply(this, args);
     };
@@ -235,13 +235,42 @@
     return Array.from(results);
   }
 
+  function isAllowedBridgeOrigin(origin) {
+    if (!origin || origin === 'null') return false;
+    if (origin === location.origin) return true;
+    try {
+      const host = new URL(origin).hostname.toLowerCase();
+      return (
+        host === 'youtube.com' ||
+        host.endsWith('.youtube.com') ||
+        host === 'youtube-nocookie.com' ||
+        host.endsWith('.youtube-nocookie.com') ||
+        host === 'vk.com' ||
+        host.endsWith('.vk.com') ||
+        host === 'vk.ru' ||
+        host.endsWith('.vk.ru') ||
+        host === 'vkvideo.ru' ||
+        host.endsWith('.vkvideo.ru') ||
+        host.endsWith('.vk-cdn.net') ||
+        host.endsWith('.userapi.com')
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   function relayToChildFrames(msg) {
     const frames = collectDeep('iframe', false);
     for (const f of frames) {
       try {
-        if (f.contentWindow) {
-          f.contentWindow.postMessage(msg, '*');
+        if (!f.contentWindow) continue;
+        let targetOrigin = location.origin;
+        if (f.src) {
+          const parsed = new URL(f.src, location.href);
+          if (!isAllowedBridgeOrigin(parsed.origin)) continue;
+          targetOrigin = parsed.origin;
         }
+        f.contentWindow.postMessage(msg, targetOrigin);
       } catch (_) {}
     }
   }
@@ -491,6 +520,13 @@
 
   function hookVideo(video) {
     if (!video) return;
+    if (video !== currentVideo) {
+      isBuffering = false;
+      programmaticSeek = null;
+      if (rateResetTimer) { clearTimeout(rateResetTimer); rateResetTimer = null; }
+      if (pauseDebounceTimer) { clearTimeout(pauseDebounceTimer); pauseDebounceTimer = null; }
+      if (seekDebounceTimer) { clearTimeout(seekDebounceTimer); seekDebounceTimer = null; }
+    }
     currentVideo = video;
     if (!lastReportedHooked) {
       lastReportedHooked = true;
@@ -590,7 +626,7 @@
         if (pauseDebounceTimer) clearTimeout(pauseDebounceTimer);
         pauseDebounceTimer = setTimeout(() => {
           pauseDebounceTimer = null;
-          if (!video || !video.paused || video.seeking || video.ended || isSuppressed() || isYouTubeAd()) return;
+          if (!video || video !== currentVideo || !video.paused || video.seeking || video.ended || isSuppressed() || isYouTubeAd()) return;
           emitLocalPlayback('pause', video.currentTime || 0);
         }, 120);
         return;
@@ -628,7 +664,7 @@
       if (seekDebounceTimer) clearTimeout(seekDebounceTimer);
       seekDebounceTimer = setTimeout(() => {
         seekDebounceTimer = null;
-        if (!video || video.seeking || isSuppressed() || isYouTubeAd()) return;
+        if (!video || video !== currentVideo || video.seeking || isSuppressed() || isYouTubeAd()) return;
         const t = video.currentTime || 0;
         if (nowMs() < programmaticSeekGraceUntil && Math.abs(t - lastProgrammaticSeekTarget) < 3.0) return;
         emitLocalPlayback('seek', t);
@@ -923,6 +959,22 @@
     relayToChildFrames({ __usDirectRelay: true, cmd: 'seekBy', delta: Number(delta) || 0 });
   }
 
+  function handleSeekTo(targetTime) {
+    const raw = Number(targetTime);
+    if (!Number.isFinite(raw)) return;
+    scan();
+    const video = currentVideo;
+    if (video) {
+      const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+      const next = Math.max(0, Math.min(dur, raw));
+      markRemoteTarget('seek', next);
+      suppress(450);
+      seekVideoProgrammatically(video, next);
+      return;
+    }
+    relayToChildFrames({ __usDirectRelay: true, cmd: 'seekTo', time: raw });
+  }
+
   function handleToggleMute() {
     scan();
     const video = currentVideo;
@@ -935,7 +987,9 @@
   }
 
   window.addEventListener('message', (ev) => {
-    const data = ev && ev.data;
+    if (!ev || !isAllowedBridgeOrigin(ev.origin)) return;
+    if (ev.source !== window.parent && ev.source !== window.top && ev.source !== window) return;
+    const data = ev.data;
     if (!data || data.__usDirectRelay !== true) return;
     if (data.cmd === 'applyPlayback') {
       handleApplyPlayback(data.action, data.time);
@@ -947,6 +1001,8 @@
       handleTogglePlay();
     } else if (data.cmd === 'seekBy') {
       handleSeekBy(data.delta);
+    } else if (data.cmd === 'seekTo') {
+      handleSeekTo(data.time);
     } else if (data.cmd === 'toggleMute') {
       handleToggleMute();
     }
@@ -958,6 +1014,7 @@
     syncDrift: handleSyncDrift,
     togglePlay: handleTogglePlay,
     seekBy: handleSeekBy,
+    seekTo: handleSeekTo,
     toggleMute: handleToggleMute
   };
 
@@ -992,6 +1049,7 @@
   setInterval(() => {
     const now = Date.now();
     if (isVideoHealthy(currentVideo)) {
+      if (document.hidden) return;
       if (now - lastSlowScanAt < 4000) return;
       lastSlowScanAt = now;
       pruneTracked();

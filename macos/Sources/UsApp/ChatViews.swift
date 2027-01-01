@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 private let quickEmojis = ["🍿", "❤️", "😂", "🔥", "👍", "😮", "😢", "🎉", "👀", "🥰", "😭", "✨"]
@@ -10,9 +11,10 @@ struct CinemaToastOverlay: View {
     var onQuickReply: ((String) -> Void)? = nil
     var onHoverChange: ((UUID, Bool) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private var palette: AppPalette {
-        AppPalette(colorScheme: colorScheme)
+        AppPalette(colorScheme: colorScheme, contrast: colorSchemeContrast)
     }
 
     var body: some View {
@@ -189,7 +191,7 @@ private struct ChatScrollMetrics: Equatable {
 
 private struct ChatDaySection: Identifiable {
     let day: Date
-    var items: [(index: Int, message: ChatMessage)]
+    var items: [(index: Int, renderId: String, message: ChatMessage, groupedPrev: Bool, groupedNext: Bool)]
     var id: Date { day }
 }
 
@@ -500,6 +502,8 @@ private final class ChatScrollMemory {
 
     var wasAtBottom: Bool = true
     var savedOffsetY: CGFloat? = nil
+    var lastScrollMetrics: ChatScrollMetrics = ChatScrollMetrics(offsetY: 0, contentHeight: 0, visibleHeight: 0, distanceFromBottom: 0)
+    var suppressBottomCheckUntil: CFAbsoluteTime = 0
 }
 
 private struct ComposerBannerState: Equatable {
@@ -509,47 +513,160 @@ private struct ComposerBannerState: Equatable {
     let preview: String
 }
 
-struct SideChatPanelView: View {
-    private static let bottomAnchorID = "chat-bottom-anchor"
-    private static let composerBannerAnimation: Animation = .spring(response: 0.28, dampingFraction: 0.86)
-    private static let messageAppearAnimation: Animation = .timingCurve(0.2, 0.9, 0.25, 1.0, duration: 0.18)
+@MainActor
+private final class ChatScrollViewBox {
+    weak var scrollView: NSScrollView?
 
-    @Bindable var store: RoomStore
-    let isFullscreen: Bool
-    var panelWidth: CGFloat? = nil
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var highlightedMessageId: String? = nil
-    @State private var highlightClearTask: Task<Void, Never>? = nil
-    @State private var sendError: String? = nil
-    @State private var emojiButtonAnchor = MessageBubbleAnchorBox()
-    @State private var isNearBottom: Bool = ChatScrollMemory.shared.wasAtBottom
-    @State private var unreadWhileScrolledUp: Int = 0
-    @State private var lastHandledFocusRequestID: Int = 0
-    @State private var lastObservedMessageCount: Int = 0
-    @State private var lastObservedLastMessageId: String? = nil
-    @State private var scrollPosition: ScrollPosition = ScrollPosition(edge: .bottom)
-    @State private var isRestoringScroll: Bool = false
-    @State private var isSearchPresented: Bool = false
-    @State private var searchQuery: String = ""
-    @State private var searchMatchIndex: Int = 0
-    @FocusState private var isDraftFocused: Bool
-    @FocusState private var isSearchFocused: Bool
-
-    private var searchMatchingMessageIDs: [String] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return [] }
-        return store.messages.compactMap { msg in
-            msg.text.localizedCaseInsensitiveContains(q) ? msg.id : nil
-        }
+    var currentContentHeight: CGFloat {
+        scrollView?.documentView?.frame.height ?? 0
     }
 
-    private var typingStatusLabel: String? {
-        let typers = store.typingUsers
-        guard !typers.isEmpty else { return nil }
-        if typers.count == 1 {
-            return otherUsers.count == 1 ? "печатает..." : "\(typers[0].name) печатает..."
+    @discardableResult
+    func scrollToBottom(animated: Bool, duration: TimeInterval = 0.22) -> Bool {
+        guard let scrollView, let docView = scrollView.documentView else { return false }
+        let clipView = scrollView.contentView
+        docView.layoutSubtreeIfNeeded()
+        clipView.layoutSubtreeIfNeeded()
+
+        let contentH = docView.frame.height
+        let clipH = clipView.bounds.height
+        let insets = clipView.contentInsets
+        let targetY: CGFloat
+        if docView.isFlipped {
+            let minY = -insets.top
+            targetY = max(minY, contentH - clipH + insets.bottom)
+        } else {
+            targetY = -insets.bottom
         }
-        return "\(typers.count) печатают..."
+
+        let targetPoint = NSPoint(x: clipView.bounds.origin.x, y: targetY)
+        if abs(targetY - clipView.bounds.origin.y) < 0.5 {
+            return true
+        }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = duration
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.20, 0.90, 0.25, 1.0)
+                ctx.allowsImplicitAnimation = true
+                clipView.animator().setBoundsOrigin(targetPoint)
+            } completionHandler: { [weak scrollView] in
+                Task { @MainActor in
+                    guard let scrollView else { return }
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
+        } else {
+            clipView.setBoundsOrigin(targetPoint)
+            scrollView.reflectScrolledClipView(clipView)
+        }
+        return true
+    }
+
+    func scrollToBottomAfterAppend(
+        previousHeight: CGFloat,
+        animated: Bool,
+        duration: TimeInterval = 0.22,
+        attempt: Int = 0,
+        onStart: @escaping @MainActor (_ didNativeScroll: Bool) -> Void
+    ) {
+        if let scrollView, let docView = scrollView.documentView {
+            docView.layoutSubtreeIfNeeded()
+            let newH = docView.frame.height
+            if previousHeight > 0, newH <= previousHeight + 0.5, attempt < 3 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(8)) { [weak self] in
+                    guard let self else {
+                        onStart(false)
+                        return
+                    }
+                    self.scrollToBottomAfterAppend(
+                        previousHeight: previousHeight,
+                        animated: animated,
+                        duration: duration,
+                        attempt: attempt + 1,
+                        onStart: onStart
+                    )
+                }
+                return
+            }
+        }
+        let didScroll = scrollToBottom(animated: animated, duration: duration)
+        onStart(didScroll)
+    }
+}
+
+private struct OptionalBlurModifier: ViewModifier {
+    let radius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if radius > 0 {
+            content.blur(radius: radius)
+        } else {
+            content
+        }
+    }
+}
+
+private struct OptionalShadowModifier: ViewModifier {
+    let isActive: Bool
+    let color: Color
+    let radius: CGFloat
+    let y: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isActive {
+            content.shadow(color: color, radius: radius, y: y)
+        } else {
+            content
+        }
+    }
+}
+
+private struct ChatTimecodePillButton: View {
+    let store: RoomStore
+    let palette: AppPalette
+    let onInsert: (String) -> Void
+
+    var body: some View {
+        let tc = store.formattedCurrentTimecode()
+        Button {
+            onInsert(tc)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "clock")
+                    .font(.system(size: 10, weight: .medium))
+                Text(tc)
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+            }
+            .foregroundStyle(palette.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule()
+                    .fill(palette.surfaceMuted)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("вставить текущий таймкод \(tc) (⌘T)")
+        .accessibilityLabel("вставить текущий таймкод")
+    }
+}
+
+private struct ChatComposerInputBar: View {
+    @Bindable var store: RoomStore
+    let palette: AppPalette
+    let colorScheme: ColorScheme
+    let emojiButtonAnchor: MessageBubbleAnchorBox
+    var isDraftFocused: FocusState<Bool>.Binding
+    let onSend: () -> Void
+    let onStartEditingLastOwn: () -> Void
+    let onCancelComposerMode: () -> Void
+
+    private var canSend: Bool {
+        !store.chatDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var emojiShortcodeMatches: [(code: String, emoji: String)] {
@@ -576,6 +693,274 @@ struct SideChatPanelView: View {
         guard let colonIdx = store.chatDraftText.lastIndex(of: ":") else { return }
         store.chatDraftText.replaceSubrange(colonIdx..<store.chatDraftText.endIndex, with: emoji + " ")
     }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !emojiShortcodeMatches.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(emojiShortcodeMatches, id: \.code) { item in
+                            Button {
+                                applyEmojiShortcode(item.emoji)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(item.emoji)
+                                        .font(.system(size: 14))
+                                    Text(":\(item.code):")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(palette.secondary)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(palette.surfaceMuted)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                Button {
+                    if let anchorView = emojiButtonAnchor.view {
+                        ComposerEmojiPanelPresenter.shared.toggle(
+                            anchorView: anchorView,
+                            colorScheme: colorScheme
+                        ) { emoji in
+                            store.chatDraftText += emoji
+                        }
+                    }
+                } label: {
+                    Image(systemName: "face.smiling")
+                        .font(.system(size: 15))
+                        .foregroundStyle(ComposerEmojiPanelState.shared.isPresented ? palette.accent : palette.secondary)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            Circle()
+                                .fill(ComposerEmojiPanelState.shared.isPresented ? palette.accent.opacity(0.14) : Color.clear)
+                        )
+                        .background(MessageBubbleAnchorView(box: emojiButtonAnchor))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("эмодзи")
+                .accessibilityLabel("выбрать эмодзи")
+
+                if store.hasActiveMedia {
+                    ChatTimecodePillButton(store: store, palette: palette) { tc in
+                        if store.chatDraftText.isEmpty || store.chatDraftText.last?.isWhitespace == true {
+                            store.chatDraftText += tc + " "
+                        } else {
+                            store.chatDraftText += " " + tc + " "
+                        }
+                        isDraftFocused.wrappedValue = true
+                    }
+                }
+
+                TextField(
+                    store.chatEditingMessage != nil ? "изменить сообщение..." : "написать сообщение...",
+                    text: $store.chatDraftText,
+                    axis: .vertical
+                )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.foreground)
+                    .lineLimit(1...5)
+                    .padding(.vertical, 4)
+                    .focused(isDraftFocused)
+                    .onChange(of: store.chatDraftText) { _, newValue in
+                        if newValue.unicodeScalars.count > RoomStore.maxChatMessageRunes {
+                            store.chatDraftText = RoomStore.truncateToMaxRunes(newValue)
+                            return
+                        }
+                        if store.chatEditingMessage == nil {
+                            let active = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            store.notifyLocalTyping(active: active)
+                        }
+                    }
+                    .onSubmit {
+                        onSend()
+                    }
+                    .onKeyPress(.upArrow, phases: .down) { _ in
+                        guard store.chatDraftText.isEmpty, store.chatEditingMessage == nil else {
+                            return .ignored
+                        }
+                        onStartEditingLastOwn()
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        guard store.hasActiveChatComposerMode else {
+                            return .ignored
+                        }
+                        onCancelComposerMode()
+                        return .handled
+                    }
+
+                if store.chatDraftText.unicodeScalars.count >= 850 {
+                    Text("\(store.chatDraftText.unicodeScalars.count)/\(RoomStore.maxChatMessageRunes)")
+                        .font(AppTypography.monoMicro)
+                        .foregroundStyle(
+                            store.chatDraftText.unicodeScalars.count >= RoomStore.maxChatMessageRunes
+                                ? AppPalette.warning
+                                : palette.secondary
+                        )
+                        .fixedSize()
+                        .padding(.bottom, 5)
+                }
+
+                Button {
+                    onSend()
+                } label: {
+                    Image(systemName: store.chatEditingMessage != nil ? "checkmark" : "arrow.up")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(canSend ? Color.white : palette.secondary.opacity(0.65))
+                        .frame(width: 26, height: 26)
+                        .background {
+                            if canSend {
+                                Circle()
+                                    .fill(palette.accentGradient)
+                            } else {
+                                Circle()
+                                    .fill(palette.surfaceMuted)
+                            }
+                        }
+                        .shadow(color: canSend ? palette.accent.opacity(0.32) : .clear, radius: 5, y: 2)
+                        .scaleEffect(canSend ? 1.0 : 0.92)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel(store.chatEditingMessage != nil ? "сохранить правку" : "отправить сообщение")
+                .animation(.spring(response: 0.22, dampingFraction: 0.78), value: canSend)
+                .animation(.spring(response: 0.22, dampingFraction: 0.82), value: store.chatEditingMessage != nil)
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 5)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(palette.composerBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(
+                                isDraftFocused.wrappedValue ? palette.accent.opacity(0.42) : palette.composerBorder,
+                                lineWidth: 0.8
+                            )
+                    )
+            )
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+            .padding(.top, store.hasActiveChatComposerMode ? 6 : 8)
+        }
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(palette.divider.opacity(palette.isDark ? 0.65 : 0.8))
+                .frame(height: 0.5)
+        }
+        .animation(.easeOut(duration: 0.14), value: emojiShortcodeMatches.count)
+    }
+}
+
+private final class ChatScrollFinderNSView: NSView {
+    weak var box: ChatScrollViewBox?
+
+    private func captureScrollView() {
+        if let sv = enclosingScrollView {
+            box?.scrollView = sv
+            return
+        }
+        var v: NSView? = superview
+        while let cur = v {
+            if let sv = cur as? NSScrollView {
+                box?.scrollView = sv
+                return
+            }
+            v = cur.superview
+        }
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        captureScrollView()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        captureScrollView()
+    }
+}
+
+private struct ChatScrollViewFinder: NSViewRepresentable {
+    let box: ChatScrollViewBox
+
+    func makeNSView(context: Context) -> ChatScrollFinderNSView {
+        let view = ChatScrollFinderNSView(frame: .zero)
+        view.box = box
+        return view
+    }
+
+    func updateNSView(_ nsView: ChatScrollFinderNSView, context: Context) {
+        nsView.box = box
+        if let sv = nsView.enclosingScrollView {
+            box.scrollView = sv
+        }
+    }
+}
+
+struct SideChatPanelView: View {
+    private static let bottomAnchorID = "chat-bottom-anchor"
+    private static let composerBannerAnimation: Animation = .spring(response: 0.28, dampingFraction: 0.86)
+    private static let messageAppearDuration: TimeInterval = 0.22
+    private static let messageAppearAnimation: Animation = .timingCurve(0.20, 0.90, 0.25, 1.0, duration: messageAppearDuration)
+
+    @Bindable var store: RoomStore
+    let isFullscreen: Bool
+    var panelWidth: CGFloat? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var highlightedMessageId: String? = nil
+    @State private var highlightClearTask: Task<Void, Never>? = nil
+    @State private var sendError: String? = nil
+    @State private var emojiButtonAnchor = MessageBubbleAnchorBox()
+    @State private var scrollViewBox = ChatScrollViewBox()
+    @State private var isNearBottom: Bool = ChatScrollMemory.shared.wasAtBottom
+    @State private var unreadWhileScrolledUp: Int = 0
+    @State private var lastHandledFocusRequestID: Int = 0
+    @State private var lastObservedMessageCount: Int = 0
+    @State private var lastObservedLastRenderId: String? = nil
+    @State private var pendingAppearIDs: Set<String> = []
+    @State private var scrollPosition: ScrollPosition = ScrollPosition(edge: .bottom)
+    @State private var isRestoringScroll: Bool = false
+    @State private var isSearchPresented: Bool = false
+    @State private var searchQuery: String = ""
+    @State private var searchMatchIndex: Int = 0
+    @FocusState private var isDraftFocused: Bool
+    @FocusState private var isSearchFocused: Bool
+
+    private var searchMatchingMessageIDs: [String] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        return store.messages.compactMap { msg in
+            msg.text.localizedCaseInsensitiveContains(q) ? msg.id : nil
+        }
+    }
+
+    private var typingStatusLabel: String? {
+        let typers = store.typingUsers
+        guard !typers.isEmpty else { return nil }
+        if typers.count == 1 {
+            return otherUsers.count == 1 ? "печатает..." : "\(typers[0].name) печатает..."
+        }
+        return "\(typers.count) печатают..."
+    }
+
 
     private var activeComposerBanner: ComposerBannerState? {
         if let editing = store.chatEditingMessage {
@@ -618,14 +1003,49 @@ struct SideChatPanelView: View {
         return ("\(otherUsers.count) в сети", false)
     }
 
-    private var shouldAnimateMessageInsertion: Bool {
-        guard store.chatMessageAnimationsEnabled,
-              let liveId = store.lastLiveMessageId,
-              liveId == store.messages.last?.id,
-              liveId != lastObservedLastMessageId else {
-            return false
+    private func headerStatusRow(text: String, isAccent: Bool, isTyping: Bool) -> some View {
+        HStack(spacing: 5) {
+            if isTyping {
+                TypingDotsMiniView(color: palette.accent)
+            }
+            Text(text)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(isAccent ? palette.accent : palette.secondary)
+                .lineLimit(1)
+                .contentTransition(.opacity)
         }
-        return true
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: text)
+    }
+
+    private var chatTypingBubbleRow: some View {
+        let typers = store.typingUsers
+        return HStack(alignment: .bottom, spacing: 6) {
+            if let first = typers.first {
+                AvatarView(avatar: first.avatar, name: first.name, size: 18)
+            }
+            HStack(spacing: 6) {
+                TypingDotsMiniView(color: palette.secondary)
+                if typers.count > 1 {
+                    Text("\(typers.count) печатают")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                Capsule()
+                    .fill(palette.surfaceMuted)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(palette.border.opacity(0.75), lineWidth: 0.6)
+                    )
+            )
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 6)
+        .padding(.horizontal, 2)
     }
 
     private var chatToggleHelp: String {
@@ -636,7 +1056,7 @@ struct SideChatPanelView: View {
     }
 
     private var palette: AppPalette {
-        AppPalette(colorScheme: colorScheme)
+        AppPalette(colorScheme: colorScheme, contrast: colorSchemeContrast)
     }
 
     private var isLiquidGlass: Bool {
@@ -647,9 +1067,6 @@ struct SideChatPanelView: View {
         store.users.filter { $0.id != store.userId }
     }
 
-    private var canSend: Bool {
-        !store.chatDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
 
     private var shouldShowIncomingSenderName: Bool {
         let otherMessageSenders = Set(store.messages.lazy.filter { $0.user.id != store.userId }.map(\.user.id))
@@ -679,13 +1096,30 @@ struct SideChatPanelView: View {
 
     private var daySections: [ChatDaySection] {
         let cal = Calendar.current
+        let msgs = store.messages
+        guard !msgs.isEmpty else { return [] }
+        let days = msgs.map { cal.startOfDay(for: $0.date) }
+        let isBigEmoji = msgs.map { ChatMessageTextHelper.bigEmojiCount(for: $0) != nil }
         var sections: [ChatDaySection] = []
-        for (idx, msg) in store.messages.enumerated() {
-            let day = cal.startOfDay(for: msg.date)
+        for idx in msgs.indices {
+            let msg = msgs[idx]
+            let day = days[idx]
+            let groupedPrev: Bool = idx > 0
+                && days[idx - 1] == day
+                && !isBigEmoji[idx - 1] && !isBigEmoji[idx]
+                && msgs[idx - 1].user.id == msg.user.id
+                && msg.date.timeIntervalSince(msgs[idx - 1].date) <= 300
+            let groupedNext: Bool = idx + 1 < msgs.count
+                && days[idx + 1] == day
+                && !isBigEmoji[idx] && !isBigEmoji[idx + 1]
+                && msg.user.id == msgs[idx + 1].user.id
+                && msgs[idx + 1].date.timeIntervalSince(msg.date) <= 300
+            let renderId = store.stableRenderId(for: msg)
+            let entry = (index: idx, renderId: renderId, message: msg, groupedPrev: groupedPrev, groupedNext: groupedNext)
             if sections.last?.day == day {
-                sections[sections.count - 1].items.append((index: idx, message: msg))
+                sections[sections.count - 1].items.append(entry)
             } else {
-                sections.append(ChatDaySection(day: day, items: [(index: idx, message: msg)]))
+                sections.append(ChatDaySection(day: day, items: [entry]))
             }
         }
         return sections
@@ -732,14 +1166,13 @@ struct SideChatPanelView: View {
                                 .strokeBorder(palette.border.opacity(0.9), lineWidth: 0.6)
                         )
                 )
-                .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.06), radius: 4, y: 1.5)
                 .fixedSize()
             Spacer(minLength: 0)
         }
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
         .opacity(isMenuActive ? 0.42 : 1.0)
-        .blur(radius: isMenuActive ? 1.5 : 0)
+        .modifier(OptionalBlurModifier(radius: isMenuActive ? 1.5 : 0))
         .animation(.easeOut(duration: 0.16), value: isMenuActive)
         .allowsHitTesting(false)
         .zIndex(10)
@@ -755,9 +1188,24 @@ struct SideChatPanelView: View {
             }
             .onDisappear {
                 ComposerEmojiPanelPresenter.shared.dismiss(animated: false)
+                store.notifyLocalTyping(active: false, immediate: true)
+            }
+            .onChange(of: isDraftFocused) { _, focused in
+                if !focused {
+                    store.notifyLocalTyping(active: false, immediate: true)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                store.notifyLocalTyping(active: false, immediate: true)
             }
             .onChange(of: store.chatFocusRequestID) { _, _ in
                 handlePendingChatFocus()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .usOpenChatSearch)) { _ in
+                withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86)) {
+                    isSearchPresented = true
+                    isSearchFocused = true
+                }
             }
             .modifier(
                 ChatPanelContainerModifier(
@@ -779,10 +1227,7 @@ struct SideChatPanelView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(palette.foreground)
                             .lineLimit(1)
-                        Text(status.text)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(status.isAccent ? palette.accent : palette.secondary)
-                            .lineLimit(1)
+                        headerStatusRow(text: status.text, isAccent: status.isAccent, isTyping: typingStatusLabel != nil)
                     }
                 } else if otherUsers.count > 1 {
                     let status = multiPartnerStatus
@@ -798,10 +1243,7 @@ struct SideChatPanelView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(palette.foreground)
                             .lineLimit(1)
-                        Text(status.text)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(status.isAccent ? palette.accent : palette.secondary)
-                            .lineLimit(1)
+                        headerStatusRow(text: status.text, isAccent: status.isAccent, isTyping: typingStatusLabel != nil)
                     }
                 } else if let offlinePartner = store.lastKnownPartner {
                     AvatarView(avatar: offlinePartner.avatar, name: offlinePartner.name, size: 22, showPulse: false)
@@ -836,7 +1278,7 @@ struct SideChatPanelView: View {
                 Spacer()
 
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86)) {
                         isSearchPresented.toggle()
                         if isSearchPresented {
                             isSearchFocused = true
@@ -853,7 +1295,6 @@ struct SideChatPanelView: View {
                         .subtleHoverBackground(cornerRadius: 7)
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut("f", modifiers: .command)
                 .help("поиск по чату (⌘F)")
                 .accessibilityLabel("поиск по чату")
 
@@ -906,35 +1347,52 @@ struct SideChatPanelView: View {
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
-                .animation(.easeOut(duration: 0.18), value: isSearchPresented)
-                .animation(.easeOut(duration: 0.18), value: store.pinnedMessageId)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isSearchPresented)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.pinnedMessageId)
 
                 let focusedMenuMessageId = ChatContextMenuState.shared.activeMessageId
                 ScrollView {
-                    LazyVStack(alignment: .center, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    LazyVStack(alignment: .center, spacing: 0) {
                         if store.messages.isEmpty {
-                            VStack(spacing: 8) {
+                            VStack(spacing: 12) {
                                 Image(systemName: "bubble.left.and.bubble.right")
                                     .font(.system(size: 22, weight: .light))
-                                    .foregroundStyle(palette.secondary.opacity(0.55))
+                                    .foregroundStyle(palette.secondary.opacity(0.65))
                                 Text("пока тихо — напиши что-нибудь")
                                     .font(AppTypography.control)
                                     .foregroundStyle(palette.secondary)
+                                Button {
+                                    isDraftFocused = true
+                                } label: {
+                                    Label("написать сообщение", systemImage: "square.and.pencil")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(palette.foreground)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule()
+                                                .fill(palette.surfaceMuted)
+                                                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                                        )
+                                }
+                                .buttonStyle(.plain)
                             }
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.vertical, 48)
                         } else {
                             ForEach(daySections) { section in
                                 Section {
-                                    ForEach(section.items, id: \.message.id) { item in
+                                    ForEach(section.items, id: \.renderId) { item in
                                         let idx = item.index
                                         let msg = item.message
+                                        let renderId = item.renderId
                                         let isFirstInSection = idx == section.items.first?.index
-                                        let groupedPrev = isGroupedWithPrevious(at: idx)
-                                        let groupedNext = isGroupedWithNext(at: idx)
+                                        let groupedPrev = item.groupedPrev
+                                        let groupedNext = item.groupedNext
                                         let isOwn = msg.user.id == store.userId
                                         let isMenuFocused = focusedMenuMessageId == msg.id
                                         let isMenuDimmed = focusedMenuMessageId != nil && !isMenuFocused
+                                        let isPendingAppear = pendingAppearIDs.contains(renderId)
                                         ChatMessageBubbleRow(
                                             message: msg,
                                             isOwn: isOwn,
@@ -977,20 +1435,17 @@ struct SideChatPanelView: View {
                                             }
                                         )
                                         .opacity(isMenuDimmed ? 0.42 : 1.0)
-                                        .blur(radius: isMenuDimmed ? 1.8 : 0)
+                                        .modifier(OptionalBlurModifier(radius: isMenuDimmed ? 1.8 : 0))
                                         .zIndex(isMenuFocused ? 5 : 0)
                                         .animation(.easeOut(duration: 0.16), value: focusedMenuMessageId)
                                         .padding(.top, isFirstInSection ? 4 : (groupedPrev ? 1.5 : 8))
-                                        .transition(
-                                            (shouldAnimateMessageInsertion && msg.id == store.lastLiveMessageId)
-                                                ? .asymmetric(
-                                                    insertion: .offset(y: 6)
-                                                        .combined(with: .scale(scale: 0.985, anchor: isOwn ? .bottomTrailing : .bottomLeading)),
-                                                    removal: .identity
-                                                )
-                                                : .identity
+                                        .opacity(isPendingAppear ? 0.0 : 1.0)
+                                        .offset(y: isPendingAppear ? 12 : 0)
+                                        .scaleEffect(
+                                            isPendingAppear ? 0.96 : 1.0,
+                                            anchor: isOwn ? .bottomTrailing : .bottomLeading
                                         )
-                                        .id(msg.id)
+                                        .id(renderId)
                                     }
                                 } header: {
                                     dateHeaderPill(for: section.day)
@@ -998,17 +1453,29 @@ struct SideChatPanelView: View {
                             }
                         }
 
+                        VStack(spacing: 0) {
+                            if !store.typingUsers.isEmpty {
+                                chatTypingBubbleRow
+                                    .transition(
+                                        reduceMotion
+                                            ? .opacity
+                                            : .opacity.combined(with: .offset(y: 6)).combined(with: .scale(scale: 0.96, anchor: .bottomLeading))
+                                    )
+                            }
+                        }
+                        .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.12), value: !store.typingUsers.isEmpty)
+                        .id("chat-typing-indicator")
+
                         Color.clear
                             .frame(height: 1)
+                            .background(ChatScrollViewFinder(box: scrollViewBox))
                             .id(Self.bottomAnchorID)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 10)
                     .padding(.top, 10)
-                    .padding(.bottom, 8)
-                    .animation(shouldAnimateMessageInsertion ? Self.messageAppearAnimation : nil, value: store.messages.last?.id)
+                    .padding(.bottom, 12)
                 }
-                .defaultScrollAnchor(.bottom)
                 .scrollPosition($scrollPosition)
                 .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
                     let offsetY = geo.contentOffset.y + geo.contentInsets.top
@@ -1021,18 +1488,28 @@ struct SideChatPanelView: View {
                         distanceFromBottom: distance
                     )
                 } action: { _, metrics in
+                    let memory = ChatScrollMemory.shared
+                    memory.lastScrollMetrics = metrics
                     guard !isRestoringScroll, store.isChatVisible, metrics.visibleHeight > 0 else { return }
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now < memory.suppressBottomCheckUntil {
+                        return
+                    }
                     let atBottom = metrics.isAtBottom
+                    let becameBottom = atBottom && !isNearBottom
                     if isNearBottom != atBottom {
                         isNearBottom = atBottom
                     }
-                    ChatScrollMemory.shared.wasAtBottom = atBottom
-                    ChatScrollMemory.shared.savedOffsetY = atBottom ? nil : max(0, metrics.offsetY)
+                    memory.wasAtBottom = atBottom
+                    memory.savedOffsetY = atBottom ? nil : max(0, metrics.offsetY)
                     if atBottom {
-                        if unreadWhileScrolledUp != 0 {
+                        let hadUnread = unreadWhileScrolledUp != 0
+                        if hadUnread {
                             unreadWhileScrolledUp = 0
                         }
-                        markVisibleMessagesRead()
+                        if becameBottom || hadUnread {
+                            markVisibleMessagesRead()
+                        }
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
@@ -1076,39 +1553,57 @@ struct SideChatPanelView: View {
                         .buttonStyle(.plain)
                         .padding(.trailing, 14)
                         .padding(.bottom, 12)
+                        .accessibilityLabel("к последним сообщениям")
                         .help("к последним сообщениям")
                         .transition(.opacity.combined(with: .scale(scale: 0.82)).combined(with: .offset(y: 8)))
                     }
                 }
-                .animation(.spring(response: 0.26, dampingFraction: 0.84), value: isNearBottom)
-                .animation(.spring(response: 0.24, dampingFraction: 0.78), value: unreadWhileScrolledUp)
+                .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.84), value: isNearBottom)
+                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: unreadWhileScrolledUp)
                 .onAppear {
                     lastObservedMessageCount = store.messages.count
-                    lastObservedLastMessageId = store.messages.last?.id
+                    lastObservedLastRenderId = store.messages.last.map { store.stableRenderId(for: $0) }
+                    store.onBeforeAppendIncomingMessage = { incoming in
+                        prepareIncomingMessageAnimation(incoming)
+                    }
                     restoreScrollPosition(proxy: proxy)
                 }
-                .onChange(of: store.messages.last?.id) { oldId, newId in
-                    let isBulkLoad = (oldId == nil && store.messages.count > 1)
+                .onDisappear {
+                    store.onBeforeAppendIncomingMessage = nil
+                }
+                .onChange(of: store.messages.last.map { store.stableRenderId(for: $0) }) { oldRenderId, newRenderId in
+                    let lastMsg = store.messages.last
+                    let isBulkLoad = (oldRenderId == nil && store.messages.count > 1)
                         || (store.messages.count - lastObservedMessageCount > 1)
-                        || (newId != store.lastLiveMessageId)
+                        || (lastMsg?.id != store.lastLiveMessageId)
+                    let prevRenderId = lastObservedLastRenderId
                     lastObservedMessageCount = store.messages.count
-                    lastObservedLastMessageId = newId
-                    guard newId != nil else { return }
+                    lastObservedLastRenderId = newRenderId
+                    guard let newRenderId, let lastMsg else { return }
+                    if newRenderId == prevRenderId { return }
                     if isBulkLoad {
                         if isNearBottom {
                             unreadWhileScrolledUp = 0
                             scrollToBottom(proxy: proxy, animated: false)
+                            DispatchQueue.main.async {
+                                scrollToBottom(proxy: proxy, animated: false)
+                                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                            }
                             markVisibleMessagesRead()
                         }
                         return
                     }
-                    let isOwnLast = store.messages.last?.user.id == store.userId
+                    let isOwnLast = lastMsg.user.id == store.userId
                     if isNearBottom || isOwnLast {
                         unreadWhileScrolledUp = 0
-                        scrollToBottom(proxy: proxy, animated: store.chatMessageAnimationsEnabled)
                         markVisibleMessagesRead()
                     } else {
                         unreadWhileScrolledUp += 1
+                    }
+                }
+                .onChange(of: store.typingUserIds) { _, newIds in
+                    if !newIds.isEmpty, isNearBottom {
+                        scrollToBottom(proxy: proxy, animated: !reduceMotion)
                     }
                 }
                 .onChange(of: activeComposerBanner != nil) { _, _ in
@@ -1142,35 +1637,6 @@ struct SideChatPanelView: View {
             }
 
             VStack(spacing: 0) {
-                if !emojiShortcodeMatches.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(emojiShortcodeMatches, id: \.code) { item in
-                                Button {
-                                    applyEmojiShortcode(item.emoji)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(item.emoji)
-                                            .font(.system(size: 14))
-                                        Text(":\(item.code):")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundStyle(palette.secondary)
-                                    }
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        Capsule()
-                                            .fill(palette.surfaceMuted)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
                 if let banner = activeComposerBanner {
                     composerBanner(banner)
                         .transition(
@@ -1185,147 +1651,21 @@ struct SideChatPanelView: View {
             .clipped()
             .zIndex(0)
             .animation(Self.composerBannerAnimation, value: activeComposerBanner != nil)
-            .animation(.easeOut(duration: 0.14), value: emojiShortcodeMatches.count)
 
-            HStack(alignment: .bottom, spacing: 6) {
-                Button {
-                    if let anchorView = emojiButtonAnchor.view {
-                        ComposerEmojiPanelPresenter.shared.toggle(
-                            anchorView: anchorView,
-                            colorScheme: colorScheme
-                        ) { emoji in
-                            store.chatDraftText += emoji
-                        }
+            ChatComposerInputBar(
+                store: store,
+                palette: palette,
+                colorScheme: colorScheme,
+                emojiButtonAnchor: emojiButtonAnchor,
+                isDraftFocused: $isDraftFocused,
+                onSend: { sendDraft() },
+                onStartEditingLastOwn: {
+                    if let lastOwn = store.messages.last(where: { $0.user.id == store.userId }) {
+                        startEditing(lastOwn)
                     }
-                } label: {
-                    Image(systemName: "face.smiling")
-                        .font(.system(size: 15))
-                        .foregroundStyle(ComposerEmojiPanelState.shared.isPresented ? palette.accent : palette.secondary)
-                        .frame(width: 26, height: 26)
-                        .background(
-                            Circle()
-                                .fill(ComposerEmojiPanelState.shared.isPresented ? palette.accent.opacity(0.14) : Color.clear)
-                        )
-                        .background(MessageBubbleAnchorView(box: emojiButtonAnchor))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("эмодзи")
-                .accessibilityLabel("выбрать эмодзи")
-
-                if store.hasActiveMedia {
-                    Button {
-                        let tc = store.formattedCurrentTimecode()
-                        if store.chatDraftText.isEmpty || store.chatDraftText.last?.isWhitespace == true {
-                            store.chatDraftText += tc + " "
-                        } else {
-                            store.chatDraftText += " " + tc + " "
-                        }
-                        isDraftFocused = true
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "clock")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(store.formattedCurrentTimecode())
-                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                        }
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule()
-                                .fill(palette.accentSoft)
-                        )
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut("t", modifiers: .command)
-                    .help("вставить текущий таймкод \(store.formattedCurrentTimecode()) (⌘T)")
-                    .accessibilityLabel("вставить текущий таймкод")
-                }
-
-                TextField(
-                    store.chatEditingMessage != nil ? "изменить сообщение..." : "написать сообщение...",
-                    text: $store.chatDraftText,
-                    axis: .vertical
-                )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.foreground)
-                    .lineLimit(1...5)
-                    .padding(.vertical, 4)
-                    .focused($isDraftFocused)
-                    .onChange(of: store.chatDraftText) { _, newValue in
-                        if store.chatEditingMessage == nil {
-                            let active = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            store.notifyLocalTyping(active: active)
-                        }
-                    }
-                    .onSubmit {
-                        sendDraft()
-                    }
-                    .onKeyPress(.upArrow, phases: .down) { _ in
-                        guard store.chatDraftText.isEmpty, store.chatEditingMessage == nil else {
-                            return .ignored
-                        }
-                        if let lastOwn = store.messages.last(where: { $0.user.id == store.userId }) {
-                            startEditing(lastOwn)
-                            return .handled
-                        }
-                        return .ignored
-                    }
-                    .onKeyPress(.escape) {
-                        guard store.hasActiveChatComposerMode else {
-                            return .ignored
-                        }
-                        cancelComposerMode()
-                        return .handled
-                    }
-
-                Button {
-                    sendDraft()
-                } label: {
-                    Image(systemName: store.chatEditingMessage != nil ? "checkmark" : "arrow.up")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(canSend ? Color.white : palette.secondary.opacity(0.65))
-                        .frame(width: 26, height: 26)
-                        .background {
-                            if canSend {
-                                Circle()
-                                    .fill(palette.accentGradient)
-                            } else {
-                                Circle()
-                                    .fill(palette.surfaceMuted)
-                            }
-                        }
-                        .shadow(color: canSend ? palette.accent.opacity(0.32) : .clear, radius: 5, y: 2)
-                        .scaleEffect(canSend ? 1.0 : 0.92)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .accessibilityLabel(store.chatEditingMessage != nil ? "сохранить правку" : "отправить сообщение")
-                .animation(.spring(response: 0.22, dampingFraction: 0.78), value: canSend)
-                .animation(.spring(response: 0.22, dampingFraction: 0.82), value: store.chatEditingMessage != nil)
-            }
-            .padding(.leading, 8)
-            .padding(.trailing, 5)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(palette.composerBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(
-                                isDraftFocused ? palette.accent.opacity(0.42) : palette.composerBorder,
-                                lineWidth: 0.8
-                            )
-                    )
+                },
+                onCancelComposerMode: { cancelComposerMode() }
             )
-            .shadow(color: Color.black.opacity(palette.isDark ? 0.28 : 0.06), radius: 8, y: 2)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
-            .padding(.top, activeComposerBanner != nil ? 6 : 10)
             .zIndex(1)
             .animation(Self.composerBannerAnimation, value: activeComposerBanner != nil)
             .onChange(of: store.connectionState) { _, state in
@@ -1335,6 +1675,7 @@ struct SideChatPanelView: View {
                 }
             }
         }
+        .clipped()
     }
 
     private func chatSearchBar(proxy: ScrollViewProxy) -> some View {
@@ -1381,7 +1722,8 @@ struct SideChatPanelView: View {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(matches.isEmpty ? palette.secondary.opacity(0.4) : palette.secondary)
-                            .frame(width: 20, height: 20)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(matches.isEmpty)
@@ -1393,7 +1735,8 @@ struct SideChatPanelView: View {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(matches.isEmpty ? palette.secondary.opacity(0.4) : palette.secondary)
-                            .frame(width: 20, height: 20)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(matches.isEmpty)
@@ -1410,7 +1753,8 @@ struct SideChatPanelView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.secondary)
-                        .frame(width: 20, height: 20)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("закрыть поиск")
@@ -1527,18 +1871,44 @@ struct SideChatPanelView: View {
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(palette.surfaceMuted)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(palette.border, lineWidth: 0.7)
-                )
         )
         .padding(.horizontal, 12)
         .padding(.top, 8)
     }
 
+    private func prepareIncomingMessageAnimation(_ incoming: ChatMessage) {
+        guard isNearBottom else { return }
+        ChatScrollMemory.shared.suppressBottomCheckUntil = CFAbsoluteTimeGetCurrent() + 0.35
+        let shouldAnimate = store.chatMessageAnimationsEnabled && !reduceMotion
+        let prevHeight = scrollViewBox.currentContentHeight
+        let renderId = store.stableRenderId(for: incoming)
+        if shouldAnimate {
+            pendingAppearIDs.insert(renderId)
+        }
+        DispatchQueue.main.async {
+            scrollViewBox.scrollToBottomAfterAppend(
+                previousHeight: prevHeight,
+                animated: shouldAnimate,
+                duration: Self.messageAppearDuration
+            ) { didNativeScroll in
+                if shouldAnimate {
+                    withAnimation(Self.messageAppearAnimation) {
+                        if !didNativeScroll {
+                            scrollPosition.scrollTo(edge: .bottom)
+                        }
+                        pendingAppearIDs.remove(renderId)
+                    }
+                } else if !didNativeScroll {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+        }
+    }
+
     private func restoreScrollPosition(proxy: ScrollViewProxy) {
         let memory = ChatScrollMemory.shared
         isRestoringScroll = true
+        pendingAppearIDs.removeAll()
         if memory.wasAtBottom || memory.savedOffsetY == nil {
             isNearBottom = true
             unreadWhileScrolledUp = 0
@@ -1562,14 +1932,14 @@ struct SideChatPanelView: View {
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
         ChatScrollMemory.shared.wasAtBottom = true
         ChatScrollMemory.shared.savedOffsetY = nil
-        if animated {
-            withAnimation(Self.messageAppearAnimation) {
-                scrollPosition.scrollTo(edge: .bottom)
-                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+        if animated && !reduceMotion {
+            if !scrollViewBox.scrollToBottom(animated: true, duration: 0.24) {
+                withAnimation(Self.messageAppearAnimation) {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
             }
-        } else {
+        } else if !scrollViewBox.scrollToBottom(animated: false) {
             scrollPosition.scrollTo(edge: .bottom)
-            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
     }
 
@@ -1589,6 +1959,7 @@ struct SideChatPanelView: View {
     }
 
     private func startEditing(_ message: ChatMessage) {
+        store.notifyLocalTyping(active: false, immediate: true)
         withAnimation(Self.composerBannerAnimation) {
             store.chatReplyingTo = nil
             store.chatEditingMessage = message
@@ -1621,8 +1992,9 @@ struct SideChatPanelView: View {
 
     private func jumpToMessage(id: String, proxy: ScrollViewProxy) {
         guard store.messages.contains(where: { $0.id == id }) else { return }
+        let targetRenderId = store.stableRenderId(forMessageId: id)
         withAnimation(.easeInOut(duration: 0.30)) {
-            proxy.scrollTo(id, anchor: .center)
+            proxy.scrollTo(targetRenderId, anchor: .center)
         }
         withAnimation(.easeOut(duration: 0.20)) {
             highlightedMessageId = id
@@ -1666,14 +2038,59 @@ struct SideChatPanelView: View {
             focusDraft()
             return
         }
-        guard store.sendChatMessage(text, replyToId: store.chatReplyingTo?.id) else {
-            sendError = "нет связи — сообщение не отправлено"
-            return
-        }
-        withAnimation(Self.composerBannerAnimation) {
+        let shouldAnimate = store.chatMessageAnimationsEnabled && !reduceMotion
+        let prevHeight = scrollViewBox.currentContentHeight
+        let replyId = store.chatReplyingTo?.id
+
+        var sentOK = false
+        var addedRenderId: String? = nil
+
+        ChatScrollMemory.shared.suppressBottomCheckUntil = CFAbsoluteTimeGetCurrent() + 0.35
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            sentOK = store.sendChatMessage(text, replyToId: replyId)
+            guard sentOK else { return }
             store.chatReplyingTo = nil
             sendError = nil
             store.chatDraftText = ""
+            isNearBottom = true
+            unreadWhileScrolledUp = 0
+            ChatScrollMemory.shared.wasAtBottom = true
+            ChatScrollMemory.shared.savedOffsetY = nil
+
+            if shouldAnimate, let newMsg = store.messages.last {
+                let renderId = store.stableRenderId(for: newMsg)
+                addedRenderId = renderId
+                pendingAppearIDs.insert(renderId)
+            }
+        }
+
+        guard sentOK else {
+            sendError = "нет связи — сообщение не отправлено"
+            return
+        }
+
+        let renderId = addedRenderId
+        DispatchQueue.main.async {
+            scrollViewBox.scrollToBottomAfterAppend(
+                previousHeight: prevHeight,
+                animated: shouldAnimate,
+                duration: Self.messageAppearDuration
+            ) { didNativeScroll in
+                if shouldAnimate {
+                    withAnimation(Self.messageAppearAnimation) {
+                        if !didNativeScroll {
+                            scrollPosition.scrollTo(edge: .bottom)
+                        }
+                        if let renderId {
+                            pendingAppearIDs.remove(renderId)
+                        }
+                    }
+                } else if !didNativeScroll {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
         }
         focusDraft()
     }
@@ -1942,7 +2359,6 @@ private struct ChatMessageBubbleRow: View {
 
     @State private var bubbleAnchorBox = MessageBubbleAnchorBox()
 
-    @State private var isRowHovered = false
     @State private var isReplyHovered = false
     @State private var swipeOffsetX: CGFloat = 0
     @State private var swipeProgress: CGFloat = 0
@@ -2115,10 +2531,13 @@ private struct ChatMessageBubbleRow: View {
                     : (reactionBubbleBounce ? 1.03 : (1.0 - 0.025 * forcePressProgress)),
                 anchor: isOwn ? .trailing : .leading
             )
-            .shadow(
-                color: isContextMenuFocused ? Color.black.opacity(palette.isDark ? 0.34 : 0.14) : .clear,
-                radius: isContextMenuFocused ? 12 : 0,
-                y: isContextMenuFocused ? 4 : 0
+            .modifier(
+                OptionalShadowModifier(
+                    isActive: isContextMenuFocused,
+                    color: Color.black.opacity(palette.isDark ? 0.34 : 0.14),
+                    radius: 12,
+                    y: 4
+                )
             )
             .animation(.interactiveSpring(response: 0.16, dampingFraction: 0.82), value: forcePressProgress)
             .animation(.spring(response: 0.26, dampingFraction: 0.62), value: reactionBubbleBounce)
@@ -2154,18 +2573,7 @@ private struct ChatMessageBubbleRow: View {
                 triggerReactionFeedback(emoji: nil, added: false)
             }
         }
-        .overlay(alignment: isOwn ? .leading : .trailing) {
-            if isRowHovered && !isContextMenuFocused {
-                hoverQuickActionsPill
-                    .padding(.horizontal, 4)
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            }
-        }
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isRowHovered = hovering
-            }
-        }
+
         .onDisappear {
             reactionBurstTask?.cancel()
             reactionBurstTask = nil
@@ -2228,8 +2636,8 @@ private struct ChatMessageBubbleRow: View {
                 }
             } label: {
                 Text(quickReactionEmoji)
-                    .font(.system(size: 11))
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 12))
+                    .frame(width: 26, height: 26)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -2240,9 +2648,9 @@ private struct ChatMessageBubbleRow: View {
                 onReply()
             } label: {
                 Image(systemName: "arrowshape.turn.up.left")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.secondary)
-                    .frame(width: 22, height: 22)
+                    .frame(width: 26, height: 26)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -2254,9 +2662,9 @@ private struct ChatMessageBubbleRow: View {
                     onEdit()
                 } label: {
                     Image(systemName: "pencil")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.secondary)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 26, height: 26)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -2278,61 +2686,70 @@ private struct ChatMessageBubbleRow: View {
     }
 
     private var plainRow: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if !isGroupedWithPrevious {
-                HStack(spacing: 6) {
-                    Text(isOwn ? "ты" : message.user.name)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(isOwn ? palette.accent : palette.foreground.opacity(0.92))
-                    if !isOwn {
-                        Circle()
-                            .fill(AppPalette.success.opacity(0.85))
-                            .frame(width: 5, height: 5)
-                    }
-                }
-                .padding(.bottom, 1)
-            }
-
-            if let count = bigEmojiCount {
-                bigEmojiView(count: count, alignment: .leading)
-                    .padding(.vertical, 2)
+        HStack(alignment: .top, spacing: 9) {
+            if isGroupedWithPrevious {
+                Color.clear
+                    .frame(width: 26, height: 1)
             } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let reply = message.replyTo {
-                        replyQuoteView(reply, insideOwnBubble: false, expandWidth: false)
-                    }
-
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        ChatMessageContentText(
-                            text: message.text,
-                            foreground: palette.foreground.opacity(isOwn ? 0.88 : 0.96),
-                            insideOwnBubble: false,
-                            hasActiveMedia: hasActiveMedia,
-                            palette: palette,
-                            onSeekTimecode: onSeekTimecode,
-                            onOpenMediaURL: onOpenMediaURL
-                        )
-
-                        Spacer(minLength: 4)
-
-                        metaRow(insideOwnBubble: false)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isRowHovered ? palette.hoverSurface : Color.clear)
-                )
-                .background(MessageBubbleAnchorView(box: bubbleAnchorBox))
-                .overlay(alignment: .bottomTrailing) {
-                    reactionBurstOverlay
-                }
-                .padding(.horizontal, -8)
+                AvatarView(avatar: message.user.avatar, name: message.user.name, size: 26)
+                    .padding(.top, 1)
             }
 
-            reactionsRow
+            VStack(alignment: .leading, spacing: 2.5) {
+                if !isGroupedWithPrevious {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(isOwn ? "ты" : message.user.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isOwn ? palette.accent : palette.foreground)
+                        if !isOwn {
+                            Circle()
+                                .fill(AppPalette.success.opacity(0.85))
+                                .frame(width: 5, height: 5)
+                        }
+                    }
+                }
+
+                if let count = bigEmojiCount {
+                    bigEmojiView(count: count, alignment: .leading)
+                        .padding(.vertical, 2)
+                } else {
+                    VStack(alignment: .leading, spacing: 3.5) {
+                        if let reply = message.replyTo {
+                            replyQuoteView(reply, insideOwnBubble: false, expandWidth: false)
+                        }
+
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            ChatMessageContentText(
+                                text: message.text,
+                                foreground: palette.foreground,
+                                insideOwnBubble: false,
+                                hasActiveMedia: hasActiveMedia,
+                                palette: palette,
+                                onSeekTimecode: onSeekTimecode,
+                                onOpenMediaURL: onOpenMediaURL
+                            )
+
+                            Spacer(minLength: 6)
+
+                            metaRow(insideOwnBubble: false)
+                        }
+                    }
+                }
+
+                if !sortedReactions.isEmpty {
+                    reactionsRow
+                        .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, isGroupedWithPrevious ? 2.5 : 4)
+        .background(MessageBubbleAnchorView(box: bubbleAnchorBox))
+        .overlay(alignment: .bottomTrailing) {
+            reactionBurstOverlay
+        }
+        .padding(.horizontal, -8)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -2409,21 +2826,11 @@ private struct ChatMessageBubbleRow: View {
                                 .overlay(
                                     bubbleShape.strokeBorder(ownBubbleStroke, lineWidth: 0.6)
                                 )
-                                .shadow(
-                                    color: palette.ownBubbleShadow,
-                                    radius: 3,
-                                    y: 1
-                                )
                         } else {
                             bubbleShape
                                 .fill(otherBubbleFill)
                                 .overlay(
                                     bubbleShape.strokeBorder(otherBubbleStroke, lineWidth: 0.6)
-                                )
-                                .shadow(
-                                    color: palette.isDark ? .clear : Color.black.opacity(0.045),
-                                    radius: 2.5,
-                                    y: 1
                                 )
                         }
                         MessageBubbleAnchorView(box: bubbleAnchorBox)
@@ -2520,7 +2927,7 @@ private struct ChatMessageBubbleRow: View {
         HStack(spacing: 3) {
             if message.isEdited {
                 Text("ред.")
-                    .font(.system(size: 9.5).italic())
+                    .font(.system(size: 10).italic())
                     .foregroundStyle(
                         insideOwnBubble
                             ? Color.white.opacity(0.70)
@@ -2549,12 +2956,12 @@ private struct ChatMessageBubbleRow: View {
         } else {
             isReadByOthers ? palette.accent : palette.secondary.opacity(0.75)
         }
-        return HStack(spacing: -4.5) {
+        return HStack(spacing: -5) {
             Image(systemName: "checkmark")
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.system(size: 10, weight: .bold))
             if isReadByOthers {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .transition(.opacity.combined(with: .scale(scale: 0.7)))
             }
         }
@@ -2829,6 +3236,8 @@ private struct SpoilerSpanView: View {
     let isRevealed: Bool
     let onReveal: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shimmerPhase: Bool = false
 

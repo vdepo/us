@@ -136,7 +136,7 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         }
 
         // Direct HTML5 stream (.mp4 / .m3u8) uses server's player.html
-        if mode != .serverPlayer, let serverURL = configuredServerPlayerURL {
+        if (mode != .serverPlayer || forceReload), let serverURL = configuredServerPlayerURL {
             pendingLoad = (media, startSeconds, shouldPlay, nowUptime)
             loadServerPlayerPage(url: serverURL, in: webView)
             return
@@ -172,28 +172,29 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     }
 
     func applyPlayback(action: String, time: Double) {
+        guard action == "play" || action == "pause" || action == "seek" else { return }
+        let safeTime = time.isFinite ? max(0, time) : 0
         let nowUptime = ProcessInfo.processInfo.systemUptime
         guard let webView else {
-            pendingPlayback = (action, time, nowUptime)
+            pendingPlayback = (action, safeTime, nowUptime)
             return
         }
-        let escaped = action.replacingOccurrences(of: "'", with: "")
 
         switch mode {
         case .directSite:
             if directReady {
-                let js = "window.__usDirectAPI && window.__usDirectAPI.applyPlayback('\(escaped)', \(time));"
+                let js = "window.__usDirectAPI && window.__usDirectAPI.applyPlayback('\(action)', \(safeTime));"
                 webView.evaluateJavaScript(js, completionHandler: nil)
             } else {
-                pendingPlayback = (action, time, nowUptime)
+                pendingPlayback = (action, safeTime, nowUptime)
             }
 
         case .serverPlayer:
             guard apiReady else {
-                pendingPlayback = (action, time, nowUptime)
+                pendingPlayback = (action, safeTime, nowUptime)
                 return
             }
-            let js = "window.usPlayerAPI && window.usPlayerAPI.applyPlayback('\(escaped)', \(time));"
+            let js = "window.usPlayerAPI && window.usPlayerAPI.applyPlayback('\(action)', \(safeTime));"
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
     }
@@ -280,6 +281,10 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         case .serverPlayer:
             let js = """
             (function(){
+              if (window.usPlayerAPI && typeof window.usPlayerAPI.applyPlayback === 'function') {
+                window.usPlayerAPI.applyPlayback('seek', \(target));
+                return;
+              }
               var v = document.querySelector('video');
               if (!v) return;
               var dur = isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
@@ -334,6 +339,8 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         apiReady = false
         directReady = false
+        currentDirectURL = nil
+        currentLoadedMediaKey = nil
         isWebInputFocused = false
         onVideoHookedChange?(false)
         onWebContentProcessTerminated?()
@@ -449,6 +456,18 @@ final class PlayerBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     }
 }
 
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 struct PlayerWebView: NSViewRepresentable {
     let bridge: PlayerBridge
     let playerURL: URL?
@@ -460,7 +479,7 @@ struct PlayerWebView: NSViewRepresentable {
         config.preferences.isElementFullscreenEnabled = false
 
         let controller = WKUserContentController()
-        controller.add(bridge, name: "usPlayer")
+        controller.add(WeakScriptMessageHandler(target: bridge), name: "usPlayer")
         let directScript = WKUserScript(
             source: directSiteUserScriptSource,
             injectionTime: .atDocumentStart,

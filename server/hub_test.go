@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -170,6 +175,7 @@ func TestSyncVideoPlaybackChatAndReactions(t *testing.T) {
 		Type:   "playback",
 		Action: "seek",
 		Time:   45.0,
+		Seq:    pbPlay.Seq,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -182,6 +188,7 @@ func TestSyncVideoPlaybackChatAndReactions(t *testing.T) {
 		Type:   "playback",
 		Action: "pause",
 		Time:   45.0,
+		Seq:    pbSeek.Seq,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -890,6 +897,7 @@ func TestChatReplyEditReadAndLegacyReactionRemoval(t *testing.T) {
 	_ = readUntilType(t, c1, "state")
 	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
 	_ = readUntilType(t, c2, "state")
+	_ = readUntilType(t, c2, "users")
 	_ = readUntilType(t, c1, "users")
 
 	// 1. Send original message and reply to it
@@ -1132,5 +1140,440 @@ func TestHubChatStatePresence(t *testing.T) {
 	}
 	if updatedU1 == nil || updatedU1.Name != "depo2" || updatedU1.ChatOpen == nil || *updatedU1.ChatOpen {
 		t.Fatalf("expected preserved chatOpen=false after profile_update, got %+v", updatedU1)
+	}
+}
+
+func TestProfileUpdateCannotHijackUserIDAndPinEviction(t *testing.T) {
+	hub := NewHubWithConfig(HubConfig{
+		RateLimitBurst:  500,
+		RateLimitPerSec: 500,
+	})
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	defer c1.Close()
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	_ = readUntilType(t, c1, "state")
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
+	_ = readUntilType(t, c2, "state")
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_send", Text: "first pinned"})
+	m1 := readUntilType(t, c1, "chat_message")
+	_ = readUntilType(t, c2, "chat_message")
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_pin", MessageID: m1.Message.ID})
+	_ = readUntilType(t, c1, "chat_pin")
+	_ = readUntilType(t, c2, "chat_pin")
+
+	_ = c2.WriteJSON(IncomingMessage{Type: "profile_update", User: &UserProfile{ID: "u1", Name: "nina"}})
+	_ = readUntilType(t, c2, "users")
+	_ = c2.WriteJSON(IncomingMessage{Type: "chat_edit", MessageID: m1.Message.ID, Text: "hijacked"})
+	_ = c2.WriteJSON(IncomingMessage{Type: "chat_delete", MessageID: m1.Message.ID})
+
+	// Send one message from c1 to flush ordering before inspecting hub state
+	_ = c1.WriteJSON(IncomingMessage{Type: "chat_send", Text: "check"})
+	_ = readUntilType(t, c1, "chat_message")
+
+	hub.mu.RLock()
+	if len(hub.messages) < 2 || hub.messages[0].Text != "first pinned" {
+		hub.mu.RUnlock()
+		t.Fatalf("expected hijacked edit/delete to be blocked")
+	}
+	hub.mu.RUnlock()
+
+	for i := 0; i < maxChatHistory; i++ {
+		_ = c1.WriteJSON(IncomingMessage{Type: "chat_send", Text: "fill"})
+	}
+	unpin := readUntilType(t, c1, "chat_pin")
+	if unpin.MessageID != "" {
+		t.Fatalf("expected pinned message cleared after eviction, got %+v", unpin)
+	}
+}
+
+func TestChatSendAndReactConcurrentNoRace(t *testing.T) {
+	hub := NewHubWithConfig(HubConfig{
+		RateLimitBurst:  500,
+		RateLimitPerSec: 500,
+	})
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	defer c1.Close()
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	_ = readUntilType(t, c1, "state")
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
+	_ = readUntilType(t, c2, "state")
+
+	hub.mu.RLock()
+	var client1, client2 *Client
+	for c := range hub.clients {
+		if c.user.ID == "u1" {
+			client1 = c
+		} else if c.user.ID == "u2" {
+			client2 = c
+		}
+	}
+	hub.mu.RUnlock()
+	if client1 == nil || client2 == nil {
+		t.Fatalf("expected both clients registered in hub")
+	}
+
+	stopDrain := make(chan struct{})
+	var drainWG sync.WaitGroup
+	for _, conn := range []*websocket.Conn{c1, c2} {
+		drainWG.Add(1)
+		go func(w *websocket.Conn) {
+			defer drainWG.Done()
+			for {
+				select {
+				case <-stopDrain:
+					return
+				default:
+					_ = w.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+					if _, _, err := w.ReadMessage(); err != nil {
+						if ne, ok := err.(interface{ Timeout() bool }); ok && ne.Timeout() {
+							continue
+						}
+						return
+					}
+				}
+			}
+		}(conn)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			hub.handleChatSend(client1, fmt.Sprintf("msg-%d", i), "")
+		}
+	}()
+	for r := 0; r < 2; r++ {
+		go func(tag int) {
+			defer wg.Done()
+			for i := 0; i < 250; i++ {
+				hub.mu.RLock()
+				var id string
+				if len(hub.messages) > 0 {
+					id = hub.messages[len(hub.messages)-1].ID
+				}
+				hub.mu.RUnlock()
+				if id != "" {
+					hub.handleChatReact(client2, id, "🔥")
+					hub.handleChatReact(client2, id, "❤️")
+				}
+			}
+		}(r)
+	}
+	wg.Wait()
+	close(stopDrain)
+	drainWG.Wait()
+}
+
+func TestPlaybackValidationAndStaleZeroSeq(t *testing.T) {
+	// Case B (unit): sanitizeMediaTime bounds
+	const capSec = 7 * 86400.0
+	if got := sanitizeMediaTime(-5); got != 0 {
+		t.Fatalf("sanitizeMediaTime(-5) = %v, want 0", got)
+	}
+	if got := sanitizeMediaTime(math.NaN()); got != 0 {
+		t.Fatalf("sanitizeMediaTime(NaN) = %v, want 0", got)
+	}
+	if got := sanitizeMediaTime(math.Inf(1)); got != 0 {
+		t.Fatalf("sanitizeMediaTime(+Inf) = %v, want 0", got)
+	}
+	if got := sanitizeMediaTime(1e9); got != capSec {
+		t.Fatalf("sanitizeMediaTime(1e9) = %v, want %v", got, capSec)
+	}
+
+	hub := NewHubWithConfig(HubConfig{
+		RateLimitBurst:  500,
+		RateLimitPerSec: 500,
+	})
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	c1 := dialTestWS(t, ts.URL, "")
+	defer c1.Close()
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+
+	_ = c1.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u1", Name: "roma"}})
+	_ = readUntilType(t, c1, "state")
+	_ = c2.WriteJSON(IncomingMessage{Type: "hello", User: &UserProfile{ID: "u2", Name: "nina"}})
+	_ = readUntilType(t, c2, "state")
+	_ = readUntilType(t, c2, "users")
+	_ = readUntilType(t, c1, "users")
+
+	// Case A: empty room playback must be ignored
+	if err := c1.WriteJSON(IncomingMessage{Type: "playback", Action: "play", Time: 10.0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.WriteJSON(IncomingMessage{Type: "chat_send", Text: "sentinel-empty"}); err != nil {
+		t.Fatal(err)
+	}
+	msg := readNextMessage(t, c2)
+	if msg.Type != "chat_message" {
+		t.Fatalf("expected chat_message (empty-room playback ignored), got %+v", msg)
+	}
+	hub.mu.RLock()
+	seqAfterEmpty := hub.seq
+	hub.mu.RUnlock()
+	if seqAfterEmpty != 0 {
+		t.Fatalf("expected hub.seq == 0 after empty-room playback, got %d", seqAfterEmpty)
+	}
+
+	// Case D: fresh-room invariant — c1 loads video (seq=1), then c1 sends playback with seq=0 -> MUST be accepted
+	if err := c1.WriteJSON(IncomingMessage{Type: "video_load", Provider: "youtube", VideoID: "dQw4w9WgXcQ", StartTime: 5}); err != nil {
+		t.Fatal(err)
+	}
+	vl := readUntilType(t, c2, "video_load")
+	if vl.Seq != 1 {
+		t.Fatalf("expected video_load seq=1, got %d", vl.Seq)
+	}
+	if err := c1.WriteJSON(IncomingMessage{Type: "playback", Action: "play", Time: 99999999, Seq: 0}); err != nil {
+		t.Fatal(err)
+	}
+	pb := readUntilType(t, c2, "playback")
+	if pb.Seq != 2 || pb.Action != "play" || pb.Time != capSec {
+		t.Fatalf("expected accepted play seq=2 capped at %v, got %+v", capSec, pb)
+	}
+
+	// snapshotLocked elapsed time must also stay capped
+	hub.mu.RLock()
+	snap := hub.snapshotLocked(hub.collectUsersLocked())
+	hub.mu.RUnlock()
+	if snap.Time > capSec {
+		t.Fatalf("expected snapshotLocked time capped at %v, got %v", capSec, snap.Time)
+	}
+
+	// Case C: clientSeq == 0 && h.seq > 0 from non-mutator c2 is stale -> send correction without mutating room
+	if err := c2.WriteJSON(IncomingMessage{Type: "playback", Action: "pause", Time: 5.0, Seq: 0}); err != nil {
+		t.Fatal(err)
+	}
+	corr := readNextMessage(t, c2)
+	if corr.Type != "playback" || corr.Action != "play" || corr.Seq != 2 {
+		t.Fatalf("expected corrective playback (play, seq=2) for stale seq=0, got %+v", corr)
+	}
+	hub.mu.RLock()
+	stillPlaying := hub.playing
+	stillSeq := hub.seq
+	hub.mu.RUnlock()
+	if !stillPlaying || stillSeq != 2 {
+		t.Fatalf("expected room to stay playing at seq=2, got playing=%v seq=%d", stillPlaying, stillSeq)
+	}
+}
+
+func TestStateSnapshotSizeWithHeavyAvatar(t *testing.T) {
+	hub := NewHubWithConfig(HubConfig{
+		RateLimitBurst:  500,
+		RateLimitPerSec: 500,
+	})
+	ts := httptest.NewServer(newServerHandler(hub, ""))
+	defer ts.Close()
+
+	heavyAvatar := "data:image/jpeg;base64," + strings.Repeat("A", 200*1024)
+	c1 := dialTestWS(t, ts.URL, "")
+	defer c1.Close()
+
+	if err := c1.WriteJSON(IncomingMessage{
+		Type: "hello",
+		User: &UserProfile{ID: "u1", Name: "roma", Avatar: heavyAvatar},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = readUntilType(t, c1, "state")
+
+	hub.mu.RLock()
+	var client1 *Client
+	for c := range hub.clients {
+		if c.user.ID == "u1" {
+			client1 = c
+			break
+		}
+	}
+	hub.mu.RUnlock()
+	if client1 == nil {
+		t.Fatal("client1 not registered")
+	}
+
+	stopDrain1 := make(chan struct{})
+	drain1Done := make(chan struct{})
+	go func() {
+		defer close(drain1Done)
+		for {
+			select {
+			case <-stopDrain1:
+				return
+			default:
+				_ = c1.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+				if _, _, err := c1.ReadMessage(); err != nil {
+					if ne, ok := err.(interface{ Timeout() bool }); ok && ne.Timeout() {
+						continue
+					}
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(stopDrain1)
+		<-drain1Done
+	}()
+
+	for i := 0; i < maxChatHistory; i++ {
+		hub.handleChatSend(client1, fmt.Sprintf("hello %d", i), "")
+	}
+	for i := 0; i < maxQueueItems; i++ {
+		hub.handleQueueAdd(client1, IncomingMessage{
+			Type:     "queue_add",
+			Provider: "youtube",
+			VideoID:  "dQw4w9WgXcQ",
+			Title:    fmt.Sprintf("item %d", i),
+		})
+	}
+
+	c2 := dialTestWS(t, ts.URL, "")
+	defer c2.Close()
+	if err := c2.WriteJSON(IncomingMessage{
+		Type: "hello",
+		User: &UserProfile{ID: "u2", Name: "nina", Avatar: "🍿"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var rawState []byte
+	var parsed OutgoingMessage
+	for time.Now().Before(deadline) {
+		_ = c2.SetReadDeadline(deadline)
+		_, raw, err := c2.ReadMessage()
+		if err != nil {
+			t.Fatalf("read state failed: %v", err)
+		}
+		var out OutgoingMessage
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		if out.Type == "state" {
+			rawState = raw
+			parsed = out
+			break
+		}
+	}
+	if parsed.Room == nil {
+		t.Fatal("did not receive state snapshot")
+	}
+	if len(rawState) >= 512*1024 {
+		t.Fatalf("expected state snapshot < 512KB, got %d bytes", len(rawState))
+	}
+	foundHeavy := false
+	for _, u := range parsed.Room.Users {
+		if u.ID == "u1" && u.Avatar == heavyAvatar {
+			foundHeavy = true
+		}
+	}
+	if !foundHeavy {
+		t.Fatalf("expected heavy avatar preserved in room.users")
+	}
+	for i, m := range parsed.Room.Messages {
+		if m.User.Avatar != "" {
+			t.Fatalf("expected message[%d].user.avatar stripped, got len=%d", i, len(m.User.Avatar))
+		}
+	}
+	for i, q := range parsed.Room.Queue {
+		if q.AddedBy.Avatar != "" {
+			t.Fatalf("expected queue[%d].addedBy.avatar stripped, got len=%d", i, len(q.AddedBy.Avatar))
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestResolveMediaURLCachedFirstCtxCancelDoesNotBreakSecondCaller(t *testing.T) {
+	origTransport := vkHTTPClient.Transport
+	t.Cleanup(func() {
+		vkHTTPClient.Transport = origTransport
+	})
+
+	startedCh := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	vkHTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		select {
+		case startedCh <- struct{}{}:
+		default:
+		}
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-releaseCh:
+			body := `<a href="https://vkvideo.ru/video_ext.php?oid=-123&id=456&hash=abc12345def">embed</a>`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		}
+	})
+
+	cache := newResolveCache(time.Minute, 16)
+	rawURL := "https://vkvideo.ru/video-123_456"
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := resolveMediaURLCached(ctx1, rawURL, cache)
+		done1 <- err
+	}()
+
+	<-startedCh
+
+	type result struct {
+		media ResolvedMedia
+		err   error
+	}
+	done2 := make(chan result, 1)
+	go func() {
+		m, err := resolveMediaURLCached(context.Background(), rawURL, cache)
+		done2 <- result{media: m, err: err}
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancel1()
+	time.Sleep(25 * time.Millisecond)
+	close(releaseCh)
+
+	res2 := <-done2
+	<-done1
+
+	if res2.err != nil {
+		t.Fatalf("second caller failed: %v", res2.err)
+	}
+	if !strings.Contains(res2.media.EmbedURL, "hash=abc12345def") {
+		t.Fatalf("expected second caller to receive resolved vk hash, got %q", res2.media.EmbedURL)
+	}
+
+	cache.mu.RLock()
+	inflightLen := len(cache.inflight)
+	cache.mu.RUnlock()
+	if inflightLen != 0 {
+		t.Fatalf("expected cache.inflight empty, got %d", inflightLen)
+	}
+	if _, ok := cache.get(rawURL, time.Now()); !ok {
+		t.Fatalf("expected resolved vk media to be cached")
 	}
 }

@@ -54,10 +54,19 @@
     #error-close {
       background: transparent;
       border: 0;
-      color: rgba(255, 255, 255, 0.65);
+      color: rgba(255, 255, 255, 0.78);
       cursor: pointer;
       font-size: 14px;
-      padding: 2px 4px;
+      min-width: 28px;
+      min-height: 28px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #error-close:focus-visible {
+      outline: 2px solid #6c8cff;
+      outline-offset: 2px;
     }
     #empty {
       position: absolute;
@@ -82,7 +91,20 @@
     }
     .hint {
       font-size: 13px;
-      color: rgba(255, 255, 255, 0.45);
+      color: rgba(255, 255, 255, 0.72);
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      #error-banner {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+        background: #181a22;
+        border-color: rgba(255, 255, 255, 0.28);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #empty {
+        transition: none;
+      }
     }
   </style>
 </head>
@@ -93,9 +115,9 @@
       <div class="badge">us</div>
       <div class="hint">вставь ссылку на youtube, vk видео или прямой поток сверху</div>
     </div>
-    <div id="error-banner">
+    <div id="error-banner" role="alert" aria-live="polite">
       <span id="error-text"></span>
-      <button id="error-close" type="button">✕</button>
+      <button id="error-close" type="button" aria-label="закрыть ошибку">✕</button>
     </div>
   </div>
 
@@ -223,6 +245,7 @@
         let lastTickAt = 0;
         let lastEmittedState = -1;
         let pollTimer = null;
+        let ytPendingPlayback = null;
 
         function safeCurrentTime() {
           try {
@@ -246,7 +269,7 @@
         function startPolling() {
           if (pollTimer) clearInterval(pollTimer);
           pollTimer = setInterval(function () {
-            if (!player || !playerReady || !currentVideoId) return;
+            if (document.hidden || !player || !playerReady || !currentVideoId) return;
             const now = Date.now();
             const t = safeCurrentTime();
             const st = safePlayerState();
@@ -276,6 +299,7 @@
             ytPendingLoad = { media, startSeconds, shouldPlay };
             return;
           }
+          ytPendingPlayback = null;
           currentVideoId = videoId;
           setEmptyVisible(!videoId);
           showError("");
@@ -301,15 +325,26 @@
               events: {
                 onReady: function () {
                   playerReady = true;
-                  if (startSeconds && startSeconds > 0.5) {
-                    suppress(1200);
-                    player.seekTo(startSeconds, true);
+                  if (ytPendingPlayback) {
+                    const pb = ytPendingPlayback;
+                    ytPendingPlayback = null;
+                    let targetTime = Math.max(0, Number(pb.time) || 0);
+                    if (pb.action === "play" && pb.receivedAt > 0) {
+                      const elapsed = Math.min(Math.max((nowMs() - pb.receivedAt) / 1000, 0), 15);
+                      targetTime += elapsed;
+                    }
+                    applyPlayback(pb.action, targetTime);
+                  } else {
+                    if (startSeconds && startSeconds > 0.5) {
+                      suppress(1200);
+                      player.seekTo(startSeconds, true);
+                    }
+                    if (shouldPlay) {
+                      suppress(1200);
+                      player.playVideo();
+                    }
+                    lastTime = startSeconds || 0;
                   }
-                  if (shouldPlay) {
-                    suppress(1200);
-                    player.playVideo();
-                  }
-                  lastTime = startSeconds || 0;
                   lastTickAt = Date.now();
                   startPolling();
                   postNative({ type: "ready" });
@@ -364,7 +399,14 @@
         }
 
         function applyPlayback(action, time) {
-          if (!player || !playerReady) return;
+          if (!player || !playerReady) {
+            ytPendingPlayback = {
+              action: action,
+              time: Math.max(0, Number(time) || 0),
+              receivedAt: nowMs()
+            };
+            return;
+          }
           const target = Number(time) || 0;
           const cur = safeCurrentTime();
           markRemoteTarget(action, target);
@@ -440,6 +482,7 @@
         }
 
         function destroy() {
+          ytPendingPlayback = null;
           if (pollTimer) {
             clearInterval(pollTimer);
             pollTimer = null;
@@ -469,12 +512,15 @@
         const s = document.createElement("script");
         s.src = "https://vk.com/js/api/videoplayer.js";
         s.onload = function () {
+          vkApiLoading = false;
           const list = vkApiCallbacks.slice();
           vkApiCallbacks = [];
           list.forEach(function (fn) { try { fn(); } catch (_) {} });
         };
         s.onerror = function () {
           vkApiLoading = false;
+          vkApiCallbacks = [];
+          if (s.parentNode) s.parentNode.removeChild(s);
           showError("не удалось загрузить api vk видео");
         };
         document.head.appendChild(s);
@@ -705,6 +751,25 @@
         let seekDebounceTimer = null;
         let pauseDebounceTimer = null;
         let lastProgressSentAt = 0;
+        let programmaticSeek = null;
+        let programmaticSeekGraceUntil = 0;
+        let lastProgrammaticSeekTarget = 0;
+        let lastHardSeekAt = 0;
+
+        function seekVideoProgrammatically(targetTime) {
+          if (!video) return;
+          const raw = Math.max(0, Number(targetTime) || 0);
+          const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+          const t = Math.min(dur, raw);
+          const now = nowMs();
+          lastProgrammaticSeekTarget = t;
+          try { video.currentTime = t; } catch (_) {}
+          programmaticSeek = {
+            target: t,
+            startedAt: now,
+            expiresAt: now + (video.seeking ? 3500 : 450)
+          };
+        }
 
         function resetPlaybackRate() {
           if (rateResetTimer) {
@@ -744,11 +809,20 @@
           ready = false;
           isBuffering = false;
           lastProgressSentAt = 0;
+          programmaticSeek = null;
+          programmaticSeekGraceUntil = 0;
+          lastProgrammaticSeekTarget = 0;
+          lastHardSeekAt = 0;
 
           const container = resetPlayerContainer();
           if (!container) return;
 
           video = document.createElement("video");
+          if (/\.m3u8(?:$|[?#])/i.test(url) && !video.canPlayType("application/vnd.apple.mpegurl") && !video.canPlayType("application/x-mpegURL")) {
+            showError("этот браузер не поддерживает HLS (.m3u8) напрямую — открой в Safari или используй .mp4/.webm");
+            postNative({ type: "error", code: -3 });
+            return;
+          }
           video.controls = true;
           video.playsInline = true;
           video.preload = "auto";
@@ -759,7 +833,7 @@
             ready = true;
             if (startSeconds && startSeconds > 0.5) {
               suppress(1100);
-              try { video.currentTime = startSeconds; } catch (_) {}
+              seekVideoProgrammatically(startSeconds);
             }
             if (shouldPlay) {
               suppress(1100);
@@ -834,15 +908,39 @@
           video.addEventListener("seeked", function () {
             lastProgressSentAt = 0;
             emitProgress(false);
+            const now = nowMs();
+            const cur = video.currentTime || 0;
+            if (programmaticSeek) {
+              if (now <= programmaticSeek.expiresAt && Math.abs(cur - programmaticSeek.target) < 4.0) {
+                programmaticSeek = null;
+                programmaticSeekGraceUntil = Math.max(programmaticSeekGraceUntil, now + 450);
+                if (seekDebounceTimer) {
+                  clearTimeout(seekDebounceTimer);
+                  seekDebounceTimer = null;
+                }
+                return;
+              }
+              if (now > programmaticSeek.expiresAt) {
+                programmaticSeek = null;
+              }
+            }
+            if (now < programmaticSeekGraceUntil && Math.abs(cur - lastProgrammaticSeekTarget) < 3.0) {
+              if (seekDebounceTimer) {
+                clearTimeout(seekDebounceTimer);
+                seekDebounceTimer = null;
+              }
+              return;
+            }
             if (isSuppressed()) return;
             if (seekDebounceTimer) clearTimeout(seekDebounceTimer);
             seekDebounceTimer = setTimeout(function () {
               seekDebounceTimer = null;
-              if (!video || isSuppressed()) return;
+              if (!video || video.seeking || isSuppressed()) return;
               const t = video.currentTime || 0;
+              if (nowMs() < programmaticSeekGraceUntil && Math.abs(t - lastProgrammaticSeekTarget) < 3.0) return;
               if (isEchoEvent("seek", t)) return;
               postNative({ type: "playback", action: "seek", time: t });
-            }, 40);
+            }, 120);
           });
 
           video.addEventListener("error", function () {
@@ -859,20 +957,20 @@
           }
           resetPlaybackRate();
           markRemoteTarget(action, target);
-          suppress(300);
+          suppress(450);
           const cur = video.currentTime || 0;
           if (action === "seek") {
             if (Math.abs(cur - target) > 0.15) {
-              video.currentTime = target;
+              seekVideoProgrammatically(target);
             }
           } else if (action === "play") {
             if (Math.abs(cur - target) > 0.15) {
-              video.currentTime = target;
+              seekVideoProgrammatically(target);
             }
             video.play().catch(function () {});
           } else if (action === "pause") {
             if (Math.abs(cur - target) > 0.15) {
-              video.currentTime = target;
+              seekVideoProgrammatically(target);
             }
             video.pause();
           }
@@ -880,7 +978,7 @@
 
         function syncDrift(expectedTime, shouldPlay, forceStateSync) {
           if (!video || !ready || isSuppressed()) return;
-          if (isBuffering || video.readyState < 2) {
+          if (isBuffering || video.seeking || video.readyState < 2) {
             resetPlaybackRate();
             postNative({ type: "sync_status", mode: "buffering", drift: 0, rate: 1 });
             return;
@@ -893,18 +991,18 @@
           if (shouldPlay && video.paused) {
             resetPlaybackRate();
             markRemoteTarget("play", target);
-            suppress(300);
+            suppress(450);
             if (absDrift > 0.2) {
-              try { video.currentTime = target; } catch (_) {}
+              seekVideoProgrammatically(target);
             }
             video.play().catch(function () {});
           } else if (!shouldPlay && !video.paused) {
             resetPlaybackRate();
             markRemoteTarget("pause", target);
-            suppress(300);
+            suppress(450);
             video.pause();
             if (absDrift > 0.15) {
-              try { video.currentTime = target; } catch (_) {}
+              seekVideoProgrammatically(target);
             }
             postNative({ type: "sync_status", mode: "synced", drift: 0, rate: 1 });
             return;
@@ -918,8 +1016,8 @@
             resetPlaybackRate();
             if (absDrift > 0.15) {
               markRemoteTarget("seek", target);
-              suppress(300);
-              try { video.currentTime = target; } catch (_) {}
+              suppress(450);
+              seekVideoProgrammatically(target);
               postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
             } else {
               postNative({ type: "sync_status", mode: "synced", drift: drift, rate: 1 });
@@ -940,16 +1038,27 @@
             }, catchupMs);
             postNative({ type: "sync_status", mode: "catching_up", drift: drift, rate: rate });
           } else {
+            const now = nowMs();
+            if (!forceStateSync && (now - lastHardSeekAt) < 2000 && absDrift < 2.5) {
+              resetPlaybackRate();
+              postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
+              return;
+            }
+            lastHardSeekAt = now;
             resetPlaybackRate();
             markRemoteTarget("seek", target);
-            suppress(300);
-            try { video.currentTime = target; } catch (_) {}
+            suppress(450);
+            seekVideoProgrammatically(target);
             postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
           }
         }
 
         function destroy() {
           resetPlaybackRate();
+          programmaticSeek = null;
+          programmaticSeekGraceUntil = 0;
+          lastProgrammaticSeekTarget = 0;
+          lastHardSeekAt = 0;
           if (seekDebounceTimer) { clearTimeout(seekDebounceTimer); seekDebounceTimer = null; }
           if (pauseDebounceTimer) { clearTimeout(pauseDebounceTimer); pauseDebounceTimer = null; }
           if (video) {
@@ -1030,7 +1139,17 @@
 
       const tag = document.createElement("script");
       tag.src = "https://www.youtube.com/iframe_api";
+      tag.onerror = function () {
+        if (ytPendingLoad) {
+          showError("не удалось загрузить youtube player — проверь сеть или блокировщик");
+        }
+      };
       document.head.appendChild(tag);
+      setTimeout(function () {
+        if (!ytApiReady && ytPendingLoad) {
+          showError("youtube player не отвечает — проверь сеть или vpn");
+        }
+      }, 10000);
     })();
   </script>
 </body>

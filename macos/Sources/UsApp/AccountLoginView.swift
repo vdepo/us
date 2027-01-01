@@ -182,6 +182,7 @@ struct AccountLoginSheet: View {
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("уменьшить масштаб")
                     .help("уменьшить масштаб")
 
                     Button {
@@ -192,6 +193,7 @@ struct AccountLoginSheet: View {
                             .frame(minWidth: 38, minHeight: 24)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("сбросить масштаб")
                     .help("сбросить масштаб")
 
                     Button {
@@ -202,6 +204,7 @@ struct AccountLoginSheet: View {
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("увеличить масштаб")
                     .help("увеличить масштаб")
                 }
                 .foregroundStyle(palette.foreground.opacity(0.85))
