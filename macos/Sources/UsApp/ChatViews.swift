@@ -624,34 +624,34 @@ private struct OptionalShadowModifier: ViewModifier {
     }
 }
 
-private struct ChatTimecodePillButton: View {
+private struct ChatTimecodeButton: View {
     let store: RoomStore
     let palette: AppPalette
     let onInsert: (String) -> Void
+
+    @State private var isHovering = false
 
     var body: some View {
         let tc = store.formattedCurrentTimecode()
         Button {
             onInsert(tc)
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "clock")
-                    .font(.system(size: 10, weight: .medium))
-                Text(tc)
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-            }
-            .foregroundStyle(palette.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3.5)
-            .background(
-                Capsule()
-                    .fill(palette.surfaceMuted)
-            )
-            .contentShape(Capsule())
+            Image(systemName: "clock")
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(isHovering ? palette.foreground : palette.secondary)
+                .frame(width: 26, height: 26)
+                .background(
+                    Circle()
+                        .fill(isHovering ? palette.surfaceMuted : Color.clear)
+                )
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help("вставить текущий таймкод \(tc) (⌘T)")
-        .accessibilityLabel("вставить текущий таймкод")
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .help("вставить таймкод \(tc) (⌘T)")
+        .accessibilityLabel("вставить текущий таймкод \(tc)")
     }
 }
 
@@ -752,17 +752,6 @@ private struct ChatComposerInputBar: View {
                 .help("эмодзи")
                 .accessibilityLabel("выбрать эмодзи")
 
-                if store.hasActiveMedia {
-                    ChatTimecodePillButton(store: store, palette: palette) { tc in
-                        if store.chatDraftText.isEmpty || store.chatDraftText.last?.isWhitespace == true {
-                            store.chatDraftText += tc + " "
-                        } else {
-                            store.chatDraftText += " " + tc + " "
-                        }
-                        isDraftFocused.wrappedValue = true
-                    }
-                }
-
                 TextField(
                     store.chatEditingMessage != nil ? "изменить сообщение..." : "написать сообщение...",
                     text: $store.chatDraftText,
@@ -812,6 +801,17 @@ private struct ChatComposerInputBar: View {
                         )
                         .fixedSize()
                         .padding(.bottom, 5)
+                }
+
+                if store.hasActiveMedia {
+                    ChatTimecodeButton(store: store, palette: palette) { tc in
+                        if store.chatDraftText.isEmpty || store.chatDraftText.last?.isWhitespace == true {
+                            store.chatDraftText += tc + " "
+                        } else {
+                            store.chatDraftText += " " + tc + " "
+                        }
+                        isDraftFocused.wrappedValue = true
+                    }
                 }
 
                 Button {
