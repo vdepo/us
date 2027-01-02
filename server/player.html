@@ -123,10 +123,24 @@
 
   <script>
     (function () {
+      const SYNC_DEADZONE_SEC = 0.75;
+      const SYNC_CATCHUP_EXIT_SEC = 0.25;
+      const SYNC_PAUSED_DEADZONE_SEC = 0.35;
+      const SYNC_HARD_SEEK_SEC = 2.5;
+      const SYNC_FORCE_SEEK_SEC = 1.5;
+      const SYNC_HARD_SEEK_COOLDOWN_MS = 6000;
+      const SYNC_REMOTE_GRACE_MS = 2500;
+      const SYNC_CATCHUP_MIN_DELTA = 0.03;
+      const SYNC_CATCHUP_MAX_DELTA = 0.05;
+      const SYNC_SUPPRESS_SEEK_MS = 1200;
+      const SYNC_SUPPRESS_STATE_MS = 900;
+
       let activeProvider = "";
       let activeAdapter = null;
       let suppressUntil = 0;
       let lastRemoteTarget = null;
+      let lastRemoteApplyAt = 0;
+      let programmaticSyncDepth = 0;
 
       // YouTube shared state
       let ytApiReady = false;
@@ -159,34 +173,54 @@
       }
 
       function isSuppressed() {
-        return nowMs() < suppressUntil;
+        return programmaticSyncDepth > 0 || nowMs() < suppressUntil;
       }
 
       function suppress(ms) {
-        const until = nowMs() + (ms || 300);
+        const until = nowMs() + (ms || SYNC_SUPPRESS_STATE_MS);
         if (until > suppressUntil) suppressUntil = until;
       }
 
-      function markRemoteTarget(action, time) {
+      function withProgrammaticSync(fn) {
+        programmaticSyncDepth += 1;
+        try {
+          return fn();
+        } finally {
+          programmaticSyncDepth = Math.max(0, programmaticSyncDepth - 1);
+        }
+      }
+
+      function markRemoteTarget(action, time, origin) {
         lastRemoteTarget = {
           action: action,
           time: Number(time) || 0,
-          at: nowMs()
+          at: nowMs(),
+          origin: origin || "remote"
         };
       }
 
       function isEchoEvent(action, time) {
+        if (programmaticSyncDepth > 0) return true;
         if (!lastRemoteTarget) return false;
         const age = nowMs() - lastRemoteTarget.at;
-        if (age > 550) return false;
-        if (lastRemoteTarget.action !== action) return false;
-        return Math.abs((Number(time) || 0) - lastRemoteTarget.time) < 0.9;
+        if (age > 1600) return false;
+        const t = Number(time) || 0;
+        if (lastRemoteTarget.action === action) {
+          return Math.abs(t - lastRemoteTarget.time) < 2.0;
+        }
+        if (lastRemoteTarget.action === "seek" && (action === "play" || action === "pause")) {
+          return Math.abs(t - lastRemoteTarget.time) < 3.5;
+        }
+        return false;
       }
 
       function computeCatchupRate(drift) {
         const abs = Math.abs(drift);
-        const delta = Math.min(0.18, Math.max(0.05, abs * 0.25));
-        return drift >= 0 ? (1.0 + delta) : (1.0 - delta);
+        const span = Math.max(0.1, SYNC_HARD_SEEK_SEC - SYNC_DEADZONE_SEC);
+        const ratio = Math.min(1, Math.max(0, (abs - SYNC_DEADZONE_SEC) / span));
+        const delta = SYNC_CATCHUP_MIN_DELTA + ratio * (SYNC_CATCHUP_MAX_DELTA - SYNC_CATCHUP_MIN_DELTA);
+        const rounded = Math.round(delta * 100) / 100;
+        return drift >= 0 ? (1.0 + rounded) : (1.0 - rounded);
       }
 
       function setEmptyVisible(visible) {
@@ -398,6 +432,8 @@
           }
         }
 
+        let lastHardSeekAt = 0;
+
         function applyPlayback(action, time) {
           if (!player || !playerReady) {
             ytPendingPlayback = {
@@ -409,34 +445,41 @@
           }
           const target = Number(time) || 0;
           const cur = safeCurrentTime();
-          markRemoteTarget(action, target);
-          suppress(1000);
+          lastRemoteApplyAt = nowMs();
+          markRemoteTarget(action, target, "remote");
+          suppress(SYNC_SUPPRESS_SEEK_MS);
 
-          if (action === "seek") {
-            if (Math.abs(cur - target) > 0.35) {
-              player.seekTo(target, true);
-              lastTime = target;
+          withProgrammaticSync(function () {
+            if (action === "seek") {
+              if (Math.abs(cur - target) > SYNC_PAUSED_DEADZONE_SEC) {
+                player.seekTo(target, true);
+                lastTime = target;
+              }
+            } else if (action === "play") {
+              if (Math.abs(cur - target) > 0.6) {
+                player.seekTo(target, true);
+                lastTime = target;
+              }
+              lastEmittedState = YT.PlayerState.PLAYING;
+              player.playVideo();
+            } else if (action === "pause") {
+              if (Math.abs(cur - target) > SYNC_PAUSED_DEADZONE_SEC) {
+                player.seekTo(target, true);
+                lastTime = target;
+              }
+              lastEmittedState = YT.PlayerState.PAUSED;
+              player.pauseVideo();
             }
-          } else if (action === "play") {
-            if (Math.abs(cur - target) > 0.6) {
-              player.seekTo(target, true);
-              lastTime = target;
-            }
-            lastEmittedState = YT.PlayerState.PLAYING;
-            player.playVideo();
-          } else if (action === "pause") {
-            if (Math.abs(cur - target) > 0.6) {
-              player.seekTo(target, true);
-              lastTime = target;
-            }
-            lastEmittedState = YT.PlayerState.PAUSED;
-            player.pauseVideo();
-          }
+          });
           lastTickAt = Date.now();
         }
 
         function syncDrift(expectedTime, shouldPlay, forceStateSync) {
           if (!player || !playerReady || !currentVideoId || isSuppressed()) return;
+          const now = nowMs();
+          if (!forceStateSync && lastRemoteApplyAt > 0 && (now - lastRemoteApplyAt) < SYNC_REMOTE_GRACE_MS) {
+            return;
+          }
           const st = safePlayerState();
           if (st === YT.PlayerState.BUFFERING) {
             postNative({ type: "sync_status", mode: "buffering", drift: 0, rate: 1 });
@@ -446,33 +489,64 @@
           const cur = safeCurrentTime();
           const drift = target - cur;
           const absDrift = Math.abs(drift);
+          const hardSeekThreshold = forceStateSync ? SYNC_FORCE_SEEK_SEC : SYNC_HARD_SEEK_SEC;
 
           if ((forceStateSync || shouldPlay) && shouldPlay && st !== YT.PlayerState.PLAYING) {
-            markRemoteTarget("play", target);
-            suppress(1000);
-            if (absDrift > 1.8) {
-              player.seekTo(target, true);
-              lastTime = target;
-            }
-            lastEmittedState = YT.PlayerState.PLAYING;
-            player.playVideo();
+            lastRemoteApplyAt = now;
+            markRemoteTarget("play", target, "drift");
+            suppress(SYNC_SUPPRESS_SEEK_MS);
+            withProgrammaticSync(function () {
+              if (absDrift > hardSeekThreshold) {
+                lastHardSeekAt = now;
+                player.seekTo(target, true);
+                lastTime = target;
+              }
+              lastEmittedState = YT.PlayerState.PLAYING;
+              player.playVideo();
+            });
+            return;
           } else if ((forceStateSync || !shouldPlay) && !shouldPlay && st === YT.PlayerState.PLAYING) {
-            markRemoteTarget("pause", target);
-            suppress(1000);
-            player.pauseVideo();
-            lastEmittedState = YT.PlayerState.PAUSED;
-            if (absDrift > 0.35) {
-              player.seekTo(target, true);
-              lastTime = target;
-            }
+            lastRemoteApplyAt = now;
+            markRemoteTarget("pause", target, "drift");
+            suppress(SYNC_SUPPRESS_SEEK_MS);
+            withProgrammaticSync(function () {
+              player.pauseVideo();
+              lastEmittedState = YT.PlayerState.PAUSED;
+              if (absDrift > SYNC_PAUSED_DEADZONE_SEC) {
+                player.seekTo(target, true);
+                lastTime = target;
+              }
+            });
             postNative({ type: "sync_status", mode: "synced", drift: 0, rate: 1 });
             return;
           }
 
-          if (absDrift > 1.8 || (!shouldPlay && absDrift > 0.35)) {
-            markRemoteTarget("seek", target);
-            suppress(1000);
-            player.seekTo(target, true);
+          if (!shouldPlay) {
+            if (absDrift > SYNC_PAUSED_DEADZONE_SEC &&
+                (forceStateSync || (now - lastHardSeekAt) >= SYNC_HARD_SEEK_COOLDOWN_MS)) {
+              lastHardSeekAt = now;
+              markRemoteTarget("seek", target, "drift");
+              suppress(SYNC_SUPPRESS_SEEK_MS);
+              withProgrammaticSync(function () {
+                player.seekTo(target, true);
+              });
+              lastTime = target;
+              lastTickAt = Date.now();
+              postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
+            } else {
+              postNative({ type: "sync_status", mode: "synced", drift: drift, rate: 1 });
+            }
+            return;
+          }
+
+          if (absDrift > hardSeekThreshold &&
+              (forceStateSync || (now - lastHardSeekAt) >= SYNC_HARD_SEEK_COOLDOWN_MS || absDrift >= 8.0)) {
+            lastHardSeekAt = now;
+            markRemoteTarget("seek", target, "drift");
+            suppress(SYNC_SUPPRESS_SEEK_MS);
+            withProgrammaticSync(function () {
+              player.seekTo(target, true);
+            });
             lastTime = target;
             lastTickAt = Date.now();
             postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
@@ -653,75 +727,115 @@
           });
         }
 
+        let vkLastHardSeekAt = 0;
+
         function applyPlayback(action, time) {
           const target = Number(time) || 0;
           if (!vkPlayer || !ready) {
             pendingPlayback = { action, time: target };
             return;
           }
-          markRemoteTarget(action, target);
-          suppress(1200);
-          try {
-            if (action === "seek") {
-              if (Math.abs(currentTime - target) > 0.35) {
-                vkPlayer.seek(target);
-                currentTime = target;
-                lastTime = target;
+          lastRemoteApplyAt = nowMs();
+          markRemoteTarget(action, target, "remote");
+          suppress(SYNC_SUPPRESS_SEEK_MS);
+          withProgrammaticSync(function () {
+            try {
+              if (action === "seek") {
+                if (Math.abs(currentTime - target) > SYNC_PAUSED_DEADZONE_SEC) {
+                  vkPlayer.seek(target);
+                  currentTime = target;
+                  lastTime = target;
+                }
+              } else if (action === "play") {
+                if (Math.abs(currentTime - target) > 0.6) {
+                  vkPlayer.seek(target);
+                  currentTime = target;
+                  lastTime = target;
+                }
+                isPlaying = true;
+                vkPlayer.play();
+              } else if (action === "pause") {
+                if (Math.abs(currentTime - target) > SYNC_PAUSED_DEADZONE_SEC) {
+                  vkPlayer.seek(target);
+                  currentTime = target;
+                  lastTime = target;
+                }
+                isPlaying = false;
+                vkPlayer.pause();
               }
-            } else if (action === "play") {
-              if (Math.abs(currentTime - target) > 0.6) {
-                vkPlayer.seek(target);
-                currentTime = target;
-                lastTime = target;
-              }
-              isPlaying = true;
-              vkPlayer.play();
-            } else if (action === "pause") {
-              if (Math.abs(currentTime - target) > 0.6) {
-                vkPlayer.seek(target);
-                currentTime = target;
-                lastTime = target;
-              }
-              isPlaying = false;
-              vkPlayer.pause();
-            }
-          } catch (_) {}
+            } catch (_) {}
+          });
           lastTickAt = Date.now();
         }
 
         function syncDrift(expectedTime, shouldPlay, forceStateSync) {
           if (!vkPlayer || !ready || isSuppressed()) return;
+          const now = nowMs();
+          if (!forceStateSync && lastRemoteApplyAt > 0 && (now - lastRemoteApplyAt) < SYNC_REMOTE_GRACE_MS) {
+            return;
+          }
           const target = Math.max(0, Number(expectedTime) || 0);
           const drift = target - currentTime;
           const absDrift = Math.abs(drift);
+          const hardSeekThreshold = forceStateSync ? SYNC_FORCE_SEEK_SEC : SYNC_HARD_SEEK_SEC;
           try {
             if (shouldPlay && !isPlaying) {
-              markRemoteTarget("play", target);
-              suppress(1100);
-              if (absDrift > 1.8) {
-                vkPlayer.seek(target);
-                currentTime = target;
-                lastTime = target;
-              }
-              isPlaying = true;
-              vkPlayer.play();
+              lastRemoteApplyAt = now;
+              markRemoteTarget("play", target, "drift");
+              suppress(SYNC_SUPPRESS_SEEK_MS);
+              withProgrammaticSync(function () {
+                if (absDrift > hardSeekThreshold) {
+                  vkLastHardSeekAt = now;
+                  vkPlayer.seek(target);
+                  currentTime = target;
+                  lastTime = target;
+                }
+                isPlaying = true;
+                vkPlayer.play();
+              });
+              return;
             } else if (!shouldPlay && isPlaying) {
-              markRemoteTarget("pause", target);
-              suppress(1100);
-              isPlaying = false;
-              vkPlayer.pause();
-              if (absDrift > 0.35) {
-                vkPlayer.seek(target);
-                currentTime = target;
-                lastTime = target;
-              }
+              lastRemoteApplyAt = now;
+              markRemoteTarget("pause", target, "drift");
+              suppress(SYNC_SUPPRESS_SEEK_MS);
+              withProgrammaticSync(function () {
+                isPlaying = false;
+                vkPlayer.pause();
+                if (absDrift > SYNC_PAUSED_DEADZONE_SEC) {
+                  vkPlayer.seek(target);
+                  currentTime = target;
+                  lastTime = target;
+                }
+              });
               postNative({ type: "sync_status", mode: "synced", drift: 0, rate: 1 });
               return;
             }
-            if (absDrift > 1.8 || (!shouldPlay && absDrift > 0.35)) {
-              markRemoteTarget("seek", target);
-              suppress(1100);
-              vkPlayer.seek(target);
+            if (!shouldPlay) {
+              if (absDrift > SYNC_PAUSED_DEADZONE_SEC &&
+                  (forceStateSync || (now - vkLastHardSeekAt) >= SYNC_HARD_SEEK_COOLDOWN_MS)) {
+                vkLastHardSeekAt = now;
+                markRemoteTarget("seek", target, "drift");
+                suppress(SYNC_SUPPRESS_SEEK_MS);
+                withProgrammaticSync(function () {
+                  vkPlayer.seek(target);
+                });
+                currentTime = target;
+                lastTime = target;
+                lastTickAt = Date.now();
+                postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
+              } else {
+                postNative({ type: "sync_status", mode: "synced", drift: drift, rate: 1 });
+              }
+              return;
+            }
+            if (absDrift > hardSeekThreshold &&
+                (forceStateSync || (now - vkLastHardSeekAt) >= SYNC_HARD_SEEK_COOLDOWN_MS || absDrift >= 8.0)) {
+              vkLastHardSeekAt = now;
+              markRemoteTarget("seek", target, "drift");
+              suppress(SYNC_SUPPRESS_SEEK_MS);
+              withProgrammaticSync(function () {
+                vkPlayer.seek(target);
+              });
               currentTime = target;
               lastTime = target;
               lastTickAt = Date.now();
@@ -755,6 +869,8 @@
         let programmaticSeekGraceUntil = 0;
         let lastProgrammaticSeekTarget = 0;
         let lastHardSeekAt = 0;
+        let catchupStart = null;
+        let rateCatchupDisabledUntil = 0;
 
         function seekVideoProgrammatically(targetTime) {
           if (!video) return;
@@ -763,15 +879,20 @@
           const t = Math.min(dur, raw);
           const now = nowMs();
           lastProgrammaticSeekTarget = t;
-          try { video.currentTime = t; } catch (_) {}
+          suppress(SYNC_SUPPRESS_SEEK_MS);
+          withProgrammaticSync(function () {
+            try { video.currentTime = t; } catch (_) {}
+          });
           programmaticSeek = {
             target: t,
             startedAt: now,
-            expiresAt: now + (video.seeking ? 3500 : 450)
+            expiresAt: now + (video.seeking ? 4500 : 1200)
           };
+          programmaticSeekGraceUntil = Math.max(programmaticSeekGraceUntil, now + 900);
         }
 
         function resetPlaybackRate() {
+          catchupStart = null;
           if (rateResetTimer) {
             clearTimeout(rateResetTimer);
             rateResetTimer = null;
@@ -877,10 +998,17 @@
             emitProgress(true);
           });
 
+          function isProgrammaticSeekEcho(t) {
+            const now = nowMs();
+            if (programmaticSeek && now <= programmaticSeek.expiresAt) return true;
+            return now < programmaticSeekGraceUntil && Math.abs((Number(t) || 0) - lastProgrammaticSeekTarget) < 3.5;
+          }
+
           video.addEventListener("play", function () {
             if (pauseDebounceTimer) { clearTimeout(pauseDebounceTimer); pauseDebounceTimer = null; }
             const t = video.currentTime || 0;
-            if (isSuppressed() || isEchoEvent("play", t)) return;
+            if (isSuppressed() || isProgrammaticSeekEcho(t) || isEchoEvent("play", t)) return;
+            lastRemoteApplyAt = 0;
             postNative({ type: "playback", action: "play", time: t });
           });
 
@@ -890,18 +1018,20 @@
             emitProgress(false);
             if (isSuppressed() || video.seeking || video.ended) return;
             const t = video.currentTime || 0;
-            if (isEchoEvent("pause", t)) return;
+            if (isProgrammaticSeekEcho(t) || isEchoEvent("pause", t)) return;
             if (isBuffering || video.readyState < 2) {
               if (pauseDebounceTimer) clearTimeout(pauseDebounceTimer);
               pauseDebounceTimer = setTimeout(function () {
                 pauseDebounceTimer = null;
                 if (!video || !video.paused || video.seeking || video.ended || isSuppressed()) return;
                 const ct = video.currentTime || 0;
-                if (isEchoEvent("pause", ct)) return;
+                if (isProgrammaticSeekEcho(ct) || isEchoEvent("pause", ct)) return;
+                lastRemoteApplyAt = 0;
                 postNative({ type: "playback", action: "pause", time: ct });
               }, 120);
               return;
             }
+            lastRemoteApplyAt = 0;
             postNative({ type: "playback", action: "pause", time: t });
           });
 
@@ -911,9 +1041,9 @@
             const now = nowMs();
             const cur = video.currentTime || 0;
             if (programmaticSeek) {
-              if (now <= programmaticSeek.expiresAt && Math.abs(cur - programmaticSeek.target) < 4.0) {
+              if (now <= programmaticSeek.expiresAt && Math.abs(cur - programmaticSeek.target) < 4.5) {
                 programmaticSeek = null;
-                programmaticSeekGraceUntil = Math.max(programmaticSeekGraceUntil, now + 450);
+                programmaticSeekGraceUntil = Math.max(programmaticSeekGraceUntil, now + 650);
                 if (seekDebounceTimer) {
                   clearTimeout(seekDebounceTimer);
                   seekDebounceTimer = null;
@@ -924,7 +1054,7 @@
                 programmaticSeek = null;
               }
             }
-            if (now < programmaticSeekGraceUntil && Math.abs(cur - lastProgrammaticSeekTarget) < 3.0) {
+            if (now < programmaticSeekGraceUntil && Math.abs(cur - lastProgrammaticSeekTarget) < 3.5) {
               if (seekDebounceTimer) {
                 clearTimeout(seekDebounceTimer);
                 seekDebounceTimer = null;
@@ -937,8 +1067,9 @@
               seekDebounceTimer = null;
               if (!video || video.seeking || isSuppressed()) return;
               const t = video.currentTime || 0;
-              if (nowMs() < programmaticSeekGraceUntil && Math.abs(t - lastProgrammaticSeekTarget) < 3.0) return;
+              if (nowMs() < programmaticSeekGraceUntil && Math.abs(t - lastProgrammaticSeekTarget) < 3.5) return;
               if (isEchoEvent("seek", t)) return;
+              lastRemoteApplyAt = 0;
               postNative({ type: "playback", action: "seek", time: t });
             }, 120);
           });
@@ -956,28 +1087,35 @@
             return;
           }
           resetPlaybackRate();
-          markRemoteTarget(action, target);
-          suppress(450);
+          lastRemoteApplyAt = nowMs();
+          markRemoteTarget(action, target, "remote");
+          suppress(action === "seek" ? SYNC_SUPPRESS_SEEK_MS : SYNC_SUPPRESS_STATE_MS);
           const cur = video.currentTime || 0;
-          if (action === "seek") {
-            if (Math.abs(cur - target) > 0.15) {
-              seekVideoProgrammatically(target);
+          withProgrammaticSync(function () {
+            if (action === "seek") {
+              if (Math.abs(cur - target) > SYNC_PAUSED_DEADZONE_SEC) {
+                seekVideoProgrammatically(target);
+              }
+            } else if (action === "play") {
+              if (Math.abs(cur - target) > 0.6) {
+                seekVideoProgrammatically(target);
+              }
+              video.play().catch(function () {});
+            } else if (action === "pause") {
+              if (Math.abs(cur - target) > SYNC_PAUSED_DEADZONE_SEC) {
+                seekVideoProgrammatically(target);
+              }
+              video.pause();
             }
-          } else if (action === "play") {
-            if (Math.abs(cur - target) > 0.15) {
-              seekVideoProgrammatically(target);
-            }
-            video.play().catch(function () {});
-          } else if (action === "pause") {
-            if (Math.abs(cur - target) > 0.15) {
-              seekVideoProgrammatically(target);
-            }
-            video.pause();
-          }
+          });
         }
 
         function syncDrift(expectedTime, shouldPlay, forceStateSync) {
           if (!video || !ready || isSuppressed()) return;
+          const now = nowMs();
+          if (!forceStateSync && lastRemoteApplyAt > 0 && (now - lastRemoteApplyAt) < SYNC_REMOTE_GRACE_MS) {
+            return;
+          }
           if (isBuffering || video.seeking || video.readyState < 2) {
             resetPlaybackRate();
             postNative({ type: "sync_status", mode: "buffering", drift: 0, rate: 1 });
@@ -987,23 +1125,32 @@
           let cur = video.currentTime || 0;
           let drift = target - cur;
           let absDrift = Math.abs(drift);
+          const hardSeekThreshold = forceStateSync ? SYNC_FORCE_SEEK_SEC : SYNC_HARD_SEEK_SEC;
 
           if (shouldPlay && video.paused) {
             resetPlaybackRate();
-            markRemoteTarget("play", target);
-            suppress(450);
-            if (absDrift > 0.2) {
-              seekVideoProgrammatically(target);
-            }
-            video.play().catch(function () {});
+            lastRemoteApplyAt = now;
+            markRemoteTarget("play", target, "drift");
+            suppress(SYNC_SUPPRESS_STATE_MS);
+            withProgrammaticSync(function () {
+              if (absDrift > hardSeekThreshold) {
+                lastHardSeekAt = now;
+                seekVideoProgrammatically(target);
+              }
+              video.play().catch(function () {});
+            });
+            return;
           } else if (!shouldPlay && !video.paused) {
             resetPlaybackRate();
-            markRemoteTarget("pause", target);
-            suppress(450);
-            video.pause();
-            if (absDrift > 0.15) {
-              seekVideoProgrammatically(target);
-            }
+            lastRemoteApplyAt = now;
+            markRemoteTarget("pause", target, "drift");
+            suppress(SYNC_SUPPRESS_STATE_MS);
+            withProgrammaticSync(function () {
+              video.pause();
+              if (absDrift > SYNC_PAUSED_DEADZONE_SEC) {
+                seekVideoProgrammatically(target);
+              }
+            });
             postNative({ type: "sync_status", mode: "synced", drift: 0, rate: 1 });
             return;
           }
@@ -1014,9 +1161,10 @@
 
           if (!shouldPlay) {
             resetPlaybackRate();
-            if (absDrift > 0.15) {
-              markRemoteTarget("seek", target);
-              suppress(450);
+            if (absDrift > SYNC_PAUSED_DEADZONE_SEC &&
+                (forceStateSync || (now - lastHardSeekAt) >= SYNC_HARD_SEEK_COOLDOWN_MS)) {
+              lastHardSeekAt = now;
+              markRemoteTarget("seek", target, "drift");
               seekVideoProgrammatically(target);
               postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
             } else {
@@ -1025,29 +1173,54 @@
             return;
           }
 
-          if (absDrift < 0.12) {
+          const deadzone = catchupStart ? SYNC_CATCHUP_EXIT_SEC : SYNC_DEADZONE_SEC;
+          if (absDrift <= deadzone) {
             resetPlaybackRate();
             postNative({ type: "sync_status", mode: "synced", drift: drift, rate: 1 });
-          } else if (absDrift <= 0.75) {
+          } else if (absDrift <= hardSeekThreshold) {
+            if (now < rateCatchupDisabledUntil) {
+              resetPlaybackRate();
+              postNative({ type: "sync_status", mode: "synced", drift: drift, rate: 1 });
+              return;
+            }
+            if (!catchupStart) {
+              catchupStart = { at: now, initialAbsDrift: absDrift };
+            }
+            const catchupElapsed = now - catchupStart.at;
+            if (catchupElapsed >= 7000 && absDrift >= catchupStart.initialAbsDrift - 0.15) {
+              rateCatchupDisabledUntil = now + 20000;
+              resetPlaybackRate();
+              postNative({ type: "sync_status", mode: "synced", drift: drift, rate: 1 });
+              return;
+            }
             const rate = computeCatchupRate(drift);
-            try { video.playbackRate = rate; } catch (_) {}
+            if (Math.abs((video.playbackRate || 1) - rate) >= 0.005) {
+              try { video.playbackRate = rate; } catch (_) {}
+            }
             if (rateResetTimer) clearTimeout(rateResetTimer);
-            const catchupMs = Math.min(3500, Math.max(700, Math.round((absDrift / Math.abs(rate - 1.0)) * 1000)));
+            const rateDelta = Math.max(SYNC_CATCHUP_MIN_DELTA, Math.abs(rate - 1.0));
+            const catchupMs = Math.min(8000, Math.max(1500, Math.round((absDrift / rateDelta) * 1000)));
             rateResetTimer = setTimeout(function () {
               resetPlaybackRate();
             }, catchupMs);
             postNative({ type: "sync_status", mode: "catching_up", drift: drift, rate: rate });
           } else {
-            const now = nowMs();
-            if (!forceStateSync && (now - lastHardSeekAt) < 2000 && absDrift < 2.5) {
-              resetPlaybackRate();
-              postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
+            if (!forceStateSync && (now - lastHardSeekAt) < SYNC_HARD_SEEK_COOLDOWN_MS && absDrift < 8.0) {
+              if (now >= rateCatchupDisabledUntil) {
+                const rate = computeCatchupRate(drift);
+                if (Math.abs((video.playbackRate || 1) - rate) >= 0.005) {
+                  try { video.playbackRate = rate; } catch (_) {}
+                }
+                postNative({ type: "sync_status", mode: "catching_up", drift: drift, rate: rate });
+              } else {
+                resetPlaybackRate();
+                postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
+              }
               return;
             }
             lastHardSeekAt = now;
             resetPlaybackRate();
-            markRemoteTarget("seek", target);
-            suppress(450);
+            markRemoteTarget("seek", target, "drift");
             seekVideoProgrammatically(target);
             postNative({ type: "sync_status", mode: "seeking", drift: drift, rate: 1 });
           }

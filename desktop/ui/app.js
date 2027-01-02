@@ -135,6 +135,8 @@
     pingTimer: null,
     driftTimer: null,
     clockOffsetMs: 0,
+    hasClockOffset: false,
+    clockSamples: [],
     room: {
       provider: "",
       videoId: "",
@@ -1006,8 +1008,25 @@
       case "pong": {
         lastPongAt = Date.now();
         if (msg.serverTime && msg.clientTime) {
-          const rtt = Date.now() - msg.clientTime;
-          state.clockOffsetMs = msg.serverTime - (msg.clientTime + rtt / 2);
+          const rtt = Math.max(0, Date.now() - msg.clientTime);
+          const sample = msg.serverTime - (msg.clientTime + rtt / 2);
+          if (state.hasClockOffset && Math.abs(sample - state.clockOffsetMs) > 10000) {
+            state.clockSamples = [];
+          }
+          state.clockSamples.push({ offsetMs: sample, rttMs: rtt });
+          if (state.clockSamples.length > 5) {
+            state.clockSamples.shift();
+          }
+          let best = state.clockSamples[0];
+          for (let i = 1; i < state.clockSamples.length; i++) {
+            if (state.clockSamples[i].rttMs < best.rttMs) best = state.clockSamples[i];
+          }
+          if (!state.hasClockOffset || Math.abs(best.offsetMs - state.clockOffsetMs) > 10000) {
+            state.clockOffsetMs = best.offsetMs;
+            state.hasClockOffset = true;
+          } else {
+            state.clockOffsetMs = state.clockOffsetMs * 0.65 + best.offsetMs * 0.35;
+          }
         }
         break;
       }

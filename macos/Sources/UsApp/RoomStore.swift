@@ -775,7 +775,7 @@ final class RoomStore {
 
     private static let pingIntervalSeconds: Double = 5.0
     private static let pingTimeoutSeconds: Double = 3.0
-    private static let driftCheckIntervalSeconds: Double = 0.6
+    private static let driftCheckIntervalSeconds: Double = 1.5
 
     var endpoint: ServerEndpoint? {
         ServerEndpoint.parse(address: serverAddress, secret: roomSecret)
@@ -1216,7 +1216,7 @@ final class RoomStore {
     private func schedulePostPlaySyncCheck() {
         postPlaySyncTask?.cancel()
         postPlaySyncTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(2600))
             guard !Task.isCancelled, let self else { return }
             self.performDriftCheckIfNeeded(forceStateSync: false)
         }
@@ -1625,6 +1625,7 @@ final class RoomStore {
             recordSyncEvent(senderId: msg.senderId, kind: .videoClear, mediaTime: nil, isLocal: false)
 
         case "playback":
+            if let senderId = msg.senderId, senderId == userId { return }
             guard shouldAcceptRoomEvent(seq: msg.seq, updatedAt: msg.updatedAt) else { return }
 
             if let action = msg.action {

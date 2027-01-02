@@ -54,6 +54,10 @@ struct ContentView: View {
             : palette
     }
 
+    private var fullscreenOverlayPalette: AppPalette {
+        AppPalette(colorScheme: .dark, contrast: colorSchemeContrast)
+    }
+
     private var overlaySafeInsets: EdgeInsets {
         if store.isMiniMode {
             return EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10)
@@ -1047,9 +1051,9 @@ struct ContentView: View {
             if isLeading {
                 fullscreenExitButton
                 fullscreenChatToggleButton
-                SyncStatusPillView(store: store, palette: overlayPalette, isVisible: visible)
+                SyncStatusPillView(store: store, palette: fullscreenOverlayPalette, isVisible: visible)
             } else {
-                SyncStatusPillView(store: store, palette: overlayPalette, isVisible: visible)
+                SyncStatusPillView(store: store, palette: fullscreenOverlayPalette, isVisible: visible)
                 fullscreenChatToggleButton
                 fullscreenExitButton
             }
@@ -1075,11 +1079,11 @@ struct ContentView: View {
 
         return HStack(spacing: 8) {
             if !chatOnLeading {
-                SyncStatusPillView(store: store, palette: palette, isVisible: visible)
+                SyncStatusPillView(store: store, palette: fullscreenOverlayPalette, isVisible: visible)
             }
             fullscreenExitButton
             if chatOnLeading {
-                SyncStatusPillView(store: store, palette: palette, isVisible: visible)
+                SyncStatusPillView(store: store, palette: fullscreenOverlayPalette, isVisible: visible)
             }
         }
         .padding(.top, 38)
@@ -1100,7 +1104,8 @@ struct ContentView: View {
     }
 
     private var fullscreenChatToggleButton: some View {
-        Button {
+        let pillPalette = fullscreenOverlayPalette
+        return Button {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 store.showFullscreenChatOverlay = true
             }
@@ -1108,11 +1113,11 @@ struct ContentView: View {
             HStack(spacing: 6) {
                 Image(systemName: store.fullscreenChatSide == .leading ? "sidebar.left" : "sidebar.right")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.foreground)
+                    .foregroundStyle(pillPalette.foreground)
 
                 Text("чат")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.foreground)
+                    .foregroundStyle(pillPalette.foreground)
 
                 if !store.typingUsers.isEmpty {
                     TypingDotsMiniView(color: AppPalette.accent)
@@ -1126,11 +1131,11 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .frame(minHeight: 28)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .adaptiveGlassCapsule(prominent: true)
+        .modifier(FullscreenPillChrome())
         .help({
             if let key = store.shortcut(for: .toggleChat)?.displayString {
                 return "открыть чат (\(key))"
@@ -1140,7 +1145,8 @@ struct ContentView: View {
     }
 
     private var fullscreenExitButton: some View {
-        Button {
+        let pillPalette = fullscreenOverlayPalette
+        return Button {
             NSApp.keyWindow?.toggleFullScreen(nil)
         } label: {
             HStack(spacing: 5) {
@@ -1149,13 +1155,13 @@ struct ContentView: View {
                 Text("выйти")
                     .font(.system(size: 12, weight: .medium))
             }
-            .foregroundStyle(palette.foreground)
+            .foregroundStyle(pillPalette.foreground)
             .padding(.horizontal, 11)
-            .padding(.vertical, 7)
+            .frame(minHeight: 28)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .adaptiveGlassCapsule(prominent: true)
+        .modifier(FullscreenPillChrome())
         .help("выйти из полноэкранного режима")
     }
 
@@ -1547,20 +1553,52 @@ private struct SyncStatusPillView: View {
                     if !compact {
                         Text(indicator.text)
                             .font(AppTypography.monoMicro)
-                            .foregroundStyle(palette.foreground.opacity(0.92))
+                            .foregroundStyle(palette.foreground.opacity(0.95))
                             .lineLimit(1)
                     }
                 }
-                .padding(.leading, compact ? 9 : 10)
-                .padding(.trailing, compact ? 9 : 10)
-                .padding(.vertical, compact ? 8 : 5)
-                .adaptiveGlassCapsule(prominent: true)
+                .padding(.horizontal, compact ? 9 : 11)
+                .frame(minHeight: 28)
+                .contentShape(Capsule())
+                .modifier(FullscreenPillChrome())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("синхронизировать воспроизведение")
             .help(driftHelp)
             .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
+    }
+}
+
+private struct FullscreenPillChrome: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isEnabled ? 1.0 : 0.56)
+            .overlay(
+                Capsule()
+                    .fill(Color.white.opacity(isHovered && isEnabled ? 0.12 : 0.0))
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(isHovered && isEnabled ? 0.24 : 0.0), lineWidth: 0.85)
+                    .allowsHitTesting(false)
+            )
+            .adaptiveGlassCapsule(prominent: true)
+            .environment(\.colorScheme, .dark)
+            .onHover { hovering in
+                if reduceMotion {
+                    isHovered = hovering
+                } else {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isHovered = hovering
+                    }
+                }
+            }
     }
 }
 
